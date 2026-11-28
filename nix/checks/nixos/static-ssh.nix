@@ -94,8 +94,18 @@
           leaf = make "leaf" {} "printf leaf > $out";
           first = make "first" { inherit leaf; } (if fail then "exit 7" else "printf first > $out");
           second = make "second" { inherit leaf first; } "printf second > $out";
-          unrelated = make "unrelated" { inherit leaf; } "printf unrelated > $out";
+          unrelated = make "unrelated" { inherit leaf; } (if fail then "while [ ! -e /tmp/telchar-multiple-''${name}-release ]; do :; done; printf unrelated > $out" else "printf unrelated > $out");
         in [ first second unrelated ]
+      '';
+      multipleFlake = pkgs.writeTextDir "flake.nix" ''
+        {
+          outputs = { self }: let
+            targets = import ${multipleDerivations} { name = "eval-store"; };
+          in {
+            packages.x86_64-linux.a = builtins.elemAt targets 0;
+            packages.x86_64-linux.b = builtins.elemAt targets 2;
+          };
+        }
       '';
     in
     harness.mkStaticSshBuildTest {
@@ -163,11 +173,17 @@
                 stock_client.fail(command)
                 gateway.fail("nix-store --check-validity " + shlex.quote(outputs[0]))
                 gateway.fail("nix-store --check-validity " + shlex.quote(outputs[1]))
-                # ssh-ng sends no SetOptions: both CLI forms use Telchar's keep-going default.
-                gateway.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
+                # The client has exited before the background gate opens.
+                gateway.fail("nix-store --check-validity " + shlex.quote(outputs[2]))
+                builder.succeed("touch /tmp/telchar-multiple-" + mode + "-release")
+                gateway.wait_until_succeeds("nix-store --verify-path " + shlex.quote(outputs[2]))
                 stock_client.succeed(nix + "copy --no-check-sigs --from " + store + " " + shlex.quote(outputs[2]))
                 stock_client.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
             gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select count(*) from shared_build_attempts where derivation_path like '%telchar-multiple-" + mode + "-leaf.drv'\" | grep -qx 1")
+        eval_outputs = stock_client.succeed(nix + "--extra-experimental-features flakes build --impure --eval-store auto --store " + store + " --no-link --print-out-paths ${multipleFlake}#a ${multipleFlake}#b").splitlines()
+        assert len(eval_outputs) == 2, eval_outputs
+        for output in eval_outputs:
+            gateway.succeed("nix-store --verify-path " + shlex.quote(output))
         stock_client.succeed(ssh + "timeout 90 nix-store --store " + store + " --realise " + shlex.quote(roots["build-paths"]))
         gateway.succeed("systemctl restart telchar-daemon.service")
         gateway.wait_for_unit("telchar-daemon.service")

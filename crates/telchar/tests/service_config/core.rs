@@ -64,6 +64,36 @@ fn stored_build_limits_are_validated_and_require_restart() {
 }
 
 #[test]
+fn direct_store_failure_policy_defaults_and_requires_restart() {
+    let mut environment = Environment::default();
+    let root = fixture_root("direct-store-policy");
+    let path = root.join("telchar.toml");
+    environment.set("TELCHAR_CONFIG", &path);
+    fs::write(&path, "").unwrap();
+    let defaults = load(&environment).unwrap();
+    assert!(!defaults.direct_store_keep_going());
+    assert!(defaults.direct_store_continue_after_failure());
+    for contents in [
+        "direct_store_keep_going = true\n",
+        "direct_store_continue_after_failure = false\n",
+    ] {
+        fs::write(&path, contents).unwrap();
+        let configured = load(&environment).unwrap();
+        assert!(defaults.validate_static_ssh_reload(&configured).is_err());
+        assert_ne!(
+            (
+                configured.direct_store_keep_going(),
+                configured.direct_store_continue_after_failure()
+            ),
+            (false, true)
+        );
+    }
+    fs::write(&path, "direct_store_keep_going = 1\n").unwrap();
+    assert!(load(&environment).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn upload_audit_is_optional_and_strict() {
     let mut environment = Environment::default();
     let root = fixture_root("upload-audit");
