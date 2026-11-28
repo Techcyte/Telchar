@@ -1,8 +1,8 @@
 # Operator guide
 
-Telchar is a trusted Nix gateway, not a tenant boundary. Run it on a dedicated Linux host or VM with a dedicated gateway store and one PostgreSQL database.
+Run Telchar on a dedicated Linux host or VM with a dedicated gateway store and one PostgreSQL database. It is a trusted Nix gateway, not a tenant boundary.
 
-The public NixOS module is `nixosModules.default` (also exported as `nixosModules.telchar`). It manages the daemon and its application configuration. PostgreSQL, gateway-store access, OpenSSH, and credential acquisition are operator-owned infrastructure.
+`nixosModules.default` (also `nixosModules.telchar`) manages the daemon and application configuration. Operators provide PostgreSQL, gateway-store access, OpenSSH, and credentials.
 
 ## Before deployment
 
@@ -52,7 +52,7 @@ Minimal local-backend service configuration, assuming PostgreSQL, gateway-store 
 }
 ```
 
-Provision infrastructure explicitly with ordinary NixOS options: `services.postgresql`, `services.openssh`, `nix.settings.trusted-users`, `systemd.tmpfiles.rules`, and service dependency ordering as appropriate. The module neither creates a database nor assumes a local connection URL. Supply `database.urlFile`, `database.url`, or application database settings.
+Provision infrastructure with `services.postgresql`, `services.openssh`, `nix.settings.trusted-users`, `systemd.tmpfiles.rules`, and service dependencies. The module does not create a database or assume a local URL. Supply `database.urlFile`, `database.url`, or application database settings.
 
 See [NixOS examples](../examples/nixos/README.md) for complete compositions, including regular OpenSSH and external-database deployment. No standalone-host profile is exported.
 
@@ -66,13 +66,13 @@ Credential paths can be symlinks to regular files owned by root or the service U
 
 ### Credential provisioning
 
-Vault/AWS authentication, SSH certificate issuance, and atomic credential installation belong to the deployment repository. The [advanced NixOS example](../examples/nixos/README.md#aws-vault-external-postgresql-and-nomad-workers) illustrates this composition. Telchar consumes protected credential files and supports contents-only Nomad token reload; it does not acquire infrastructure credentials.
+The deployment handles Vault/AWS authentication, SSH certificate issuance, and atomic credential installation; see the [advanced NixOS example](../examples/nixos/README.md#aws-vault-external-postgresql-and-nomad-workers). Telchar reads protected credential files and supports contents-only Nomad token reload.
 
 ## PostgreSQL and recovery
 
-`services.telchar.database.urlFile` selects a protected connection-string source, not a transport policy. It supports Unix-socket connections as well as remote endpoints. Setting `database.rootCertificateFile` additionally enables the startup validator requiring verified PostgreSQL TLS with that CA; it requires `urlFile`. Without that option, the connection string controls transport security.
+`services.telchar.database.urlFile` reads a protected connection string for Unix-socket or remote connections. `database.rootCertificateFile` requires `urlFile` and enables startup validation of verified PostgreSQL TLS with that CA. Otherwise, the connection string controls transport security.
 
-Only one daemon may own a deployment database. Ownership is a PostgreSQL lease renewed every five seconds by default and valid for twenty seconds by default. Configure `database.ownership_renewal_seconds` and `database.ownership_lease_seconds`; the lease duration must be at least three renewal intervals. A second daemon refuses startup while the lease is current. After expiration, a replacement acquires a higher fencing generation. PostgreSQL rejects durable mutations from expired generations, and a fenced daemon removes its IPC socket and exits unsuccessfully on its next renewal. This remains safe across process, node, proxy, and network loss without manual PostgreSQL session termination.
+Only one daemon may own a deployment database. Its PostgreSQL lease defaults to five-second renewal and twenty-second validity. Set `database.ownership_renewal_seconds` and `database.ownership_lease_seconds`; validity must span at least three renewal intervals. A second daemon refuses startup until expiry, then acquires a higher fencing generation. PostgreSQL rejects expired-generation writes. On its next renewal, a fenced daemon removes its IPC socket and exits unsuccessfully. Process, node, proxy, or network loss does not require manual PostgreSQL session termination.
 
 Back up PostgreSQL with a PostgreSQL-aware tool such as `pg_dump -Fc`. The backup must preserve:
 
@@ -81,19 +81,19 @@ Back up PostgreSQL with a PostgreSQL-aware tool such as `pg_dump -Fc`. The backu
 - attempt and backend execution identity;
 - transfer, retention, attachment, and terminal metadata.
 
-During GC-root release, filesystem permission denial, would-block, interruption and timeout errors leave released leases unreconciled and defer the remaining maintenance pass. The daemon emits `gateway.root_cleanup.deferred` and retries at its sixty-second maintenance interval; the IPC listener remains active while ownership is valid, but new sessions fail closed if the root directory cannot establish retention protection. Sessions resume after filesystem repair. Persistent faults retain roots: alert on repeated deferral and repair the filesystem policy rather than deleting lease records. Conflicting root targets, invalid roots, other filesystem errors, database failures and ownership loss are not classified as retryable cleanup.
+GC-root release defers the rest of maintenance on permission denial, would-block, interruption, or timeout, leaving released leases unreconciled. The daemon emits `gateway.root_cleanup.deferred` and retries every sixty seconds. With valid ownership, IPC stays active, but new sessions fail closed if roots cannot protect retention. Repair the filesystem to resume sessions; alert on repeated deferral rather than deleting lease records. Conflicting targets, invalid roots, other filesystem errors, database failures, and ownership loss are not retryable cleanup faults.
 
 PostgreSQL must not contain NAR bodies, secret credential material, signatures, or build-log bytes. It does contain bounded credential identifiers and authentication authority, backend capability metadata, admitted build specifications, and execution identities required for scheduling and recovery. Back up the gateway Nix store and GC-root directory separately. A database-only restore does not restore missing store objects.
 
-Recovery checks exact gateway-store outputs first. Static SSH recovery remains bound to the original target. Nomad recovery uses the persisted backend name and deterministic job identity, resolving the backend through current configuration; do not change endpoint or namespace under the same name while work is in flight. Missing or unverifiable state fails closed; Telchar does not resubmit automatically.
+Recovery checks exact gateway-store outputs first. Static SSH recovery stays on the original target without automatic resubmission. Nomad recovery resolves the persisted backend name through current configuration and uses its deterministic job identity; do not change that name's endpoint or namespace with work in flight. Missing or unverifiable state fails closed. Nomad may retry infrastructure failures only within its configured `max_retries`; see [Nomad recovery](nomad.md#recovery-and-failure).
 
-Nomad submission retains a durable exact-attempt execution obligation before contacting the scheduler. An uncertain submission or monitoring response does not authorize a replacement attempt. Unresolved obligations retain input protection and backend occupancy across restart and inventory reload, even when recovered occupancy exceeds the configured maximum. New work waits until enough liabilities are resolved.
+Before Nomad submission, Telchar durably records the exact attempt's execution obligation. Uncertainty alone does not authorize replacement. Unresolved obligations retain inputs and backend occupancy across restart and inventory reload, even above configured capacity; new work waits for free slots.
 
-Cleanup resolves an obligation only when the exact job is absent, or the validated job is stopped and every allocation is terminal. Stop requests do not purge allocation evidence. Database or cleanup uncertainty preserves the obligation and occupied capacity; operators must repair the failing dependency rather than delete obligation records to regain slots.
+Cleanup normally requires the exact job to be absent, or the validated job to be stopped with every allocation terminal. Stop requests do not purge evidence. Lost allocations have a bounded-retry exception described in [Nomad recovery](nomad.md#recovery-and-failure). Database or cleanup uncertainty retains obligations and capacity: repair the dependency, not the obligation records.
 
 ## EC2 SSH discovery
 
-EC2 is an SSH inventory source, not an autoscaling controller. Telchar discovers running instances using `DescribeInstances`; an external system owns launching, draining, and terminating them. Grant the gateway instance role `ec2:DescribeInstances` (resource `*`). No EC2 write permissions are required.
+EC2 supplies SSH inventory, not autoscaling. Telchar discovers running instances with `DescribeInstances`; external tooling launches, drains, and terminates them. Grant the gateway role `ec2:DescribeInstances` on resource `*`, with no EC2 write permissions.
 
 ```toml
 [[backends.ssh]]
@@ -115,7 +115,7 @@ request_timeout_seconds = 5
 telchar-pool = "builders"
 ```
 
-All configured tag key/value pairs must match. At least one tag is required; wildcard filters are rejected. Tags select membership only: instance tags cannot override systems, features, capacity, SSH credentials, or priority. Configure separate pools for differing capabilities, and keep pool membership disjoint to avoid counting a worker twice. The selected IP must exist; discovery does not fall back between private and public addresses. SSH uses port 22.
+At least one tag is required; all pairs must match and wildcards are rejected. Tags select membership, never systems, features, capacity, credentials, or priority. Use disjoint pools for different capabilities to avoid double-counting workers. The selected IP must exist; there is no private/public fallback. SSH uses port 22.
 
 Authentication defaults exclusively to the gateway's EC2 instance profile. Alternatively configure protected credential files:
 
@@ -130,7 +130,7 @@ Paths must be absolute. Files must be regular files, have no group/other permiss
 
 Refresh publishes only complete paginated inventory. Failed requests, invalid membership, repeated pagination tokens, or an exhausted deadline retain the last successful inventory. A successful empty result removes that pool's discovered targets. Bounds are 256 returned instances and 64 pages per pool per refresh; the request timeout bounds the complete refresh, including credentials and pagination. At most 64 Consul/EC2 sources combined are accepted. Pool names are limited to 192 bytes. Refresh intervals range from 1 to 86,400 seconds; request timeouts from 1 to 300 seconds and cannot exceed the refresh interval.
 
-Manual, Consul, and EC2 inventories coexist. EC2 targets use the existing SSH/Nix readiness and execution machinery. Target identities include the pool, instance ID, and selected address; discovery does not migrate active executions. Discovery configuration changes require daemon restart. As with other SSH execution, terminating a busy instance can fail its build; Telchar neither drains EC2 instances nor automatically retries builds. AMIs need the gateway's authorized public key and a verifiable SSH host identity, preferably an operator-signed host certificate. Do not bake a shared host private key into the fleet.
+Manual, Consul, and EC2 inventories coexist and use the same SSH/Nix readiness checks. EC2 target identity includes pool, instance ID, and selected address; discovery never migrates execution. Discovery configuration changes require restart. Terminating a busy instance can fail its build; Telchar does not drain instances or retry SSH builds. AMIs need the gateway's authorized public key and a verifiable host identity, preferably an operator-signed host certificate. Never bake a shared host private key into the fleet.
 
 ## Cascading Telchar instances
 
@@ -150,7 +150,7 @@ identity and quota accounting are not federated.
 
 ## Static SSH readiness
 
-Telchar immediately checks every configured static SSH backend during startup by opening its pinned, noninteractive SSH connection and completing the Nix worker-protocol handshake with `nix-daemon --stdio`. An unavailable host does not prevent daemon startup. It remains excluded from new backend selection until a later check succeeds.
+At startup, Telchar probes static SSH backends with pinned, noninteractive SSH and a Nix worker-protocol handshake to `nix-daemon --stdio`. Unavailable or unprobed hosts do not block startup but remain ineligible until a check succeeds.
 
 Ready hosts are checked every five minutes by default. Unavailable hosts are checked every minute so machines returning to the network become eligible quickly:
 
@@ -172,13 +172,13 @@ selection_priority = 10
 
 `selection_priority` is optional and defaults to `1`. Higher values receive compatible builds first. When every compatible backend at a higher priority is at capacity, selection falls through to available lower-priority local, SSH, or Nomad capacity. Within equal priorities, successful producers of dependency input paths receive preference; ties preserve configuration order. Locality never overrides system/features, SSH readiness, or available capacity. Missing, stale, or busy producers fall back to ordinary selection without waiting for their location. Cached or already-valid outputs do not create a producer record. This setting is distinct from Nomad's allocation `priority` range. Consul-discovered SSH services may override their pool default with scalar service metadata `telchar_priority`.
 
-All values must be positive and bounded. A failed check covers network, host-key, authentication, remote-command, and Nix protocol failure as one `unavailable` state. Telchar does not retry or migrate work after dispatch; a host can still disappear between its successful check and build execution. Exact-target recovery is unchanged after capacity assignment.
+All values must be positive and bounded. Network, host-key, authentication, remote-command, and protocol failures share one `unavailable` state. Static SSH work is never retried or migrated after dispatch; hosts can disappear after a successful check. Recovery remains bound to the assigned target.
 
-Send `SIGHUP` to the daemon after atomically replacing its configuration file to add static SSH leaves or after replacing the contents of an unchanged Nomad `token_file`. Reload parses and validates the complete file, rereads Nomad credential files while assembling replacement clients, immediately probes the resulting static SSH inventory, and publishes one immutable backend generation for subsequently accepted sessions. Preparation runs outside the IPC admission loop, with one preparation generation at a time. Initial inventory probes use at most four workers and a thirty-second aggregate probe budget; unprobed targets remain unavailable. Publication waits for previous health-monitor retirement without joining an active probe on the admission path. Existing sessions and in-flight builds retain their previous generation.
+Send `SIGHUP` after atomically replacing static SSH inventory configuration or the contents of an unchanged Nomad `token_file`. Reload validates the whole file, rereads Nomad credentials, probes SSH inventory, and publishes an immutable generation for new sessions. One generation prepares at a time, outside IPC admission. Initial probes use at most four workers and thirty seconds total; unprobed targets stay unavailable. Publication waits for the previous health monitor to retire without joining active probes on the admission path. Existing sessions and builds retain their generation, subject to the removal rule below.
 
 Nomad token rotation changes only the protected file contents, not the configured path or backend definition. A Nomad template may render a short-lived Vault-issued token to that path with `change_mode = "signal"` and `change_signal = "SIGHUP"`. Invalid or unreadable replacement credentials reject the reload and leave the active generation serving work.
 
-Reload treats the static SSH list as desired inventory. Added hosts are probed immediately. Omitted hosts are immediately excluded from every new selection, including requests on sessions accepted before the reload; work already assigned to an omitted host retains its exact immutable backend generation and may finish or fail normally. Backend capacity is selected after subject-fair queue admission; once selected, execution and recovery remain bound to that exact target. Once those sessions finish, the omitted configuration disappears with the retired generation. Drain state is process-local and is not restored after daemon restart.
+The static SSH list is desired inventory. Added hosts are probed; omitted hosts are excluded from all new selections, even on older sessions. Already-assigned work keeps its exact target and generation until completion or failure. Selection follows subject-fair queue admission and binds execution and recovery. Retired configuration disappears when its sessions finish. Drain state is process-local and does not survive restart.
 
 Changing an existing host under the same backend name, changing local or Nomad backends, or changing any non-backend setting remains unsupported. Such a reload is rejected while the active configuration continues serving work. Newly added but unavailable hosts are accepted in degraded state and remain excluded from scheduling until a readiness check succeeds.
 
@@ -197,11 +197,11 @@ A gateway-store interruption rejects store-dependent operations. Restore the Nix
 
 ## Stores and retention
 
-The gateway Nix daemon is trusted authority. The Telchar account needs the operations required for closure queries, NAR import/export, builds, substitution through `EnsurePath`, and GC-root retention. Substituters, cache credentials, trusted keys, signature policy, and store registration remain Nix-daemon configuration.
+The gateway Nix daemon handles closure queries, NAR import/export, builds, `EnsurePath` substitution, and GC roots; authorize the Telchar account for these operations. Configure substituters, cache credentials, trusted keys, and store registration there. Telchar imports preserve signatures but explicitly skip signature checking; daemon signature policy does not override that flag. Authenticated clients can upload input-addressed paths reused by other clients. Hash/metadata validation is not proof of execution; see the [security boundary](design.md#security-boundary).
 
-Keep the GC-root directory on persistent storage. Monitor it together with the gateway store, import spool, and disk reserve. Fresh disk-consuming transfers fail closed when store or staging capacity cannot be measured. Client imports, static SSH staging, and Nomad output spooling hold shared per-filesystem reservations until their staging/import lifetime ends. Reservations account for concurrent transfers within one gateway process; they do not coordinate unrelated processes or guarantee free space against external writers. Observed free space and outstanding reservations are combined conservatively, so partially written transfers can temporarily reduce available admission twice. Status, cancellation, and cleanup do not require a fresh transfer reservation. Output retention defaults to a bounded period so a disconnected client can still retrieve a completed result.
+Persist GC roots and monitor them with the gateway store, import spool, and disk reserve. Transfers fail closed if store/staging capacity cannot be measured. Client imports, SSH staging, and Nomad output spooling reserve per-filesystem capacity until staging/import ends. Reservations cover only this gateway process, not external writers. Combining observed free space with reservations can temporarily double-count partially written transfers. Status, cancellation, and cleanup need no new reservation. Bounded output retention lets disconnected clients retrieve completed results.
 
-`lifecycle_detail_retention_days` controls disposable lifecycle detail retention in service TOML: default `30`, range `1` through `3650`, with daemon restart required for changes. Every sixty seconds, maintenance prunes bounded pages of eligible reconciled leases, detached or delivered attachments, and unreferenced closed sessions after root reconciliation. Age starts at final closure or reconciliation, including execution cleanup and hook-root release; unresolved consumers prevent pruning. Request, attempt, result and ownership audit records remain intact.
+`lifecycle_detail_retention_days` defaults to `30`, accepts `1`–`3650`, and requires restart. After root reconciliation, sixty-second maintenance prunes bounded pages of reconciled leases, detached/delivered attachments, and unreferenced closed sessions. Age starts at final closure/reconciliation, including execution cleanup and hook-root release. Unresolved consumers block pruning; request, attempt, result, and ownership audit records remain.
 
 Stored dependency graph admission uses these top-level service TOML settings (daemon restart required):
 
@@ -211,11 +211,11 @@ maximum_stored_build_depth = 128
 maximum_stored_build_bytes = 67108864
 ```
 
-Nodes count distinct derivations visited, including the requested target; already-valid selected outputs prune traversal. Depth counts the active dependency chain. Bytes count aggregate unique exported derivation contents, not build inputs or outputs. Nodes and bytes must be positive; depth must be between 1 and 128 to bound recursive stack use. Each individual derivation remains limited to 16 MiB. Node, depth, cycle, and aggregate byte rejections have distinct failure phases; graph diagnostics record the rejected derivation and applicable bounds. NixOS operators can set these through `services.telchar.settings`. SIGHUP does not reload these limits.
+Nodes count distinct visited derivations, including the target; valid selected outputs prune traversal. Depth counts the active dependency chain. Bytes count unique exported derivation contents, not inputs or outputs. Nodes and bytes must be positive; depth is limited to 1–128 and each derivation to 16 MiB. Node, depth, cycle, and byte rejections have distinct phases identifying the rejected derivation and bounds. Set these through `services.telchar.settings` on NixOS; SIGHUP does not reload them.
 
-At startup, `gateway.stored_graph.configured` records `node_limit`, `depth_limit`, and `byte_limit`. Every successful admission emits INFO `gateway.stored_graph.admitted`; failed admission emits WARN `gateway.stored_graph.failed` with a `phase`. Both summaries include `derivation_path`, `nodes` (distinct visited derivations), `depth` (peak active traversal depth), `derivation_bytes` (unique successfully loaded contents), and all three configured limits. Exported dependencies whose outputs are already valid contribute bytes but may not be visited nodes. Failed summaries count accepted traversal work before rejection; the detailed rejection event identifies the offending dependency. In Loki, filter structured event metadata and unwrap numeric fields to compare consumption against limits; avoid indexing derivation paths as stream labels.
+Startup event `gateway.stored_graph.configured` records `node_limit`, `depth_limit`, and `byte_limit`. Admission emits INFO `gateway.stored_graph.admitted` or WARN `gateway.stored_graph.failed` with `phase`. Both include `derivation_path`, distinct `nodes`, peak `depth`, unique loaded `derivation_bytes`, and limits. Exported dependencies with valid outputs may count bytes without visited nodes. Failure summaries count accepted work; rejection events identify the offending dependency. In Loki, filter structured metadata and unwrap numeric fields; never index derivation paths as stream labels.
 
-A sweep uses a fixed database-time cutoff and process-local keyset cursors. Restart safely rescans eligibility. Cleanup faults can delay pruning; this policy is not a database-size ceiling or an archive. Back up immutable audit history and monitor its growth separately.
+Sweeps use a fixed database-time cutoff and process-local keyset cursors; restart safely rescans eligibility. Cleanup faults can delay pruning. This is neither a database-size ceiling nor an archive: back up audit history and monitor its growth.
 
 Terminal build history retention is separately disabled unless `[history_retention]` is configured. Changes require daemon restart. For immutable filesystem JSONL archives:
 
@@ -226,9 +226,9 @@ maximum_builds = 16
 destination = "/var/lib/telchar/history"
 ```
 
-The destination must already exist and be accessible only to appropriate operators; history includes organizational identities, paths and result metadata. Alternatively set `discard = true` without `destination` to delete eligible history without archiving. Ages range from 1 through 3650 days; each maintenance pass considers at most `maximum_builds` (1 through 256). Live output-cache entries, request attachments/leases, unresolved executions and pending hook roots prevent deletion. Historical MicroVM references remain protected. Filesystem delivery synchronizes immutable content before deletion; revalidation preserves records changed during delivery. Storage failure emits `history.retention.failed` and defers deletion without failing builds. Oversized snapshots remain in PostgreSQL. Operator-owned filesystem lifecycle can remove archives; a recorded location is not a guarantee of perpetual availability.
+Pre-create a restricted destination: history contains organizational identities, paths, and results. Or set `discard = true` without `destination` to delete without archiving. Retention accepts 1–3650 days and `maximum_builds` 1–256 per pass. Live output-cache entries, attachments/leases, unresolved executions, pending hook roots, and historical MicroVM references prevent deletion. Delivery syncs immutable content before deletion and revalidates changed records. `history.retention.failed` defers deletion without failing builds; oversized snapshots stay in PostgreSQL. External archive deletion can invalidate recorded locations.
 
-Archive spool and filesystem destinations require responsive, operator-owned local filesystems with no symlink components. Archive I/O is separate from build execution and core maintenance, but kernel-level filesystem stalls can delay startup or joined daemon shutdown, including after ownership loss. Filesystem syscalls have no hard application timeout; an external supervisor must handle a stuck daemon. Ordinary storage errors defer archival without changing build results. Archive helper-process isolation is not provided.
+Archive spool/destinations require responsive, operator-owned local filesystems without symlink components. Archive I/O is separate from builds and core maintenance, but kernel stalls can delay startup or joined shutdown, even after ownership loss. There is no hard syscall timeout or helper-process isolation; an external supervisor must handle stuck daemons. Ordinary errors defer archival without changing build results.
 
 Build-log capture is separately disabled unless `[log_retention]` is configured; changes require restart:
 
@@ -243,9 +243,9 @@ maximum_spool_bytes = 16777216
 # destination = "/var/lib/telchar/log-archive"
 ```
 
-Provision a private spool directory on persistent local storage. Capture precedes live-reader queues for local, static SSH and validated Nomad callback attempts. Zstd files and PostgreSQL references identify exact attempts; queue loss, byte truncation and interrupted streams produce incomplete logs. Capture/storage failures do not change build results. Per-attempt bytes are bounded to 8 MiB, queue bytes to 16 MiB, concurrency to 64 and spool budget to 1 TiB. Admission conservatively reserves twice the per-attempt bound plus 64 KiB per capture. Exhaustion skips capture, not execution.
+Provision a private persistent local spool. Capture precedes live-reader queues for local, SSH, and validated Nomad callbacks. Zstd files and database references identify exact attempts; queue loss, truncation, or interruption marks logs incomplete. Capture/storage failures never change build results. Maximum bounds are 8 MiB per attempt, 16 MiB queue, 64 captures, and 1 TiB spool. Admission reserves twice the per-attempt bound plus 64 KiB per capture; exhaustion skips capture, not execution.
 
-Without a destination, terminal local logs expire after `retention_days` (1–3650, measured from capture creation); metadata becomes `expired` before deletion. Active attempts and pending destination delivery do not expire. With a destination, local spool is reclaimed only after immutable delivery and durable acknowledgement. Cleanup retries after restart. Destination object lifecycle remains operator-owned; references do not guarantee availability after external deletion. Treat build output as sensitive. Interrupted temporary files and unresolved delivery can consume spool space; monitor the directory and archive warnings.
+Without a destination, terminal logs expire after `retention_days` (1–3650 from capture creation); metadata becomes `expired` before deletion. Active attempts and pending delivery never expire. With a destination, spool reclamation requires immutable delivery and durable acknowledgement. Cleanup retries after restart. Operators own object lifecycle; references cannot guarantee availability after deletion. Treat logs as sensitive and monitor spool/warnings: interrupted files and unresolved delivery consume space.
 
 Either archive policy can use an S3-compatible destination instead of `destination`:
 
@@ -257,7 +257,7 @@ credentials_file = "/run/credentials/telchar/archive.json"
 timeout_seconds = 30
 ```
 
-Use `[history_retention.s3]` for history. Endpoint includes the bucket/prefix; HTTPS required except loopback test endpoints. Redirects are rejected. Credentials file must be private and contains JSON `access_key_id`, `secret_access_key`, and optional `session_token`; credential rotation is read per delivery. Timeout is bounded to 300 seconds. Immutable conditional writes require either creation acknowledgement or a bounded read confirming identical existing bytes. Publication errors retain pending logs/history and retry; no bucket creation or lifecycle administration is performed.
+History uses `[history_retention.s3]`. Endpoints include bucket/prefix and require HTTPS except loopback tests; redirects are rejected. Private credential files contain JSON `access_key_id`, `secret_access_key`, and optional `session_token`, read per delivery for rotation. Timeout is at most 300 seconds. Conditional writes require creation acknowledgement or bounded readback of identical bytes. Errors retain pending logs/history for retry. Telchar does not create buckets or administer lifecycle.
 
 Nomad allocation stores are separate operator policy. See [Nomad backend](nomad.md).
 
@@ -294,23 +294,23 @@ initial_backoff_seconds = 5
 maximum_backoff_seconds = 3600
 ```
 
-Telchar invokes the absolute executable directly without a shell and sends a JSON array of validated output paths on standard input. Arguments, input size, and runtime are bounded. Up to 4096 bytes from each subprocess output stream are logged at DEBUG under `post_build_hook.output` when the command finishes or times out, with `stream` and `truncated` fields. Enable `telchar::service::post_build_hook=debug` in the server logging filter to inspect these diagnostics. Command output is operator-controlled and may contain sensitive data; hook delivery scripts must not print credentials. Hook delivery is asynchronous and best effort: failure emits telemetry but cannot change a successful `BuildResult`. Credentials and cache trust policy belong to operator process configuration, never client bytes.
+Telchar directly invokes the absolute executable, without a shell, and writes a JSON array of validated output paths to stdin. Arguments, input, and runtime are bounded. Completion/timeout logs up to 4096 bytes per output stream at DEBUG as `post_build_hook.output`, with `stream`/`truncated` fields. Enable `telchar::service::post_build_hook=debug` to inspect it. Output may be sensitive: never print credentials. Asynchronous best-effort delivery cannot change a successful `BuildResult`. Operators, not clients, configure credentials and cache trust.
 
-The command must consume the JSON array and translate paths into its cache client's arguments. Passing `nix copy` directly does not implement this input contract. For example, an operator-owned script can parse standard input with a JSON parser, validate that it is an array of strings, and invoke `nix copy --to <cache> <paths...>` without shell interpolation.
+Do not pass `nix copy` directly: it does not read this JSON contract. Use a script that parses stdin, validates an array of strings, and invokes `nix copy --to <cache> <paths...>` without shell interpolation.
 
-Every successful shared-build transition, including restart recovery and sessionless Nomad callback completion, records hook delivery in the same database transaction. Dedicated attempt-scoped GC roots protect pending outputs independently of requester output retention. The daemon uses bounded concurrency and database-time claim expiry; restart resumes pending work. Failures retry with capped exponential backoff until the configured attempt or age bound, then abandon hook delivery without changing the successful build. Missing outputs are abandoned as `missing-path`.
+Successful shared-build transitions, including recovery and sessionless Nomad callbacks, transactionally record delivery. Attempt-scoped roots protect pending outputs independently of requester retention. Concurrency and database-time claims are bounded; restart resumes pending work. Failures use capped exponential backoff until attempt/age limits, then abandon delivery without changing success. Missing outputs become `missing-path`.
 
-Pending hook delivery is limited to 1024 attempts. When full, successful completion records `backlog-full` abandonment instead of adding pending work; the build result remains successful. Terminal hook delivery rows are pruned after root cleanup in bounded batches. Restarting without a configured hook abandons pending work as `hook-disabled` and releases its hook delivery roots. Changing the hook uses the currently configured command for pending outputs; executable arguments and credentials are not persisted with hook delivery rows.
+At 1024 pending attempts, new deliveries become `backlog-full` without failing builds. Terminal rows are pruned in bounded batches after root cleanup. Restart without a hook marks pending work `hook-disabled` and releases its roots. Pending outputs use the current command; arguments and credentials are not persisted.
 
-Execution is at least once: a crash after upload but before durable acknowledgment can invoke the hook again for the same outputs. Hooks must tolerate duplicates; `nix copy` is suitable, arbitrary side effects may not be. Durability requires persistent PostgreSQL, gateway store, and GC-root directory. It does not protect against permanent loss of the gateway store before upload completes. Hook delivery retries are not build retries.
+Delivery is at least once: a crash between upload and acknowledgement can repeat the hook. Hooks must tolerate duplicates (`nix copy` does; arbitrary side effects may not). Persist PostgreSQL, gateway store, and roots; permanent store loss before upload is not recoverable. Hook retries are not build retries.
 
 When multiple gateways share a cache, configure `narinfo-cache-negative-ttl = 0` (or a short value) on each gateway's Nix daemon. A cached miss can otherwise hide another gateway's cache publication until its negative cache entry expires.
 
-Only `[post_build_hook]` configures this feature. Hooks must tolerate duplicate execution; cache publication is one use case, not a built-in cache protocol.
+Configure hooks only through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol.
 
 ## Read-only operator CLI
 
-The `operator` command reads strict configuration and durable PostgreSQL state. It does not acquire daemon ownership, run migrations, submit work, retry builds, cancel work, or contact backends. Output is one bounded JSON value for local automation:
+`operator` reads configuration and durable PostgreSQL state without acquiring ownership, migrating, submitting, retrying, or cancelling work. `backends` also probes SSH/Nix readiness. Each command returns one bounded JSON value:
 
 ```bash
 telchar operator config-check
@@ -325,20 +325,20 @@ telchar operator recovery --limit 64
 
 ## Client audit
 
-Client audit is optional and disabled by default. We recommend enabling it for attribution within the shared trusted store domain:
+Client audit is disabled by default. Enable it for attribution within the shared trusted store domain:
 
 ```toml
 [audit]
 enabled = true
 ```
 
-NixOS uses `services.telchar.settings.audit.enabled = true`. The example SSH compositions pass the toggle to a minimal frontend configuration; custom users of `lib.sshForcedCommand` must pass `auditEnabled = true`, or supply the same audit configuration to `telchar serve-stdio`. The frontend never needs database credentials. Frontend and daemon must run matching Telchar versions. Stock Nix clients require no changes: only private Telchar IPC carries the additional identity metadata.
+On NixOS, set `services.telchar.settings.audit.enabled = true`. Example SSH compositions also configure the frontend. Custom `lib.sshForcedCommand` users must pass `auditEnabled = true` or configure audit in `telchar serve-stdio`. Frontend and daemon versions must match; the frontend needs no database credentials. Stock clients are unchanged: identity metadata travels only over private IPC.
 
 `session.started` includes credential, audit/quota subjects, available SSH key/certificate details, source address/port and negotiated worker protocol. The supported stock handshake does not send a client Nix release string; `client_nix_version` is null. Each subsequent audit record includes `session_id`, `audit_subject` and `credential_id`. Upload decisions include declared path/hash/size/content address/deriver, reference count, supplied public signatures and observed `already_valid` (null if the audit lookup fails). Build records contain requested targets and terminal status/output paths; session summaries count accepted/rejected uploads and build requests.
 
-Audit does not verify signatures or prove that input-addressed content was built from a derivation. An accepted upload means the existing gateway import validation succeeded, not trusted build provenance. Executor output imports are not client upload events. Public signature values are logged deliberately; secret signing keys and credentials are never audit fields. Treat identity and path metadata as sensitive operational data and apply retention/access controls at the collector.
+Audit records import validation, not signature verification or proof of derivation execution; see the [security boundary](design.md#security-boundary). Executor imports are not client uploads. Public signatures are deliberately logged, never secret keys or credentials. Restrict collector access and retention for sensitive identity/path metadata.
 
-Audit uses a bounded background queue independent of ordinary logs. Export failure or queue saturation attempts a local WARN containing the record, bypassing recursive OTLP export and the shared stderr lock. Audit never waits for network or queue capacity. If the local sink is unavailable or full, its nonblocking write can be dropped or incomplete: this is best-effort operational audit, not a lossless compliance ledger. Shutdown is bounded and may leave queued records unexported. Audit remains enabled independently of `RUST_LOG` filtering.
+Audit has a separate bounded queue and never waits for network/capacity. Export failure or saturation attempts a local WARN containing the record, bypassing recursive OTLP and the shared stderr lock. Nonblocking local writes can be dropped/incomplete; bounded shutdown can leave records unexported. This is best-effort audit, not a lossless compliance ledger, and remains enabled regardless of `RUST_LOG`.
 
 SSH authentication details must come from sshd `ExposeAuthInfo`; the adapter clears inherited `TELCHAR_AUTHENTICATED_*` identity variables. `SSH_CONNECTION` must be sshd-owned. Never add `SSH_CONNECTION` or `TELCHAR_AUTHENTICATED_*` to `AcceptEnv`, user environment files, or client-controlled startup configuration. The supplied ingress does not accept these variables.
 
@@ -350,7 +350,7 @@ Client log delivery is lossy under backpressure. An attachment retains at most o
 
 An unread client does not prevent execution from reaching its durable terminal state. Final response delivery can still wait for that client, retaining its bounded session resources until reading resumes or the connection closes. Disconnect policy governs running execution, not log loss: `detach-and-finish` preserves admitted execution; `cancel-running` requests cancellation. Ownership loss closes admission and stops the daemon independently of response delivery.
 
-Send systemd journals and OTLP signals to operator-owned systems. Telchar supports OTLP/gRPC and OTLP/HTTP with protobuf encoding:
+Send systemd journals and OTLP signals to operator-owned systems. Supported transports are OTLP/gRPC and OTLP/HTTP protobuf:
 
 ```bash
 OTEL_EXPORTER_OTLP_PROTOCOL=grpc
@@ -359,51 +359,44 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4317
 
 Use `http/protobuf` and port `4318` for OTLP/HTTP. Unsupported protocols fail startup. Telchar exposes no Prometheus endpoint. Telemetry is bounded and omits protocol bodies, NAR contents, secrets, raw authentication material, request identities, derivation paths, and execution identities from metric attributes.
 
-`OTEL_SDK_DISABLED=true` (case-insensitive) disables remote traces, metrics and logs,
-including remote audit delivery. It creates no exporter runtime. Local diagnostics
-remain controlled by `RUST_LOG`; explicit audit records still go to stderr even when
-that filter suppresses ordinary INFO. Configure local log retention when selecting
-this mode. Endpoint/protocol settings are unused while the SDK is disabled.
+`OTEL_SDK_DISABLED=true` (case-insensitive) disables remote traces, metrics, logs,
+and audit, creating no exporter runtime. Endpoint/protocol settings are unused.
+`RUST_LOG` still controls local diagnostics; explicit audit bypasses it to stderr.
+Configure local retention in this mode.
 
 ### Frontend telemetry limits
 
-Each `serve-stdio` process uses one telemetry runtime worker, independent of host
-CPU count. Daemon and allocation-worker runtime policies are separate. Trace and
-log export queues hold at most 256 records each, with batches of at most 64;
-exports have a one-second timeout. Telemetry shutdown waits at most three seconds.
-Collector availability does not control protocol relay or local diagnostics.
-Completed callback service workers are joined and removed during normal acceptance.
-The NixOS service sets both file-descriptor limits to 524288. Callback listener
-resource exhaustion closes admission and retries at 100 ms intervals for up to
-30 seconds. Admission resumes when descriptor allocation recovers. Listener
-termination or exhausted recovery propagates to daemon supervision, allowing
-systemd's failure restart policy to restore service. Existing callback workers
-continue during transient pressure. SSH/store ping alone does not establish
-Nomad execution readiness.
+Each `serve-stdio` process uses one telemetry runtime worker regardless of CPU
+count; daemon and allocation-worker policies differ. Trace/log queues hold 256
+records each, batches at most 64, with one-second exports and at most three-second
+shutdown. Collector outages do not control relay or local diagnostics.
 
-An isolated 32-CPU-host probe measured seven threads, 11,496 KiB RSS and eight file
-descriptors per idle frontend; four concurrent frontends used 28 threads. These are
-observations, not configured resource ceilings. The IPC peer was simulated and the
-collector unavailable; these measurements do not establish SSH or active-build
-capacity. Connected frontend/daemon/PostgreSQL and collector tests separately
-verify protocol-only stdout and shared trace correlation.
+The daemon joins/removes completed callback workers during normal acceptance.
+NixOS sets soft/hard file-descriptor limits to 524288. Callback listener resource
+exhaustion closes admission, retrying every 100 ms for up to 30 seconds; existing
+workers continue. Admission resumes on recovery. Listener termination or exhausted
+recovery reaches daemon supervision for systemd failure restart. SSH/store ping
+alone does not establish Nomad execution readiness.
+
+An isolated 32-CPU-host probe observed seven threads, 11,496 KiB RSS, and eight
+file descriptors per idle frontend; four frontends used 28 threads. These are not
+resource ceilings or SSH/active-build capacity evidence: IPC was simulated and
+the collector unavailable. Separate connected frontend/daemon/PostgreSQL/collector
+tests verify protocol-only stdout and trace correlation.
 
 ### Worker telemetry
 
-The gateway and allocation worker link `telchar-telemetry`. Their resource service names
-are `telchar` and `telchar-nomad-worker`; each reports its binary package version.
-Both use the OTLP protocol and endpoint settings above, defaulting to gRPC on
-`http://127.0.0.1:4317` (HTTP/protobuf defaults to port 4318). Local events go to
-stderr, independently of the collector. Export queues and shutdown are bounded;
-collector unavailability does not change a build result.
+Both binaries use `telchar-telemetry`, reporting service names `telchar` and
+`telchar-nomad-worker` with package versions. OTLP settings above default to gRPC
+at `http://127.0.0.1:4317` (HTTP/protobuf: 4318). Local events go to stderr.
+Bounded exports/shutdown and collector outages do not change build results.
 
-Worker INFO reports the admitted derivation path, lifecycle phases, input/output
-summaries, counts and durations. Terminal worker ERROR events include error kind
-and a diagnostic bounded by `TELCHAR_MAXIMUM_DIAGNOSTIC_BYTES`.
-A phase still running after ten seconds emits periodic `worker.phase.running`
-events. These indicate liveness, not a percentage of build work completed.
-The reporter stops before its phase completion event. Phase duration metrics use
-only phase and outcome dimensions, never paths or allocation IDs.
+Worker INFO reports admitted paths, phases, input/output summaries, counts, and
+durations. Terminal ERROR includes error kind and a diagnostic bounded by
+`TELCHAR_MAXIMUM_DIAGNOSTIC_BYTES`. After ten seconds, phases emit periodic
+`worker.phase.running` for liveness, not completion percentage. Reporting stops
+before phase completion. Duration metrics label only phase/outcome, not paths or
+allocation IDs.
 
 ```bash
 RUST_LOG=info,telchar_nomad_worker=debug
@@ -411,43 +404,36 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
 ```
 
-Worker DEBUG includes additional store paths, per-path transfer details and builder
-output, without a separate opt-in. Builder output is arbitrary build-script text;
-DEBUG copies it into local and exported diagnostics. Authentication credentials
-and environment dumps are not added by worker instrumentation. Existing client
-build-log delivery is independent of the tracing filter and remains live-only.
-These variables must be set in the worker process environment, not only on the gateway.
+DEBUG copies paths, transfer details, and arbitrary builder output into local and
+exported diagnostics without another opt-in. Instrumentation adds no authentication
+credentials or environment dumps, but builds can print secrets. Live-only client
+logs are independent of tracing. Set these variables on the worker, not just the gateway.
 
 ### Server build lifecycle
 
-Server INFO records shared-build leader/follower selection, durable result reuse,
-queue entry and admission. `server.phase.started`, `server.phase.completed`, and
-`server.phase.failed` describe `queue`, `substitute`, `execute`, `follow`,
-`await-terminal`, and `validate-outputs` operations. Durations use monotonic time;
-failures include error kind rather than arbitrary error text. Phase success means
-the operation returned normally: substitution can still miss, and a follower wait
-can return a failed shared result. Existing build completion/failure events report
-the terminal outcome.
+Server INFO records leader/follower selection, result reuse, queue entry/admission,
+and `server.phase.started`, `server.phase.completed`, or `server.phase.failed`
+for `queue`, `substitute`, `execute`, `follow`, `await-terminal`, and `validate-outputs`.
+Durations are monotonic; failures label kind, not arbitrary error text. Normal phase
+return is not build success: substitution can miss and followers can receive failed
+results. Build completion/failure events report terminal outcome.
 
-Long phases emit `server.phase.running` every ten seconds without catch-up bursts.
-These indicate waiting or ongoing work, not measured build progress. Reporters stop
-before the phase completion/failure event. For Nomad, `execute` includes placement,
-worker execution and callback output collection; it does not assert the builder
-is already running.
+Long phases emit `server.phase.running` every ten seconds without catch-up bursts,
+stopping before completion/failure. These show liveness, not measured progress.
+Nomad `execute` includes placement, execution, and callback output collection;
+it does not imply the builder has started.
 
-`RUST_LOG=info,telchar=debug` includes `server.build.paths` and
-`server.build.output`. Nomad output is copied once at callback receipt rather than
-once per attached client; local/static-SSH output is copied at the execution callback.
-DEBUG text can contain arbitrary builder output, including secrets printed by builds.
-Client log forwarding is independent of these diagnostic copies. No NAR payloads,
-capability tokens, argv, or environment dumps are added by this instrumentation.
+`RUST_LOG=info,telchar=debug` adds `server.build.paths` and `server.build.output`.
+Output is copied at Nomad callback receipt or the local/SSH execution callback,
+not per client. DEBUG may contain secrets printed by builds. Client forwarding is
+independent. Instrumentation adds no NAR payloads, capability tokens, argv, or
+environment dumps.
 
 ### Upload latency traces
 
-Operation-level TRACE spans and events cover frontend connection/envelope/relay boundaries,
-worker opcode reception, QueryValidPaths decoding, daemon batch queries,
-daemon connection/handshake, and response write/flush. Enable selected targets in the
-**server process** environment, not just the calling Nix client:
+TRACE covers frontend connection/envelope/relay, worker opcode reception,
+QueryValidPaths decoding, daemon batch queries, connection/handshake, and response
+write/flush. Set selected targets on the **server process**, not just the client:
 
 ```bash
 RUST_LOG=info,telchar::store=trace,telchar::service=trace,telchar::runtime=trace
@@ -460,22 +446,18 @@ sshd `SetEnv` must also set the filter. Frontend stderr travels over SSH to the
 client; capture `nix copy ... 2>frontend-trace.log`. Never redirect frontend
 stdout, which carries the Nix protocol, into diagnostic output.
 
-Events carry monotonic `elapsed_us` durations. Opcode-read duration includes client
-idle time; daemon query duration includes any requested substitution; response
-flush duration is cumulative since response writing began. Console timestamps have
-second resolution; use journal timestamps plus duration fields rather than
-subtracting console timestamps. The frontend envelope event supplies `session_id`
-to correlate with the daemon session. The IPC envelope propagates the frontend
-OpenTelemetry context; frontend and daemon session spans share a trace ID.
+Events carry monotonic `elapsed_us`: opcode reads include client idle time, queries
+include requested substitution, and flush time starts at response writing. Use
+journal timestamps/durations, not second-resolution console timestamp differences.
+The envelope supplies `session_id` for daemon correlation and propagates
+OpenTelemetry context, sharing the frontend/daemon trace ID.
 
-The same spans export through the configured OTLP endpoint. An operator-owned
-OpenTelemetry Collector can route `traces` to its `debug` exporter for console
-inspection or a trace backend for duration queries. Local journal capture requires
-no collector; absent collectors may produce exporter diagnostics. TRACE adds work
-when enabled, so compare timings with logging disabled before claiming throughput
-improvements. Events omit payloads, paths, argv, environment values, and subprocess
-stderr; counts and bounded status fields remain available. Relay events occur at
-first bytes and completion, not per buffer.
+These spans also export over OTLP; route collector `traces` to `debug` or a trace
+backend. Journal capture needs no collector, though its absence can cause exporter
+diagnostics. Compare timings with logging disabled before claiming throughput
+gains: TRACE adds work. Events omit payloads, paths, argv, environment values, and
+subprocess stderr, retaining counts/bounded status. Relay events mark first bytes
+and completion, not each buffer.
 
 `checks.x86_64-linux.nixos-query-trace` captures fresh one-path and 100-derivation
 uploads plus independent missing-path CLI comparisons in an isolated NixOS VM.
@@ -502,7 +484,7 @@ TLS keys belong to the proxy. Workload identity or HMAC authentication is still 
 
 ## Upgrades and release checks
 
-For the current alpha, qualify each exact OCI archive produced by the revision being deployed. Do not infer compatibility from an image tag.
+For this alpha, qualify the exact OCI archive being deployed, not its image tag.
 
 Deployment procedure:
 
@@ -524,14 +506,14 @@ Run the curated release verification:
 ./scripts/check-release.sh
 ```
 
-The script runs formatting, workspace checks, Clippy, isolated integration tests, package builds, and selected NixOS workload and recovery contracts. `NIXPKGS_ALLOW_UNFREE=1 nix flake check --impure --no-build` is useful as an evaluation-only check; it does not build or execute the release suite.
+The script runs formatting, workspace checks, Clippy, isolated integration tests, release-tooling tests, live security scans, packages, OCI checks, and selected NixOS workload/recovery contracts. `NIXPKGS_ALLOW_UNFREE=1 nix flake check --impure --no-build` is useful as an evaluation-only check; it does not build or execute the release suite.
 
 ## Unsupported expectations
 
 Do not rely on Telchar for:
 
 - hostile tenant isolation;
-- automatic build retries;
+- automatic retries of build failures (Nomad infrastructure retries are opt-in);
 - log replay;
 - Telchar-owned binary-cache protocols;
 - floating content-addressed derivations;

@@ -1,6 +1,6 @@
 # Nomad backend
 
-The Nomad backend submits one deterministic batch job for each admitted shared build. A packaged `telchar-nomad-worker` runs inside the allocation and opens the data connection back to Telchar.
+For each admitted shared build, Telchar submits a deterministic batch job. Its `telchar-nomad-worker` opens a callback connection to the gateway.
 
 ```text
 Telchar submits job
@@ -11,7 +11,7 @@ Telchar submits job
   → live logs and exact outputs return to Telchar
 ```
 
-Nomad placement and autoscaling are external concerns. Allocation state `complete` is not build success; every declared output must be validated, imported, and confirmed in the gateway store.
+Operators control placement and autoscaling. Allocation state `complete` does not prove build success: every declared output must be validated, imported, and confirmed in the gateway store.
 
 ## API and callback endpoints
 
@@ -23,9 +23,9 @@ The Nomad API endpoint and transfer endpoint are separate settings:
 
 Telchar's callback listener is plaintext WebSocket. Public `wss://` requires an operator-managed reverse proxy or load balancer. The proxy must preserve upgrades and the subprotocol, disable retries, and keep its idle timeout above Telchar's transfer idle timeout.
 
-A backend may instead configure `callback_connect`. Telchar then renders bridge networking and a Consul Connect sidecar upstream into every generated execution group. The worker connects to the configured loopback `transfer_endpoint`; Envoy carries that connection over Connect mTLS to the gateway callback service. `source_service`, `destination_service`, and `local_bind_port` are operator authority. Consul intentions should allow only the generated source service to reach the gateway destination service. Connect protects and authorizes transport; workload identity or HMAC callback authentication remains mandatory and still binds the exact backend, job, allocation, and task.
+With `callback_connect`, Telchar adds bridge networking and a Consul Connect sidecar upstream to each execution group. The worker connects to the loopback `transfer_endpoint`; Envoy routes it over mTLS to the gateway callback service. Operators set `source_service`, `destination_service`, and `local_bind_port`; restrict Consul intentions to that source/destination pair. Connect protects transport but does not replace workload identity or HMAC authentication of the exact backend, job, allocation, and task.
 
-The allocation opens the connection; Telchar never discovers Nomad client addresses or dials arbitrary allocations. The first binary TLNW message is `Authenticate`. Text messages, wrong subprotocols, invalid phases, and oversized messages fail closed. WebSocket is only transport; TLNW defines the authenticated session and transfer state.
+The allocation initiates; Telchar never discovers client addresses or dials allocations. TLNW defines authentication and transfer state over WebSocket. The first binary message must be `Authenticate`; text, wrong subprotocols, invalid phases, and oversized messages fail closed.
 
 ## Authentication
 
@@ -37,7 +37,7 @@ Configure a JWKS URL, audience, and optional CA certificate. Telchar verifies th
 
 ### HMAC capability
 
-Telchar can sign a short-lived capability with a protected backend key. The allocation receives the scoped capability and an ephemeral request-signing key, not the backend signing key. The capability binds protocol version, backend, namespace, deterministic job, shared-build digest, expiry, and nonce. Callback authentication also verifies the worker-reported allocation against the exact configured Nomad job and task. Replay, expiry, scope, and request binding are checked before transfer.
+A protected backend key signs a short-lived capability. The allocation receives that capability and an ephemeral request-signing key, never the backend key. Scope binds protocol version, backend, namespace, deterministic job, shared-build digest, expiry, and nonce. Authentication checks replay, expiry, scope, request binding, and the reported allocation against the exact job and task before transfer.
 
 HMAC provides authentication and integrity. On `ws://`, it does not hide tokens, paths, derivation metadata, logs, or NAR data from the network.
 
@@ -48,19 +48,19 @@ The worker uses the configured Nix store or daemon. Common choices are:
 - a mounted host Nix daemon with a persistent warm store;
 - an allocation-local daemon or store with ordinary substituters.
 
-The gateway independently supports either a host daemon socket or a sibling Nomad task running a dedicated Nix daemon. For the sibling topology, bind persistent operator storage to `/nix/store` and `/nix/var/nix`, and bind the daemon-socket directory into Telchar. Keep the Nix database and store together across rescheduling. Telchar needs only the socket; it does not mount or mutate the sidecar store directly.
+The gateway can use a host daemon socket or a dedicated sibling Nix-daemon task. For a sibling, persist `/nix/store` and `/nix/var/nix` together across rescheduling; mount only its socket directory into Telchar, which does not manipulate the sidecar store directly.
 
-Mounting daemon sockets and persistent directories is privileged operator policy. Telchar does not create arbitrary mounts or allow clients to select the store.
+Operators control privileged socket/directory mounts. Telchar does not create arbitrary mounts or let clients select stores.
 
-For each path in the complete admitted closure manifest, the worker checks the allocation store and requests only paths that are still invalid. Ordinary allocation-side Nix configuration may provide warm or pre-populated paths before callback startup, but the current callback flow does not invoke substitution or local realization between its validity check and input request.
+The worker checks every path in the admitted closure manifest and requests only invalid paths. Allocation-side Nix configuration can warm the store before callback startup; the callback does not substitute or realize paths between validity checks and requests.
 
-The manifest is transfer authority. Store availability changes traffic volume, not which paths may be requested. NARs are streamed in ordered, non-interleaved chunks with exact paths, offsets, sizes, and final markers. Empty chunks, gaps, overlap, interleaving, duplicate paths, early completion, late completion, and aggregate-limit violations fail closed. Transfer memory is bounded; output imports use bounded spooling and may retain a small complete NAR in memory before spilling to disk.
+Only manifest paths may be requested, regardless of store availability. NAR chunks carry exact paths, offsets, sizes, and final markers in non-interleaved order. Empty chunks, gaps, overlaps, interleaving, duplicates, early/late completion, and aggregate-limit violations fail closed. Memory and output spooling are bounded; small complete NARs may remain in memory before spilling to disk.
 
 ## Optional prestart task
 
-A backend may add one Nomad lifecycle `prestart` task in the same job and task group. It has operator-controlled driver configuration, bounded resources, and a configured Nomad kill timeout. That value controls termination grace; it is not a standalone runtime deadline for the prestart command. Typical uses include preparing `nix.conf`, cache credentials, proxies, mounts, or allocation directories.
+A backend may add one `prestart` task in the build's job/group to prepare `nix.conf`, credentials, proxies, mounts, or directories. Operators configure its driver, bounded resources, and kill timeout. The timeout is termination grace, not a prestart runtime deadline.
 
-Client data is never interpolated into the prestart command or driver configuration. Failure prevents the build task from starting and terminates the attempt without retry.
+Client data is never interpolated into the command or driver configuration. Prestart failure prevents build startup and terminates the attempt without retry.
 
 ## Optional allocation sidecars
 
@@ -77,13 +77,11 @@ Templates supply `destination` under `local/` and `data`; Nomad renders them wit
 client build data is never interpolated into these tasks. Do not embed credentials
 in environment values or template literals published in Nomad job specifications.
 
-Sidecars use Nomad's `prestart` lifecycle with `sidecar = true`, share the build
-allocation's bridge network, and are stopped by Nomad after the main task exits.
-Startup means the task is running, not that its application is ready. Exporters
-must tolerate transient receiver startup and flush within their configured kill
-timeout. A failed sidecar can fail the allocation under the group's no-restart
-policy. Sidecar installation is optional and does not add a telemetry dependency
-to Telchar's build protocol.
+Sidecars use `prestart` with `sidecar = true`, share the allocation's bridge
+network, and stop after the main task exits. Running does not mean application
+readiness: exporters must tolerate receiver startup and flush within their kill
+timeout. Sidecar failure can fail the allocation under the no-restart policy.
+Optional telemetry sidecars do not add a build-protocol dependency.
 
 At most eight sidecars are accepted. Names must be unique and cannot be `build`,
 `prestart`, or start with `connect-proxy-`. Environment maps allow at most 64 entries,
@@ -96,11 +94,11 @@ belong to deployment configuration, not Telchar.
 
 After the complete input closure is valid, the worker runs normal-mode `BuildDerivation` through its configured Nix daemon.
 
-The worker emits bounded `LogChunk` frames during `BuildDerivation`. After protocol validation, the callback publishes each chunk to every process-local Nix client currently attached to the exact shared build. Leader and follower sessions receive chunks in callback order before the terminal result.
+During `BuildDerivation`, the worker sends bounded `LogChunk` frames. The callback validates and publishes them in order to attached process-local leader and follower sessions before the terminal result.
 
-Each attached session has an independent byte-bounded queue controlled by `live_log_queue_bytes`. Callback and build execution threads never wait for client writes. When a slow session exceeds its queue, Telchar drops its oldest queued chunks and sends `\n[telchar: earlier build logs truncated]\n` before the retained chunks. A slow or disconnected client never fails the remote build. Log bytes remain live-only: Telchar does not store them in PostgreSQL or replay them after process restart or callback reconnect.
+Each session has a byte-bounded `live_log_queue_bytes` queue. Execution and callback threads never wait for client writes. Overflow drops oldest chunks and prepends `\n[telchar: earlier build logs truncated]\n` to retained output; slow or disconnected clients do not fail the build. Client delivery is live-only, without restart/reconnect replay. Optional [log archives](operations.md#stores-and-retention) are separate; PostgreSQL never stores log bytes.
 
-After `BuildDerivation` succeeds, the worker returns only the exact declared output paths. Fixed-output method, algorithm, digest, and Nix content-address metadata remain bound to the admitted build specification through the job and callback protocol. Telchar checks metadata, references, NAR identity and structure, expected path set, admitted content authority, and gateway-store registration before acknowledging each output.
+After `BuildDerivation` succeeds, the worker returns exactly the declared outputs. The job and callback bind fixed-output method, algorithm, digest, and Nix content-address metadata to the admitted specification. Before acknowledging each output, Telchar checks metadata, references, NAR identity/structure, expected paths, content authority, and gateway registration.
 
 Missing, extra, corrupt, duplicate, oversized, out-of-order, or rejected output data fails the build.
 
@@ -108,13 +106,13 @@ Missing, extra, corrupt, duplicate, oversized, out-of-order, or rejected output 
 
 Telchar persists the backend name, deterministic job ID, expected outputs, and admitted build specification. Callback replay records separately retain bounded allocation and nonce identity. It never stores secret credentials, capabilities, NAR bodies, or logs in PostgreSQL.
 
-After restart it checks gateway outputs first; otherwise it resolves the persisted backend name against current operator configuration and adopts only the active attempt's deterministic job ID through that backend. Do not change a Nomad backend's endpoint or namespace under the same name while it owns in-flight work. The current worker does not reconnect after callback failure.
+After restart, Telchar checks gateway outputs first, then resolves the persisted backend name through current configuration and adopts only the active attempt's deterministic job ID. Never change that name's endpoint or namespace with work in flight. Workers do not reconnect after callback failure.
 
-`max_retries` controls infrastructure retries for each Nomad backend. It defaults to `0` and counts retries after the initial attempt, so `max_retries = 2` permits at most three attempts. Each attempt has a distinct persisted ordinal and deterministic Nomad job ID. Missing jobs, failed or lost allocations, and Nomad API transport failures may rotate to the next identity after bounded exponential backoff with jitter. The original BuildDerivation timeout covers submission, monitoring, backoff, and every retry; it never resets.
+`max_retries` defaults to `0` and counts infrastructure retries after the first attempt: `2` permits at most three attempts. Each has a persisted ordinal and deterministic job ID. Missing jobs, failed/lost allocations, and API transport failures may advance the identity after bounded exponential backoff with jitter. The original BuildDerivation timeout spans submission, monitoring, backoff, and all retries; it never resets.
 
-`cleanup_timeout_seconds` sets one shared API budget for each exact execution's cleanup attempt. It defaults to 30 seconds and accepts 1–120 seconds, at the Nomad group or backend level. Status, allocation checks, and non-purging stop requests share the remaining budget. Cleanup has a budget independent of the build deadline. Recovered status checks use this budget rather than the execution runtime limit. Each capacity-reconciliation pass shares an API deadline based on the shortest configured Nomad cleanup budget; individual requests also respect their backend budget. A cursor preserved across inventory reload continues after the last checked attempt so a stalled execution cannot monopolize successive passes. Database operations retain their own connection/query bounds rather than becoming part of the API deadline. A timeout leaves termination unconfirmed: durable obligations, capacity, and protected inputs remain retained until exact cleanup is established.
+`cleanup_timeout_seconds` defaults to 30 seconds, accepts 1–120 at group or backend level, and shares one API budget across status, allocation checks, and non-purging stops for an exact execution. It is independent of the build deadline and also bounds recovered status checks. Capacity reconciliation uses the shortest configured cleanup budget, with each request also respecting its backend budget. A cursor survives inventory reload so stalled executions cannot monopolize passes. Database connection/query bounds are separate. Timeout leaves termination unconfirmed and retains obligations, capacity, and inputs until exact cleanup.
 
-Lost allocations are treated as failed execution attempts, not proof that the worker process stopped. Telchar accepts possible duplicate execution: it requests a best-effort stop, releases the lost attempt's obligation, and permits bounded retry even if stop fails. Stopped jobs whose allocations are complete, failed, or lost satisfy reconciliation. Already-stopped jobs are observed without repeated stop requests. Callbacks without an active execution are logged and ignored; attempt-specific persistence fences prevent stale completion from overwriting successor or terminal results.
+A lost allocation is a failed attempt, not proof that its worker stopped. Telchar accepts possible duplicate execution: it requests a best-effort stop, releases the lost attempt's obligation, and allows bounded retry even if stop fails. Stopped jobs reconcile when all allocations are complete, failed, or lost; already-stopped jobs receive no further stop requests. Callbacks without active execution are logged and ignored. Attempt fences prevent stale completion from overwriting successor or terminal results.
 
 Timeout and cancellation stop only the active deterministic job without purging it and never retry execution. Callback-recorded build failures, transfer failures, invalid configuration, persistence failures, and client log delivery failures are terminal. A retry remains on the configured backend; Telchar does not move the build to another compatible backend. Stale callbacks from a replaced attempt fail identity resolution after the active job ID rotates.
 
@@ -126,7 +124,7 @@ Cache credentials and trust policy stay outside client requests and outside gene
 
 ## Configuration shape
 
-The callback listener is configured under `[backends.nomad_callback]`, not a top-level `[nomad_callback]` table. It is shared by all configured Nomad backends and is required whenever at least one named Nomad backend exists:
+All Nomad backends share the required `[backends.nomad_callback]` listener (not a top-level `[nomad_callback]`):
 
 ```toml
 [backends.nomad_callback]
@@ -140,9 +138,9 @@ shutdown_drain_timeout_seconds = 30
 maximum_jwks_bytes = 1048576
 ```
 
-Each `[[backends.nomad]]` entry is a defaults group. Arbitrary named child tables define actual Nomad backends, matching the SSH group hierarchy. Group values cascade into each child; child values override the group. Lists and structured tables replace the group value as a whole rather than merging. The child key is the backend name, so a separate `name` field is invalid.
+Each `[[backends.nomad]]` entry supplies defaults to named child backends, as in SSH configuration. Children override defaults; lists and structured tables replace rather than merge. The child key names the backend, so a `name` field is invalid.
 
-A named Nomad backend controls its own endpoint, namespace, node pool, credentials, capacity, retry count, placement constraints, resources, driver, `driver_config`, store, transfer authentication, transfer limits, and optional prestart task. Set `node_pool` on the group or named backend to submit jobs to a specific Nomad node pool; when omitted, it defaults to Nomad's `default` pool.
+Each backend configures endpoint, namespace, node pool, credentials, capacity, retries, constraints, resources, driver/`driver_config`, store, transfer authentication/limits, and optional prestart task. `node_pool` can be set on group or child and defaults to `default`.
 
 ```toml
 [[backends.nomad]]
@@ -161,11 +159,11 @@ node_pool = "builders-overflow"
 maximum_concurrent_builds = 2
 ```
 
-Both `primary` and `overflow` inherit the group system, namespace, and retry policy. Required values may be supplied by the group or by each named backend. Multiple defaults groups are supported, but backend names must remain unique across all groups.
+`primary` and `overflow` inherit system, namespace, and retries. Required values may come from group or child; names must be unique across all defaults groups.
 
 `maximum_concurrent_builds` limits logical builds using the backend; a retry keeps that logical build's permit while replacing its Nomad execution attempt. `max_retries` is bounded to `100` and should normally remain small.
 
-Dependency-producer locality is advisory. The callback captures `NodeID` from the verified exact allocation; only validated successful output completion publishes that producer location. A consumer selected for the same named Nomad backend receives a soft `${node.unique.id}` affinity with weight `50` toward the dependency producer node with the greatest sum of retained input NAR bytes. Scores saturate at `u64::MAX`; ties retain the existing lexicographically greatest node-ID preference. NAR sizes come from the current gateway input closure, not persisted producer records. The router does not query node capacity, reconstruct branches, or treat queued Nomad work as a reason to switch backends. Missing nodes permit ordinary scheduler placement; no locality constraint, reservation, resubmission, or execution-deadline change is introduced. Unknown location omits affinity. Output-only recovery and already-valid results do not invent producers.
+Locality is advisory. Validated successful output completion records `NodeID` from the verified allocation. Consumers on the same named backend receive soft `${node.unique.id}` affinity, weight `50`, toward the producer with the largest sum of retained input NAR bytes from the current gateway closure. Scores saturate at `u64::MAX`; ties choose the lexicographically greatest node ID. Unknown locations omit affinity; output-only recovery and already-valid results create no producer. Missing nodes allow normal placement. Routing does not query node capacity, reconstruct branches, or switch backends for queued work; locality adds no hard constraint, reservation, resubmission, or deadline change.
 
 Placement constraints are operator-supplied Nomad left target, operand, and right target values rendered directly into each generated job:
 
@@ -221,11 +219,11 @@ value = "aws-overflow"
 
 `memory_max_mb` is optional and maps to Nomad's maximum memory limit. When present it must be greater than or equal to `memory_mb`; omitting it preserves Nomad's standard hard-memory behavior. The field is accepted in default, resource-profile, and prestart resource tables.
 
-Selection is deterministic: no mapped feature selects `default`, exactly one mapped feature selects that profile, and multiple mapped profile features fail as ambiguous. Unrecognized required features remain ordinary backend incompatibility. Base backend constraints always remain in force; selected profile constraints are appended. A requested feature is workload placement input, not authenticated authorization. Operators retain authority through explicit feature advertisement, mappings, hard resource and priority bounds, placement constraints, and queue/concurrency limits.
+No mapped feature selects `default`; one selects its profile; multiple mapped features fail as ambiguous. Unknown required features remain incompatible. Profile constraints append to base constraints. Features request placement, not authorization: operators must bound advertisement, mappings, resources, priority, constraints, and queue/concurrency.
 
-The selected profile's `priority_default` is rendered into the Nomad job. The configured minimum and maximum reserve bounded policy for later operator-controlled adjustments; derivations cannot supply a numeric priority. Nomad priority affects preemption when enabled and does not order pending jobs. Telchar's dependency readiness and durable admission remain separate gates.
+Jobs use the selected `priority_default`; minimum/maximum bound later operator adjustments. Derivations cannot supply numeric priority. Nomad priority affects preemption when enabled, not pending-job order. Dependency readiness and Telchar admission remain separate gates.
 
-Profiles never infer CPU, memory, priority, or placement from derivation size, closure size, input count, or presumed workload cost. Placement constraints can select GPU-capable nodes but do not reserve a GPU. Bounded Nomad device reservations are deferred on the roadmap.
+Profiles do not infer CPU, memory, priority, or placement from derivation/closure size, input count, or presumed cost. Constraints can select GPU nodes but cannot reserve GPUs; device reservations remain roadmap work.
 
 Limits bound profile and constraint counts and field sizes, manifest count and bytes, individual and aggregate NAR sizes, metadata, buffers, per-frame log bytes, per-attached-session live-log queues, idle time, total runtime, connection lifetime, authentication, replay retention, and diagnostics. The callback enforces setup and output-collection phase deadlines in addition to the total connection lifetime. Reconnect limits remain strict configuration input but are not yet enforced because the current worker does not reconnect. Unknown fields or unsafe credential files fail startup.
 
