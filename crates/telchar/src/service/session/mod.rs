@@ -486,7 +486,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 execution.set_input_closure(closure)?;
                 drop(cached_input_roots);
                 execution.set_trace_context(telchar_telemetry::TraceContext::capture_current());
-                let requester_detached = std::cell::Cell::new(false);
+                let requester_detached = std::cell::Cell::new($detached.get());
                 let durable_execution_owned = std::cell::Cell::new(false);
                 let mut completion_owner = None;
                 let shared_build_key = admitted.shared_build_key();
@@ -888,13 +888,15 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             backend_kind = selected_target.kind().as_str(),
                             "request joined shared-build leader"
                         );
-                        nix_worker_protocol::write_stderr_frame(
-                            &mut output,
-                            nix_worker_protocol::StderrFrame::Next {
-                                message: b"identical build already in progress\n".to_vec(),
-                            },
-                        )?;
-                        output.flush()?;
+                        if !requester_detached.get() {
+                            nix_worker_protocol::write_stderr_frame(
+                                &mut output,
+                                nix_worker_protocol::StderrFrame::Next {
+                                    message: b"identical build already in progress\n".to_vec(),
+                                },
+                            )?;
+                            output.flush()?;
+                        }
                         let result = crate::service::activity::run("follow", || follower
                             .wait_timeout_with_logs(
                                 execution.timeout(),

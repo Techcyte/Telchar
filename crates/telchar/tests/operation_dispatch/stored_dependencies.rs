@@ -258,6 +258,7 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
     let root = tempfile::tempdir().unwrap();
     let started = root.path().join("started");
     let release = root.path().join("release");
+    let follower_release = root.path().join("follower-release");
     fs::write(root.path().join("opaque"), b"opaque").unwrap();
     let opaque = Command::new("nix-store")
         .args(["--add", root.path().join("opaque").to_str().unwrap()])
@@ -269,9 +270,11 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
         r#"let
       leaf = derivation {{ name = "multiple-detached-leaf"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; printf leaf > $out" ]; }};
       make = name: derivation {{ inherit name leaf; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf done > $out" ]; }};
-    in [ (make "multiple-detached-first") (make "multiple-detached-second") ]"#,
+      shared = derivation {{ name = "multiple-detached-shared"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "while [ ! -e {} ]; do :; done; printf shared > $out" ]; }};
+    in [ (make "multiple-detached-first") shared (make "multiple-detached-second") ]"#,
         started.display(),
-        release.display()
+        release.display(),
+        follower_release.display()
     );
     let instantiated = Command::new("nix-instantiate")
         .args(["--store", "local", "--expr", &expression])
@@ -279,15 +282,33 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
         .unwrap();
     assert!(instantiated.status.success(), "{instantiated:?}");
     let targets = String::from_utf8(instantiated.stdout).unwrap();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
-        [] as [(&str, String); 0],
+        [("TELCHAR_CONFIG", config.display().to_string())],
+    );
+    let mut leader = fixture.spawn_frontend();
+    let mut leader_input = leader.stdin.take().unwrap();
+    let mut leader_output = leader.stdout.take().unwrap();
+    complete_handshake(&mut leader_input, &mut leader_output);
+    let shared = targets.lines().nth(1).unwrap();
+    write_integer(&mut leader_input, 46);
+    write_integer(&mut leader_input, 1);
+    write_string(&mut leader_input, format!("{shared}!out").as_bytes());
+    write_integer(&mut leader_input, 0);
+    leader_input.flush().unwrap();
+    wait_for_path_state_for(
+        fixture.database.url(),
+        shared,
+        telchar::persistence::SharedBuildState::Running,
+        Duration::from_secs(10),
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
     complete_handshake(&mut input, &mut output);
     write_integer(&mut input, 46);
-    write_integer(&mut input, 3);
+    write_integer(&mut input, 4);
     write_string(&mut input, opaque.as_bytes());
     for target in targets.lines() {
         write_string(&mut input, format!("{target}!out").as_bytes());
@@ -321,6 +342,19 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
         thread::sleep(Duration::from_millis(10));
     }
     fs::write(&release, b"release").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = fixture.database.connect().query_one("SELECT count(*) FROM request_attachments JOIN build_requests USING (request_id) WHERE derivation_path = $1", &[&shared]).unwrap().get::<_, i64>(0);
+        if count >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached request did not join shared build"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&follower_release, b"release").unwrap();
     for target in targets.lines() {
         wait_for_path_state_for(
             fixture.database.url(),
@@ -329,6 +363,25 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
             Duration::from_secs(20),
         );
     }
+    loop {
+        let frame = read_integer(&mut leader_output);
+        if frame == nix_worker_protocol::STDERR_NEXT {
+            read_string(&mut leader_output);
+        } else {
+            assert_eq!(frame, STDERR_LAST);
+            break;
+        }
+    }
+    assert_eq!(read_integer(&mut leader_output), 1);
+    assert_eq!(read_string(&mut leader_output), format!("{shared}!out"));
+    assert_eq!(read_integer(&mut leader_output), 0);
+    assert_eq!(read_string(&mut leader_output), "");
+    for _ in 0..7 {
+        assert_eq!(read_integer(&mut leader_output), 0);
+    }
+    drop(leader_input);
+    drop(leader_output);
+    assert!(leader.wait().unwrap().success());
     fixture.finish();
 }
 
