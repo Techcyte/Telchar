@@ -193,6 +193,9 @@ fn load_cached_derivation(
     Ok(contents)
 }
 
+pub type StoredRealizations =
+    std::collections::BTreeMap<Vec<u8>, Vec<nix_worker_protocol::BuildOutput>>;
+
 struct StoredBuilds<'a, B: ?Sized> {
     backend: &'a mut B,
     roots: &'a mut dyn crate::store::export::TemporaryRoots,
@@ -207,14 +210,91 @@ struct StoredBuilds<'a, B: ?Sized> {
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
-    fn load(mut self, paths: &[std::path::PathBuf]) -> io::Result<Vec<BuildRequest>> {
+    fn load(&mut self, paths: &[std::path::PathBuf]) -> io::Result<Vec<BuildRequest>> {
         for path in paths {
             self.visit(path).inspect_err(|error| {
             tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes = self.completed.len() + self.visiting.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
         })?;
             tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
         }
-        Ok(self.builds)
+        Ok(std::mem::take(&mut self.builds))
+    }
+
+    fn output_hashes(
+        &mut self,
+        path: &std::path::Path,
+        mask: bool,
+        visiting: &mut BTreeSet<std::path::PathBuf>,
+        hashes: &mut std::collections::BTreeMap<
+            (std::path::PathBuf, bool),
+            std::collections::BTreeMap<Vec<u8>, String>,
+        >,
+    ) -> io::Result<std::collections::BTreeMap<Vec<u8>, String>> {
+        let key = (path.to_path_buf(), mask);
+        if let Some(hashes) = hashes.get(&key) {
+            return Ok(hashes.clone());
+        }
+        if visiting.contains(path) {
+            return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
+        }
+        if visiting.len() >= self.limits.maximum_depth {
+            return Err(stored_load_error(
+                StoredLoadFailurePhase::DependencyDepthLimit,
+            ));
+        }
+        visiting.insert(path.to_path_buf());
+        if hashes.keys().map(|(known, _)| known).chain(visiting.iter()).collect::<BTreeSet<_>>().len() > self.limits.maximum_nodes
+        {
+            return Err(stored_load_error(
+                StoredLoadFailurePhase::DependencyNodeLimit,
+            ));
+        }
+        self.roots.retain(path.as_os_str().as_encoded_bytes())?;
+        let contents = load_cached_derivation(
+            path,
+            self.backend,
+            &mut self.remaining_bytes,
+            &mut self.derivations,
+        )?;
+        let stored = derivation::parse(&contents)?;
+        let result = if stored
+            .outputs
+            .iter()
+            .all(|(_, _, algorithm, _)| !algorithm.is_empty())
+        {
+            outputs::stored_fixed_hashes(&stored)?
+        } else {
+            let mut inputs = std::collections::BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
+            for (input, names) in &stored.input_derivations {
+                let input_path =
+                    std::path::Path::new(std::str::from_utf8(input).map_err(io::Error::other)?);
+                let child = self.output_hashes(input_path, false, visiting, hashes)?;
+                let contents = self.derivations.get(input_path).unwrap();
+                let fixed = derivation::parse(contents)?
+                    .outputs
+                    .iter()
+                    .all(|(_, _, algorithm, _)| !algorithm.is_empty());
+                for name in names {
+                    let hash = child
+                        .get(name)
+                        .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
+                    inputs.entry(hash.clone()).or_default().insert(if fixed {
+                        b"out".to_vec()
+                    } else {
+                        name.clone()
+                    });
+                }
+            }
+            let hash = outputs::hash_hex(&outputs::stored_hash(&stored, &inputs, mask));
+            stored
+                .outputs
+                .iter()
+                .map(|(name, _, _, _)| (name.clone(), hash.clone()))
+                .collect()
+        };
+        visiting.remove(path);
+        hashes.insert(key, result.clone());
+        Ok(result)
     }
 
     fn visit(&mut self, path: &std::path::Path) -> io::Result<()> {
@@ -403,6 +483,55 @@ impl BuildRequest {
             builds: Vec::new(),
         }
         .load(derivation_paths)
+    }
+
+    pub fn load_stored_builds_with_realizations(
+        derivation_paths: &[std::path::PathBuf],
+        backend: &mut (impl crate::store::export::StoreExportBackend + ?Sized),
+        roots: &mut dyn crate::store::export::TemporaryRoots,
+        backends: &[BackendTarget],
+        limits: StoredBuildLimits,
+    ) -> io::Result<(Vec<Self>, StoredRealizations)> {
+        let mut loader = StoredBuilds {
+            backend,
+            roots,
+            backends,
+            remaining_bytes: limits.maximum_bytes,
+            limits,
+            peak_depth: 0,
+            derivations: Default::default(),
+            visiting: BTreeSet::new(),
+            completed: BTreeSet::new(),
+            builds: Vec::new(),
+        };
+        let builds = loader.load(derivation_paths)?;
+        let mut realizations = std::collections::BTreeMap::new();
+        let mut hashes = std::collections::BTreeMap::new();
+        for build in &builds {
+            let path = std::path::Path::new(
+                std::str::from_utf8(build.derivation_path()).map_err(io::Error::other)?,
+            );
+            let output_hashes =
+                loader.output_hashes(path, true, &mut BTreeSet::new(), &mut hashes)?;
+            let outputs = build
+                .expected_outputs()
+                .iter()
+                .map(|(name, path)| {
+                    nix_worker_protocol::BuildOutput::new(
+                        format!(
+                            "sha256:{}!{}",
+                            output_hashes.get(name).ok_or_else(unsupported_request)?,
+                            std::str::from_utf8(name).map_err(io::Error::other)?
+                        ),
+                        std::str::from_utf8(path)
+                            .map_err(io::Error::other)?
+                            .to_owned(),
+                    )
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            realizations.insert(build.derivation_path().to_vec(), outputs);
+        }
+        Ok((builds, realizations))
     }
 
     fn load_stored_with_inputs(
