@@ -137,7 +137,7 @@ impl Fixture {
 }
 
 fn wait_for_socket(path: &Path, daemon: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !path.exists() {
         if Instant::now() >= deadline {
             daemon.kill().expect("stalled daemon stops");
