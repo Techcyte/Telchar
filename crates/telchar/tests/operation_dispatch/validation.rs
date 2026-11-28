@@ -115,6 +115,48 @@ fn mismatched_build_derivation_system_is_rejected_before_execution() {
 }
 
 #[test]
+fn single_target_unsupported_modes_preserve_wire_rejection() {
+    for operation in [9, 46] {
+        for mode in [1, 2] {
+            let mut fixture = FrontendFixture::spawn(None);
+            let mut input = fixture.frontend.stdin.take().unwrap();
+            let mut output = fixture.frontend.stdout.take().unwrap();
+            complete_handshake(&mut input, &mut output);
+            write_integer(&mut input, operation);
+            write_integer(&mut input, 1);
+            write_string(
+                &mut input,
+                b"/nix/store/11111111111111111111111111111111-mode.drv!out",
+            );
+            write_integer(&mut input, mode);
+            input.flush().unwrap();
+            let mut expected = Vec::new();
+            write_integer(&mut expected, STDERR_ERROR);
+            write_string(&mut expected, b"Error");
+            write_integer(&mut expected, 0);
+            write_string(&mut expected, b"Error");
+            write_string(
+                &mut expected,
+                if operation == 9 {
+                    b"unsupported BuildPaths request"
+                } else {
+                    b"unsupported BuildPathsWithResults request"
+                },
+            );
+            write_integer(&mut expected, 0);
+            write_integer(&mut expected, 0);
+            let mut response = vec![0; expected.len()];
+            output.read_exact(&mut response).unwrap();
+            assert_eq!(response, expected);
+            drop(input);
+            drop(output);
+            assert!(fixture.frontend.wait().unwrap().success());
+            fixture.finish();
+        }
+    }
+}
+
+#[test]
 fn multiple_direct_store_targets_explain_daemon_offload_mode() {
     direct_store_target_rejection(46);
 }
