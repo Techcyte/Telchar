@@ -4,6 +4,7 @@
   telchar,
   common,
   clientPackage ? pkgs.nix,
+  captureRequests ? false,
 }:
 let
   inherit (common)
@@ -115,7 +116,7 @@ let
             printf 'agent_socket=%s\n' "''${SSH_AUTH_SOCK-}"
             printf 'display=%s\n' "''${DISPLAY-}"
           } > /tmp/telchar-forced-command-evidence
-          exec env OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp-collector:4317 TELCHAR_IPC_SOCKET=/run/telchar/daemon.sock TELCHAR_AUTHENTICATED_KEY="$fingerprint" ${telchar}/bin/telchar serve-stdio
+          exec ${pkgs.lib.optionalString captureRequests "${pkgs.python3}/bin/python3 ${./capture-worker.py} /tmp/telchar-client-requests "}env OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp-collector:4317 TELCHAR_IPC_SOCKET=/run/telchar/daemon.sock TELCHAR_AUTHENTICATED_KEY="$fingerprint" ${telchar}/bin/telchar serve-stdio
         '';
       };
       environment.etc."ssh/sshd_config.d/telchar-test.conf".text = ''

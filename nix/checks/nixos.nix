@@ -50,10 +50,10 @@ import ./nixos/oci.nix {
   nixos-query-trace = import ./nixos/import-connections.nix (checkArgs // { traceQueries = true; });
 }
 // import ./nixos/module.nix checkArgs
-// import ./nixos/local.nix checkArgs
+// import ./nixos/local.nix (checkArgs // { captureRequests = true; })
 // {
   nixos-nix-2-36-local =
-    (import ./nixos/local.nix (checkArgs // { clientPackage = nix236; })).nixos-fixed-output-local;
+    (import ./nixos/local.nix (checkArgs // { clientPackage = nix236; captureRequests = true; })).nixos-fixed-output-local;
   nixos-nix-2-36-remote-build =
     (import ./nixos/recovery.nix (checkArgs // { clientPackage = nix236; })).nixos-remote-build-contract;
   nixos-nix-2-36-direct-store =
