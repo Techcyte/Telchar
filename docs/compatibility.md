@@ -47,14 +47,20 @@ daemon is not asked to build the graph. Operators can configure all three limits
 keep depth conservatively bounded to avoid recursive stack exhaustion.
 See [operations](operations.md#stores-and-retention).
 
-Connection `SetOptions` controls keep-going. Without it, execution stops at the
-first failure and keyed results omit unstarted targets, matching pinned Nix
-2.34.9. With keep-going, unrelated targets execute and failed dependents receive
-status 10. Results preserve requested order and duplicate entries. Stock Nix's
-goal scheduling may finish unrelated work before a failed prerequisite; Telchar's
-serial traversal deliberately does not start later work after that failure. `BuildPaths`
-returns an aggregate error instead of a keyed result vector. Unsupported modes
-and invalid output-path targets remain fail-closed.
+Multi-target requests default to keep-going: unrelated targets execute after an
+ordinary build failure, while failed dependents receive status 10 and the request
+still fails overall. Explicit connection `SetOptions` overrides this default,
+including disabling keep-going. Pinned Nix 2.34.9's `ssh-ng` transport sends no
+`SetOptions`, so its CLI `--keep-going` flag does not change this default. This is
+an intentional difference from stock daemon defaults, not a retry policy.
+
+With keep-going explicitly disabled, execution stops at the first failure and
+keyed results omit unstarted targets. Stock Nix's goal scheduling may finish
+unrelated work before a failed prerequisite; Telchar's serial traversal does not
+start later work after that failure. Results preserve requested order and duplicate
+entries. `BuildPaths` returns an aggregate error instead of a keyed result vector.
+Unsupported modes, invalid output-path targets and infrastructure failures remain
+fail-closed. Single-target execution and response behavior are unchanged.
 
 Telchar deliberately treats plain `.drv` targets as build requests, whereas stock
 Nix treats them as opaque store paths. Output selection retains split-on-`!`
