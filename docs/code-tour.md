@@ -1,6 +1,6 @@
 # Code tour
 
-This guide maps Telchar's source tree to stable architectural boundaries. Read [Architecture](design.md) first for system contracts.
+Source map. Read [Architecture](design.md) for lifecycle and trust boundaries. Paths below are repository-relative unless a crate-local prefix is clear.
 
 ## Fast orientation
 
@@ -19,9 +19,9 @@ PostgreSQL migrations live in `crates/telchar/migrations/`. Nix packaging and ex
 
 ### 1. Ingress and daemon composition
 
-A stock Nix client reaches the restricted `telchar serve-stdio` command configured by `nix/nixos-module.nix`. `crates/telchar/src/main.rs` performs CLI dispatch; `runtime.rs` owns frontend and daemon process composition. Identity normalization and the bounded local envelope live under `service::identity` and `service::ipc`.
+`nix/nixos-module.nix` configures restricted `telchar serve-stdio` ingress. `main.rs` dispatches commands; `runtime.rs` composes processes. `service::identity` normalizes identity and `service::ipc` encodes the bounded local envelope.
 
-Production environment configuration is captured at composition. In particular, `store/runtime.rs` parses the optional gateway-store endpoint once and constructs explicit query, import, export, closure, retention, and local-build dependencies. Lower-level environment constructors remain convenience APIs, not production orchestration.
+`store/runtime.rs` captures gateway-store configuration once and constructs query, transfer, retention, and build dependencies. Lower-level environment constructors are convenience APIs, not production composition.
 
 Start with:
 
@@ -50,7 +50,7 @@ For operation behavior, see `crates/telchar/tests/operation_dispatch.rs` and its
 
 ### 3. Validation, configuration, and backend selection
 
-The public crate API is grouped by domain rather than mirroring every source file:
+Public API domains:
 
 - `telchar::backend`: backend contracts plus local, static SSH, and routing APIs;
 - `telchar::build`: admitted build requests;
@@ -61,7 +61,18 @@ The public crate API is grouped by domain rather than mirroring every source fil
 - `telchar::fixture`: real-Nix and trace test infrastructure;
 - `telchar::persistence`: durable domain operations.
 
-`build/mod.rs` validates `BuildDerivation` shape, preserves fixed-output authority, and computes semantic identity; `build/derivation.rs` parses bounded stored derivations. `service/config/` separates the public model, raw TOML, helpers, and validation. `service/config_reload.rs` validates and publishes transactional static SSH inventory and Nomad credential reloads. `service/metrics.rs` defines bounded-cardinality OTLP instruments used across scheduling, backends, cache, transfer, retention, and Nomad, while `crates/telchar-telemetry/src/lib.rs` composes local tracing and OTLP exporters. `crates/telchar-telemetry/tests/` verifies generic export behavior; gateway and worker `tests/telemetry.rs` verify their binary integration using the shared `tests/telemetry/collector.rs` receiver. Gateway `tests/operation_dispatch/protocol.rs` verifies `SetOptions` export through its frontend fixture. `service/activity.rs` reports server phase boundaries. `service/post_build_hook.rs` owns the bounded post-success executable hook. `backend/routing.rs` selects a compatible operator-configured target, rejects ambiguous Nomad resource-profile selectors, and constructs its exact executor.
+| Boundary | Source |
+| --- | --- |
+| Request validation, fixed-output authority, semantic identity | `build/mod.rs` |
+| Bounded stored derivations | `build/derivation.rs` |
+| Config model, TOML, validation | `service/config/` |
+| Transactional SSH inventory and Nomad token reload | `service/config_reload.rs` |
+| Backend/resource-profile selection | `backend/routing.rs` |
+| Metrics and phase boundaries | `service/metrics.rs`, `service/activity.rs` |
+| Tracing/exporters | `crates/telchar-telemetry/src/lib.rs` |
+| Post-success hooks and durable delivery | `service/post_build_hook.rs`, `service/hook_delivery.rs` |
+
+Exporter tests live in `crates/telchar-telemetry/tests/`; gateway and worker `tests/telemetry.rs` use `tests/telemetry/collector.rs`. `tests/operation_dispatch/protocol.rs` covers frontend `SetOptions` export.
 
 ### 4. Gateway store
 
@@ -112,7 +123,7 @@ Persistence integration authority is split into:
 - `backend/static_ssh/health.rs`: SSH plus Nix worker-protocol readiness and schedulability;
 - `nomad/backend.rs`: deterministic jobs, bounded resource-profile rendering, submission, monitoring, adoption, and exact cancellation.
 
-The standalone `telchar executor` command is composed in `runtime.rs`; `service/executor_service.rs` owns its IPC boundary and `persistence/executor.rs` owns durable execution records. See `executor_service.rs` and `executor_execution.rs` for authority. This service is distinct from the daemon's directly constructed local backend. Backend registration remains deliberately direct; no speculative plugin framework exists.
+`telchar executor` is a separate service, not the daemon's local backend. `runtime.rs` composes it; `service/executor_service.rs` owns IPC and `persistence/executor.rs` owns records. Tests: `executor_service.rs`, `executor_execution.rs`.
 
 ### 7. Nomad callback
 
@@ -139,7 +150,7 @@ Never edit an applied migration. Add the next numbered migration and tests.
 
 Integration tests are organized by behavior. Larger suites use a small root fixture module plus focused files:
 
-- `operation_dispatch.rs` with focused protocol/store, admission/lifecycle, scheduling/coalescing, cancellation/disconnect, log, and backpressure modules under `operation_dispatch/`; current modules are `protocol`, `store_transfer`, `validation`, `build_admission`, `build_cleanup`, `build_completion`, `build_logs`, `queueing`, `coalescing`, `request_state`, `cancellation`, `detached_completion`, and `backpressure`;
+- `operation_dispatch.rs` and `operation_dispatch/`: protocol/store, validation, admission, cleanup, completion, logs, queues, coalescing, request state, cancellation, disconnect, and backpressure;
 - the four `persistence_*.rs` suites listed above;
 - `service_config.rs` with `service_config/{core,environment,nomad,static_ssh}.rs`;
 - `nomad_backend.rs` with `nomad_backend/{client,execution,identity,rendering}.rs`;
@@ -162,7 +173,7 @@ Release-relevant files:
 Full process and PostgreSQL qualification (including worker stores and doctests):
 
 ```text
-nix build -L --no-link .#checks.x86_64-linux.workspace-tests
+nix build -L --no-link --builders '' .#checks.x86_64-linux.workspace-tests
 ```
 
 Flake evaluation authority remains:
@@ -192,11 +203,4 @@ NIXPKGS_ALLOW_UNFREE=1 nix flake check --impure --no-build
 
 ## Safe change workflow
 
-1. Identify the owning boundary.
-2. Read the production symbol and closest integration test.
-3. Add the narrowest failing authoritative test.
-4. Make the smallest production change.
-5. Run focused tests, diagnostics, workspace checks, and relevant Nix checks.
-6. For protocol changes, update exact byte contracts and real-Nix fixtures.
-7. For schema changes, add a migration plus failure and restart coverage.
-8. For backend changes, preserve exact persisted identity and fail-closed recovery.
+Read the owning implementation and closest test, reproduce the failure, make the smallest fix, then run focused and relevant workspace/Nix checks. Protocol changes need byte contracts and real-Nix fixtures; schema changes need append-only migrations and failure/restart coverage. Preserve exact backend identity and fail-closed recovery. See [AGENTS.md](../AGENTS.md) for development rules.

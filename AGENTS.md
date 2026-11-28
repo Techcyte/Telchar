@@ -4,7 +4,7 @@
 
 Telchar is a self-hosted Nix build gateway, not a CI scheduler. Stock Nix clients use `ssh-ng`; Telchar validates and coalesces requests, queues them fairly, executes on local Nix, static SSH, or Nomad, and returns validated outputs through the gateway store.
 
-This file is a navigation map and change checklist. Read the owning implementation and its closest tests before changing behavior; do not rediscover the entire repository for every question.
+Read the owning implementation and closest tests before changing behavior. Use the links and source map below rather than surveying the whole repository.
 
 - [README](README.md): product scope, deployment entry points, development commands.
 - [Architecture](docs/design.md): lifecycle, trust boundaries, durability, non-goals.
@@ -85,7 +85,7 @@ The public library groups APIs into `backend`, `build`, `fixture`, `nomad`, `per
 - **Single-active ownership.** PostgreSQL lease generations fence durable writes using database time. Ownership loss closes admission and shuts down the daemon. This is not active/active or a complete HA design.
 - **Migrations are append-only.** Never edit applied SQL. Add the next numbered file and register it in `persistence/migrations.rs`; preserve ledger/checksum/future-version validation. Every added mutable durable table needs its ownership trigger in the same migration. Add migration and restart/fencing coverage.
 - **Bounded, secret-free control plane.** Keep NAR bodies, secret material, signatures, and logs out of PostgreSQL. Preserve transfer/time/resource bounds and low-cardinality metrics. Frontend stdout carries protocol bytes, never diagnostics. Secrets belong in protected files, not world-readable generated Nix configuration.
-- **Keep product boundaries.** No automatic build retries, native TLS termination, binary-cache service, hostile multi-tenancy, or arbitrary job scheduling. Public WSS requires operator-owned TLS termination.
+- **Keep product boundaries.** No generic automatic retries, native TLS termination, binary-cache service, hostile multi-tenancy, or arbitrary job scheduling. Nomad infrastructure retries are opt-in; ordinary build failures remain terminal. Public WSS requires operator-owned TLS termination.
 
 ## Development and validation
 
@@ -106,7 +106,7 @@ nix develop -c cargo test --locked -p telchar --test shared_build_recovery
 nix develop -c cargo test --locked -p telchar-nomad-worker
 ```
 
-Most gateway integration suites live in `crates/telchar/tests/` and are named after their behavior. Large suites such as `operation_dispatch`, `service_config`, `nomad_backend`, and `ipc_frontend` have root `.rs` targets plus focused subdirectories. Shared PostgreSQL fixtures live in `crates/telchar-test-support/`; admitted-request helpers live in `tests/support/` inside the gateway crate. Exporter tests live in `crates/telchar-telemetry/tests/`; gateway and worker process telemetry tests live in their respective crates' `tests/telemetry.rs`. Their shared OTLP receiver lives in repository-root `tests/telemetry/collector.rs`. Real-Nix fixtures live in `crates/telchar/src/fixture/`; protocol contracts in `crates/nix-worker-protocol/tests/`; worker tests in `crates/telchar-nomad-worker/tests/`.
+Gateway integration tests live in `crates/telchar/tests/`; large suites have a root target and focused subdirectory. Shared PostgreSQL fixtures: `crates/telchar-test-support/`; admitted-request helpers: gateway `tests/support/`; real-Nix fixtures: gateway `src/fixture/`. Protocol, telemetry, and worker crates own their tests. Gateway/worker `tests/telemetry.rs` share `tests/telemetry/collector.rs`.
 
 ### Workspace and flake checks
 
@@ -114,12 +114,12 @@ Most gateway integration suites live in `crates/telchar/tests/` and are named af
 nix develop -c cargo fmt --all -- --check
 nix develop -c cargo check --locked --workspace
 nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
-nix build -L --no-link .#checks.x86_64-linux.workspace-tests
+nix build -L --no-link --builders '' .#checks.x86_64-linux.workspace-tests
 NIXPKGS_ALLOW_UNFREE=1 nix flake check --impure --no-build
 
-nix build --no-link .#telchar .#telchar-nomad-worker
+nix build --no-link --builders '' .#telchar .#telchar-nomad-worker
 # Example real stock-client VM contract
-nix build --no-link .#checks.x86_64-linux.nixos-fixed-output-local
+nix build --no-link --builders '' .#checks.x86_64-linux.nixos-fixed-output-local
 ```
 
 Run available language-server diagnostics before builds. Inspect all test output; report failures and skipped/unrun checks explicitly. Never claim an evaluation-only check ran builds or integration tests.
@@ -127,13 +127,13 @@ Run available language-server diagnostics before builds. Inspect all test output
 Important distinctions:
 
 - Local-only qualification must pass `--builders ''` to outer `nix build` commands. Host Nix builder configuration can otherwise dispatch package or VM derivations to live Telchar infrastructure even when inner test stores are disposable. Verify selected builders in live output.
-- Full process/PostgreSQL integration authority is `checks.x86_64-linux.workspace-tests`. `nix/checks/workspace.nix` compiles once using cached Crane dependencies, restores the original Cargo source/target paths in a NixOS VM, then runs `tests/workspace.sh` as a nonroot NSS user. Packages (including doctests) retain separate execution groups, with four test threads per binary by default (`RUST_TEST_THREADS` overrides this). Environment-sensitive contracts use explicit configuration or exact-test subprocesses; never mutate the test process environment. The gateway's canonical-store boundary remains separate from worker-owned stores; see `tests/canonical-store.md`. A VM-capable Linux builder with KVM is required. `library-tests` remains a sandbox-compatible subset, not a replacement for the workspace check.
+- Full process/PostgreSQL authority is `checks.x86_64-linux.workspace-tests`: cached Crane compilation, then `tests/workspace.sh` in a Linux/KVM VM as a nonroot NSS user. Packages/doctests run in separate groups, four threads per binary (`RUST_TEST_THREADS` overrides). See [canonical-store commands](tests/canonical-store.md) for path restoration and separate gateway/worker stores. `library-tests` is only a sandbox-compatible subset. Environment-sensitive tests must use explicit configuration or subprocesses, never mutate the test process environment.
 - Run real-Nix/PostgreSQL fixtures as a non-root user with process/socket permissions. Helpers start isolated stores and databases; do not redirect them at production state. Nix fixtures also hold a cross-process lock; waiting on another test process is not necessarily a hung test. Do not bypass fixture locking to force parallelism.
 - Some tests are deliberately ignored for private-store namespace or helper-process reasons. Reasons live beside the tests. Do not blanket-enable, add ignores, or remove tests to get green output.
 - VM checks require a VM-capable Nix builder and can be expensive. Pick checks from `nix/checks/nixos.nix` and its imported modules for the changed boundary.
 - Rust CI compilation, formatting, lint, release-tooling tests and full workspace integration results are Nix checks. The live security scan (`check-advisory-exceptions.py` and `cargo deny`) intentionally remains outside cached Nix results so advisory freshness and exception expiry are checked on each run.
 - CI authority is `.github/workflows/ci.yml`. Curated release verification is `./scripts/check-release.sh`: Rust checks, security scans, packages, OCI and selected VM contracts. Neither path provisions AWS resources. It is not synonymous with building every flake check.
-- Service boundary: `nix build --no-link .#checks.x86_64-linux.nixos-service-boundary`. Provider credential helper tests belong to telchar-gateway. Release tooling tests: `nix build -L --no-link .#checks.x86_64-linux.release-tooling`.
+- Additional checks: `nixos-service-boundary` and `release-tooling` under `checks.x86_64-linux`. Provider credential helper tests belong to telchar-gateway.
 
 ## Deployment and release pitfalls
 
@@ -145,4 +145,4 @@ Important distinctions:
 - `nix/packages.nix` defines packages and four x86 OCI archives: gateway, Nix-daemon sidecar, Nomad worker, SSH ingress. Native ARM CI/release jobs build, scan and publish the ARM64 Nomad worker archive. Keep runtime UID/GID, credential and volume ownership, and frontend authorization aligned.
 - Versions use `YYYY.M.PATCH`. `scripts/prepare-release.py` coordinates the four crate manifests, workspace and fuzz lockfiles, and `nix/packages.nix`; do not bump only one authority. Hook delivery is manually approved and exact-version-only, with no moving `latest` tag. Do not publish or run version-changing release tooling for routine development.
 
-Keep this guide focused on stable boundaries and verified commands. Update it when those change; keep detailed designs, configuration examples, and compatibility matrices in their owning documents.
+Keep this map current; put detailed designs, examples, and compatibility evidence in their owning documents.

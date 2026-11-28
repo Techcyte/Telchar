@@ -1,12 +1,12 @@
 # IPC and transfer messages
 
-This document records message shapes that Telchar executes today. Statements under **Executable authority** are enforced by production code and tests. Statements under **Observed authority** describe behavior exercised against supported Nix clients or the deployed Nomad topology. Statements under **Inference** are explanatory and are not protocol guarantees.
+Wire formats and transfer rules. **Executable authority** describes code/test contracts; **Observed authority** records qualification, not general guarantees; **Inference** explains the design.
 
 ## Local frontend IPC
 
 ### Purpose
 
-The SSH frontend authenticates the external requester, constructs one bounded identity envelope, and then relays the Nix worker-protocol byte stream over a Unix socket to the Telchar daemon. The local IPC layer does not reinterpret Nix worker operations after the envelope.
+The authenticated SSH frontend sends one identity envelope, then relays worker-protocol bytes over a Unix socket without reinterpreting them.
 
 ### Executable authority
 
@@ -58,7 +58,7 @@ Bounds:
 | error code | 256 |
 | error message | 4,096 |
 
-The optional audit identity JSON is bounded to 8 KiB within the total envelope. Individual public identity strings are bounded to 256 bytes; at most 64 certificate principals are accepted, with control characters rejected. It carries authentication method, public key/certificate details and sshd source address/port. Default version 2 bytes are unchanged when audit is disabled. Version 1 envelopes without trace context remain decodable; audit does not change the external stock Nix worker protocol.
+Audit JSON allows 8 KiB within the envelope, 256 bytes per public identity string, and 64 certificate principals; control characters are rejected. It contains authentication method, public key/certificate details, and sshd source address/port. Audit-disabled sessions use version 2; version 1 without trace context remains decodable. External Nix protocol bytes are unaffected.
 
 Strings must be non-empty. Wrong magic, unsupported version, invalid error flag, trailing bytes, truncation, invalid UTF-8, and bound violations fail closed. The daemon applies a five-second default envelope-read timeout, then removes that timeout before handing the stream to the Nix session.
 
@@ -149,11 +149,11 @@ Each `InputNar` carries `NarMetadata` plus raw NAR payload:
 - byte offset;
 - final-chunk marker.
 
-Chunks are ordered and non-interleaved. Empty chunks, gaps, overlap, early completion, late completion, path changes, hash changes, individual limits, and aggregate limits fail closed. The gateway now records bounded aggregate input-transfer diagnostics: manifest path count, requested/transferred path count, requested/transferred NAR bytes, and total phase duration. It does not log NAR contents.
+Chunks are ordered and non-interleaved. Empty chunks, gaps, overlap, incorrect completion, identity changes, and exceeded individual/aggregate limits fail closed. Diagnostics record manifest/requested/transferred counts, requested/transferred NAR bytes, and phase duration—not contents.
 
 ### Build, logs, and outputs
 
-`BuildStarted` identifies the admitted derivation. `LogChunk` metadata carries a monotonic sequence number; payload contains bounded log bytes. After validating phase, sequence, and size, the gateway publishes each payload to every process-local Nix client attached to the exact shared build. Each attachment has an independent byte-bounded queue. Overflow drops oldest queued chunks and produces an explicit truncation marker without blocking the callback or failing execution. Logs are not stored in PostgreSQL or replayed after restart.
+`BuildStarted` identifies the derivation. `LogChunk` contains a monotonic sequence number and bounded log bytes. The gateway checks phase, sequence, and size, then publishes to clients attached to that shared build. Independent bounded queues drop oldest chunks with a truncation marker; slow clients cannot block callbacks or fail execution. Logs are neither persisted in PostgreSQL nor replayed.
 
 For each expected output, the worker sends `OutputMetadata` followed by ordered `OutputNar` chunks. The gateway validates declared identity and authority, NAR structure and hash, references, exact path set, transfer bounds, and gateway registration. The current gateway sends an accepted `OutputReceipt` only after successful import; rejection terminates the callback. The protocol model reserves rejected receipts, but production does not emit them.
 
@@ -165,7 +165,7 @@ Production qualification exercised a `2,960`-path manifest where only two unreso
 
 ### Inference
 
-The transfer resembles selective cache filling, but Telchar is not a binary cache. The manifest is admission authority for one execution attempt; gateway validation and the Nix distributed-builder relationship remain authoritative for the returned build result.
+The manifest authorizes inputs for one attempt, not a general cache service. Gateway validation determines the returned result.
 
 ## Durable control-plane boundary
 

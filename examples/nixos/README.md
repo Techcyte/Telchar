@@ -1,8 +1,7 @@
 # Operator-owned NixOS compositions
 
-Telchar exports one service module (`nixosModules.telchar`, also `default`). These
-examples are ordinary files, not additional supported module exports. Copy and
-adapt the composition you need into your deployment repository.
+Telchar exports one service module: `nixosModules.telchar` (also `default`). These
+files are deployment examples, not module exports. Copy and adapt them.
 
 ## Local PostgreSQL and regular OpenSSH
 
@@ -24,11 +23,9 @@ identity adapter, then configure real authorized keys:
 }
 ```
 
-`local.nix` explicitly provisions PostgreSQL, orders Telchar after database setup,
-grants access to the host Nix daemon, and creates retained GC-root storage.
-`openssh.nix` uses regular `services.openssh` with a restricted `Match User`
-command. It does not create a separate SSH daemon. Other host users retain their
-own SSH configuration.
+`local.nix` provisions PostgreSQL, startup ordering, host-daemon access, and GC-root
+storage. `openssh.nix` adds a restricted `Match User` command to `services.openssh`,
+not a separate daemon; other users keep their SSH configuration.
 
 The adapter consumes server-authenticated `ExposeAuthInfo` metadata. A client
 command alone cannot supply trustworthy identity. Do not allow clients to set
@@ -50,10 +47,10 @@ by the public Telchar service module. Supply `telcharSshCommand` as above.
 
 ## Minimal AWS gateway with static SSH builders
 
-Use two operator-provisioned NixOS EC2 instances in one private network: a
-single-active gateway with local PostgreSQL, and a trusted SSH builder. No Vault,
-RDS, Nomad, instance discovery, or AWS API credentials are required by this
-composition. It does not provision EC2 instances, security groups, or disks.
+Use two provisioned NixOS EC2 instances in one private network: a single-active
+gateway with local PostgreSQL and a trusted SSH builder. This composition needs
+no Vault, RDS, Nomad, discovery, or AWS API credentials. Provision instances,
+security groups, and disks separately.
 
 Gateway module:
 
@@ -94,12 +91,10 @@ execute generated deployment commands.
 
 ## AWS, Vault, external PostgreSQL, and Nomad workers
 
-`aws.nix` composes the dedicated-host example with `vault-aws.nix` and its
-`cache_credentials.py` helper. It illustrates the gateway deployment topology:
-EC2 instance-profile authentication, a persistent EBS volume and dedicated store,
-external PostgreSQL credentials, Vault-issued host certificates and Nomad tokens,
-and builds dispatched to an existing Nomad cluster. Telchar itself runs under
-systemd, **not inside Nomad**.
+`aws.nix` combines the dedicated host with `vault-aws.nix` and
+`cache_credentials.py`: EC2 instance-profile auth, persistent EBS/dedicated store,
+external PostgreSQL credentials, Vault host certificates/Nomad tokens, and an
+existing Nomad cluster. Telchar runs under systemd, **not inside Nomad**.
 
 Supply the Telchar package, an immutable worker image, and your Nomad endpoint:
 
@@ -132,11 +127,9 @@ DNS, and callback TLS termination must already exist. This example does not
 provision cloud infrastructure or certificate authorities. The callback URL uses
 WSS; Telchar's listener requires operator-owned TLS termination.
 
-Credentials are protected runtime files, never embedded in Nix configuration.
-Vault fetches candidates; installation validates and atomically replaces files.
-Nomad rotation signals Telchar with SIGHUP. Backend token consumption and reload
-are Telchar functionality; credential acquisition and installation are deployment
-responsibilities.
+Keep credentials in protected runtime files, not Nix configuration. Installation
+validates Vault candidates and replaces files atomically; Nomad rotation sends
+SIGHUP. Telchar consumes/reloads tokens; deployment tooling acquires/installs them.
 
 The production deployment and provider-specific tests belong to
 [telchar-gateway](https://github.com/Techcyte/telchar-gateway). These examples do

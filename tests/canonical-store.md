@@ -7,19 +7,16 @@ registration domain. A private noncanonical store cannot satisfy those contracts
 CI and release qualification build the complete Nix-owned result:
 
 ```bash
-nix build -L --no-link .#checks.x86_64-linux.workspace-tests
+nix build -L --no-link --builders '' .#checks.x86_64-linux.workspace-tests
 ```
 
-This requires a VM-capable Linux builder with KVM. Crane caches dependency
-compilation independently of source changes and precompiles all workspace test
-artifacts with debug assertions. The VM restores source, Cargo configuration and
-target artifacts to their original absolute paths before invoking the same
-package-partitioned runner offline. This preserves embedded `CARGO_BIN_EXE_*` and
-`CARGO_MANIFEST_DIR` paths and keeps Cargo responsible for doctests and target
-selection. The guest is a nonroot NSS user; the VM check result depends on every
-package group succeeding. Workspace output streams to the VM console and is
-copied as `workspace.log` to the test driver output (on failure, inspect the
-retained Nix build directory or use the interactive test driver).
+Requires Linux/KVM; `--builders ''` prevents host-configured remote dispatch.
+Crane caches dependencies and precompiles tests with debug assertions. The VM
+restores original source/config/target paths for embedded `CARGO_BIN_EXE_*` and
+`CARGO_MANIFEST_DIR`, then runs package groups offline as a nonroot NSS user.
+Cargo handles doctests and target selection; every group must pass. Output goes
+to the VM console and driver `workspace.log`. On failure inspect the retained
+build directory or interactive driver.
 
 For focused development, from the repository root inside the flake environment:
 
@@ -36,15 +33,12 @@ export TELCHAR_TEST_DAEMON_BIN="$PWD/target/debug/telchar"
 bash tests/workspace.sh --locked
 ```
 
-Arguments to `tests/workspace.sh` are Cargo options before the test separator.
-It runs every workspace package except `telchar-nomad-worker` inside the canonical
-runner, then runs the complete worker package outside that additional overlay.
-Worker contracts create their own gateway and worker stores; wrapping them in a
-third overlay exceeds Linux filesystem stacking depth. Both groups run serially,
-with no test exclusions within either package group. Do not wrap the workspace
-runner itself in `tests/canonical-store.sh`. Release-profile qualification needs
-a daemon built with the existing test endpoint seam enabled; production release
-packages must not enable that seam.
+`tests/workspace.sh` arguments are Cargo options before the test separator. It
+runs non-worker packages inside the canonical runner, then the worker package
+outside it: worker tests create their own stores, and a third overlay exceeds
+Linux stacking depth. Groups run serially without exclusions. Do not wrap the
+workspace runner in `tests/canonical-store.sh`. Release-profile tests need the
+test endpoint seam; production packages must not enable it.
 
 The runner requires Linux unprivileged user/mount namespaces, overlayfs, an existing
 `/nix/store` and `/nix/var/nix/daemon-socket` directory, Bash, util-linux and Nix.

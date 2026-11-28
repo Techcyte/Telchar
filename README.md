@@ -1,38 +1,29 @@
 # Telchar
 
-Telchar dispatches Nix builds across a changing pool of local, SSH, and Nomad workers. It matches each build to compatible capacity, shares duplicate work, and keeps requests queued when workers are busy or unavailable.
-
-Stock Nix clients connect over `ssh-ng` without plugins or patches.
+Telchar is a self-hosted Nix build gateway. It routes builds to compatible local, SSH, and Nomad workers, shares duplicate work, and queues requests when capacity is busy or unavailable. Stock Nix clients connect over `ssh-ng`, without plugins or patches.
 
 ```text
-stock Nix client
-  → OpenSSH forced command
-  → Telchar daemon
-  → local Nix, static SSH, or Nomad
-  → validated outputs in the gateway store
-  → normal Nix BuildResult
+stock Nix client → OpenSSH forced command → Telchar daemon
+  → local Nix, static SSH, or Nomad → validated gateway outputs → Nix BuildResult
 ```
 
 ## Status
 
-Telchar releases use `YYYY.M.PATCH` versions.
+Releases use `YYYY.M.PATCH` versions. Telchar supports classic input-addressed and fixed-output derivations in normal build mode, with PostgreSQL coordination, gateway substitution, per-subject queues, and exact-target restart recovery. Admitted builds can finish after the client disconnects.
 
-Telchar supports classic input-addressed and fixed-output derivations in normal build mode. It includes durable PostgreSQL coordination, duplicate suppression, gateway cache substitution, per-subject queue limits, exact-target restart recovery, bounded transfers, and client-independent execution.
+Limits:
 
-Current limits:
+- No floating content-addressed derivations. Build failures are terminal; [Nomad infrastructure retries](docs/nomad.md) are opt-in and disabled by default.
+- Authenticated clients share one trusted store domain.
+- Client logs are bounded and live-only; optional archives do not provide replay.
+- Deployments are single-active, not active/active.
+- TLS termination and binary caches belong to the deployment.
 
-- floating content-addressed derivations are not supported;
-- authenticated clients share one trusted store domain;
-- builds are not retried automatically;
-- logs are live and bounded, with no replay;
-- deployments are single-active;
-- Telchar does not terminate TLS or provide a binary cache.
-
-See [compatibility](docs/compatibility.md) and the [roadmap](docs/roadmap.md) for details.
+See [compatibility](docs/compatibility.md) for tested combinations and the [roadmap](docs/roadmap.md) for proposals.
 
 ## Quick start
 
-Telchar is packaged through the flake and includes a NixOS module:
+The flake includes a NixOS module:
 
 ```nix
 {
@@ -53,21 +44,19 @@ Telchar is packaged through the flake and includes a NixOS module:
 }
 ```
 
-The module manages the Telchar daemon, account, runtime/state directories, application configuration, and credential inputs. PostgreSQL provisioning, host Nix permissions, retained GC-root directories, SSH ingress, and credential acquisition belong to the deployment. The configuration above assumes those dependencies already exist.
+The module manages the daemon, account, runtime/state directories, configuration, and credential inputs. This example assumes the deployment already supplies PostgreSQL, host Nix permissions, retained GC-root directories, SSH ingress, and credentials.
 
-The flake exports `nixosModules.default` and `lib.sshForcedCommand`. [`examples/nixos`](examples/nixos/README.md) contains deployment compositions for local PostgreSQL, OpenSSH ingress, and AWS/Vault/Nomad.
-
-Before production deployment, read the [operator guide](docs/operations.md). Nomad deployments also need the [Nomad guide](docs/nomad.md) and may use the jobspec in [`examples/nomad`](examples/nomad/README.md).
+The flake exports `nixosModules.default` and `lib.sshForcedCommand`. See [`examples/nixos`](examples/nixos/README.md) for local PostgreSQL, OpenSSH, and AWS/Vault/Nomad compositions. Read the [operator guide](docs/operations.md) before deployment; Nomad also needs the [Nomad guide](docs/nomad.md) and optional [example jobspec](examples/nomad/README.md).
 
 ## Using a running gateway
 
 ### Configure the requesting client's SSH access
 
-Obtain the gateway's SSH hostname, port, login user, client credentials, and trusted host key or host CA from its operator. The examples below use `build.example.com:2222` and login user `telchar`; replace them with your deployment's values. Telchar ingress is a forced-command Nix endpoint, not an interactive shell.
+Ask the operator for the SSH hostname, port, user, credentials, and verified host key or CA. These examples use `build.example.com:2222` and user `telchar`. Ingress is a forced-command Nix endpoint, not a shell.
 
-For multi-user Nix, remote-builder SSH connections normally originate from the **requesting machine's root-owned Nix daemon**, not your interactive user. Install credentials and SSH configuration for that account. A successful connection as your user does not prove the daemon can connect. Single-user installations use the account running Nix instead.
+On multi-user Nix, SSH connections normally come from the **requesting machine's root-owned Nix daemon**. Configure that account, not just your interactive user. Single-user Nix uses the account running Nix.
 
-Add a host-specific entry to `/root/.ssh/config` (preserving other host entries):
+Add a host entry to `/root/.ssh/config`, preserving other entries:
 
 ```sshconfig
 Host build.example.com
@@ -81,12 +70,12 @@ Host build.example.com
     UserKnownHostsFile /root/.ssh/telchar-known-hosts
 ```
 
-Use the credential paths supplied by your operator. Omit `CertificateFile` only when the deployment accepts ordinary authorized keys rather than client certificates. Protect the private key and SSH configuration from other users; populate the known-hosts file with the operator-verified host key or host CA. Do not disable host verification to make a connection succeed.
+Use operator-supplied paths. Omit `CertificateFile` only if ingress accepts ordinary authorized keys. Protect the private key and configuration; populate known hosts from the verified key or CA. Do not disable host verification.
 
-Connection sharing depends on the client:
+Connection sharing differs by client:
 
-- Stock Nix manages sharing for `ssh-ng`. Setting the store's `max-connections` parameter above one makes Nix establish and reuse its own SSH master for concurrent connections from that store object. Do not add independent `ControlMaster`, `ControlPath`, or `ControlPersist` settings for the Telchar host.
-- Lix 2.93 and later call the system `ssh` without adding their own sharing options. Add sharing to the daemon account's host entry:
+- Stock Nix manages its own SSH master when the store's `max-connections` exceeds one. Do not add separate `ControlMaster`, `ControlPath`, or `ControlPersist` settings for this host.
+- Lix 2.93 and later use system `ssh` without adding sharing options. Add these to the daemon account's host entry:
 
   ```sshconfig
       ControlMaster auto
@@ -94,22 +83,22 @@ Connection sharing depends on the client:
       ControlPersist 60
   ```
 
-  The pinned Lix client is tested with this configuration through Telchar's forced-command ingress. The root-owned daemon also owns the control socket. Keep `ControlPath` short—especially on macOS, where Unix-domain socket paths have a smaller limit—and remove a stale socket if OpenSSH cannot recover it automatically. A persistent master keeps the authentication and server policy from when that connection was established; close it after changing credentials or ingress policy.
+  The pinned Lix client is tested with this setup. Keep the socket path short, especially on macOS. Remove a stale socket if OpenSSH cannot recover it; close persistent masters after credential or ingress-policy changes because they retain the original authentication and policy.
 
-  Lix 2.94, including Telchar's pinned 2.94.2 client, still accepts `max-connections` for `ssh-ng` and uses it to size its pool of protocol sessions. Lix has merged a later change that removes SSH-store connection pooling and the `max-connections` parameter; after that change reaches a release, OpenSSH multiplexing still avoids repeated authentication, but `max-connections` no longer increases parallel protocol sessions. Treat the URI parameter below as version-specific rather than a durable Lix interface.
+  Pinned Lix 2.94 accepts `max-connections` to size its protocol-session pool. An upstream change removes that pool and parameter; do not assume later releases retain them. SSH multiplexing avoids repeated authentication but does not itself create parallel protocol sessions.
 
-Check store access using the same account and configuration as the daemon:
+Check access using the daemon's account and configuration:
 
 ```bash
 sudo nix --extra-experimental-features nix-command store info \
   --store 'ssh-ng://telchar@build.example.com:2222?max-connections=5'
 ```
 
-See the [Nix SSH store documentation](https://nix.dev/manual/nix/stable/store/types/experimental-ssh-store) for the supported store parameters.
+See [Nix SSH store parameters](https://nix.dev/manual/nix/stable/store/types/experimental-ssh-store).
 
 ### Submit a build
 
-From a flake project with a default package:
+From a flake with a default package:
 
 ```bash
 nix build .#default \
@@ -118,61 +107,46 @@ nix build .#default \
   --option builders-use-substitutes true
 ```
 
-Replace `.#default` with your package attribute and `x86_64-linux` with a system supported by the gateway. Choose the builder's remote slot count and the store's `max-connections` value for the deployment's capacity; they are separate settings and commonly use the same bound. `--max-jobs 0` prevents local builds but still allows the client to fetch cached outputs. For persistent configuration and builder-field details, see the [Nix remote-build guide](https://nix.dev/manual/nix/stable/advanced-topics/distributed-builds).
+Replace the package and system as needed. The builder's slot count and store's `max-connections` are separate limits; size both for gateway capacity. `--max-jobs 0` prevents local builds but allows cached downloads. See [Nix remote builds](https://nix.dev/manual/nix/stable/advanced-topics/distributed-builds) for persistent configuration and builder fields.
 
-Direct `nix build --store ssh-ng://…` accepts one target in normal build mode. Cold dependencies are scheduled through Telchar's configured backends before their consumers; the gateway daemon need not execute every requested architecture. Dependency loading is bounded to 1,024 scheduled derivations, depth 128, and 64 MiB of exported derivation text. For multiple installables, use the local daemon with `--builders` as above. See [direct-store boundaries](docs/compatibility.md#direct-store-target-boundary).
+Direct `nix build --store ssh-ng://…` accepts one target in normal mode. Telchar schedules cold dependencies before their consumers; the gateway need not execute every requested architecture. Default graph limits are 4,096 distinct derivations visited, depth 128, and 64 MiB of exported derivation text, configurable by the operator. For multiple installables, use the local daemon with `--builders`. See [direct-store boundaries](docs/compatibility.md#direct-store-target-boundary).
 
-Keep the gateway store separate from the requesting client's store. **Execution workers must not delegate their Nix builds back to the same Telchar gateway**: a worker can otherwise join its own in-progress build and wait on itself. In particular, inspect the host daemon's remote-builder configuration when a Nomad worker mounts its Nix daemon socket.
+Keep gateway and requesting-client stores separate. **Workers must not delegate assigned builds back to the same gateway**: they can join their own in-progress build and wait on themselves. Check the host daemon's builder configuration when a Nomad worker mounts its socket. [Assigned execution](docs/compatibility.md#assigned-execution) explains the connection-scoped protection and originating-store lock hazard.
 
 ## Development
 
-Evaluate the flake and build the Nix-owned Rust qualification checks:
+Evaluate the flake and run Rust qualification:
 
 ```bash
 NIXPKGS_ALLOW_UNFREE=1 nix flake check --impure --no-build
-nix build -L --no-link .#checks.x86_64-linux.format \
+nix build -L --no-link --builders '' .#checks.x86_64-linux.format \
   .#checks.x86_64-linux.workspace-check .#checks.x86_64-linux.lint \
   .#checks.x86_64-linux.workspace-tests
 ```
 
-The workspace check compiles with cached Crane dependencies, then runs every
-package's unit, integration, and documentation tests in a NixOS VM, with four
-concurrent test threads per binary by default, as a
-nonroot account. It requires a VM-capable Linux builder (KVM); no host Cargo target
-or host daemon state is used. Live dependency/advisory checks remain outside
-cached Nix results so each full qualification checks current advisories and exception expiry.
-Pull requests run formatting and flake evaluation only. Required ARM and Nix jobs
-report skipped on pull requests; the required Rust job owns these lightweight
-checks. Merge groups, main pushes, and manual runs execute full qualification.
-Main pushes also populate caches and publish images. Queue admission is not
-build qualification; merge-group checks must pass before merging.
-For focused development, stock-client tests that require a shared canonical store can run through the
-[isolated canonical-store command runner](tests/canonical-store.md), without
-using the host Nix daemon or changing its store registration.
+`--builders ''` keeps qualification local rather than using host-configured remote builders. The workspace check compiles with cached Crane dependencies, then runs unit, integration, and documentation tests as a nonroot user in a NixOS VM. It needs Linux/KVM and defaults to four test threads per binary; it does not use host Cargo targets or daemon state. Live advisory checks run outside cached Nix results.
 
-Gateway outputs target `x86_64-linux`. The Nomad worker binary and OCI image
-also have native `aarch64-linux` packages.
+Pull requests run formatting and flake evaluation in the required Rust job; ARM and Nix jobs report skipped. Merge groups, main pushes, and manual runs execute full qualification. Main pushes also populate caches and publish images. Merge-group checks must pass before merging; queue admission alone is not qualification.
 
-Useful packages:
+Focused tests needing a shared canonical store can use the [isolated command runner](tests/canonical-store.md) without changing host store registration.
+
+Build gateway and worker packages/images on `x86_64-linux`:
 
 ```bash
-nix build .#telchar
-nix build .#telchar-nomad-worker
+nix build --no-link --builders '' .#telchar .#telchar-nomad-worker
+nix build --no-link --builders '' .#telchar-oci .#telchar-nix-daemon-oci \
+  .#telchar-nomad-worker-oci .#telchar-ssh-ingress-oci
 ```
 
-Reproducible OCI image archives are also flake packages:
+The worker also has native `aarch64-linux` packages. On an ARM host (or with configured emulation):
 
 ```bash
-nix build .#telchar-oci
-nix build .#telchar-nix-daemon-oci
-nix build .#telchar-nomad-worker-oci
-nix build .#packages.aarch64-linux.telchar-nomad-worker-oci
-nix build .#telchar-ssh-ingress-oci
+nix build --no-link --builders '' .#packages.aarch64-linux.telchar-nomad-worker-oci
 ```
 
-OCI images are published as `ghcr.io/techcyte/telchar`, `telchar-nomad-worker`, `telchar-nix-daemon`, and `telchar-ssh-ingress`. Use an exact `YYYY.M.PATCH` tag for a release or `main` for the latest unreleased main-branch build.
+See [ARM images](docs/arm-nomad-images.md) for publication and deployment details.
 
-The gateway and worker images are application runtimes. The Nix-daemon image provides an isolated gateway-store sidecar, and the optional SSH-ingress image provides restricted stock-Nix ingress. See the [operator guide](docs/operations.md) for deployment requirements and the [Nomad guide](docs/nomad.md) for worker configuration.
+Images are published under `ghcr.io/techcyte/` as `telchar`, `telchar-nomad-worker`, `telchar-nix-daemon`, and `telchar-ssh-ingress`. Use an exact release tag (`YYYY.M.PATCH`) or `main` for an unreleased main build. Gateway and worker images contain application runtimes; the daemon image supplies an isolated store sidecar, and the ingress image supplies restricted SSH access.
 
 ## Documentation
 
@@ -187,4 +161,4 @@ The gateway and worker images are application runtimes. The Nix-daemon image pro
 
 ## License
 
-Telchar is licensed under the [MIT License](LICENSE).
+[MIT](LICENSE).
