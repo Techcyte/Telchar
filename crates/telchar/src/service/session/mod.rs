@@ -962,15 +962,17 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     Ok(result) => result,
                     Err(error) => {
                         let unavailable = error.kind() == io::ErrorKind::Unsupported;
-                        crate::service::metrics::build_request_finished(
-                            request_started.elapsed(),
-                            "failed",
-                            Some(if unavailable {
-                                "unavailable"
-                            } else {
-                                execution_error_reason(&error)
-                            }),
-                        );
+                        if !$collect {
+                            crate::service::metrics::build_request_finished(
+                                request_started.elapsed(),
+                                "failed",
+                                Some(if unavailable {
+                                    "unavailable"
+                                } else {
+                                    execution_error_reason(&error)
+                                }),
+                            );
+                        }
                         tracing::error!(
                             event = if unavailable {
                                 "worker.build_derivation.execution_unavailable"
@@ -1721,7 +1723,9 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     let terminal = builds.peek().is_none();
                     let requested_system = admitted.system().as_bytes().to_vec();
                     let dependency_audit = audit.map(|audit| {
-                        audit.build(vec![String::from_utf8_lossy(admitted.derivation_path()).into_owned()])
+                        audit.build(vec![
+                            String::from_utf8_lossy(admitted.derivation_path()).into_owned(),
+                        ])
                     });
                     let path = admitted.derivation_path().to_vec();
                     let output_paths = admitted
