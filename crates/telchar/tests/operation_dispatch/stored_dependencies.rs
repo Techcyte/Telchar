@@ -107,15 +107,23 @@ fn several_stored_targets_share_one_execution() {
 
 #[test]
 fn multiple_target_failures_obey_connection_keep_going() {
-    for (operation, keep_going, dependency_failure) in [
-        (46, false, false),
-        (46, true, false),
-        (9, false, false),
-        (9, true, false),
-        (46, false, true),
-        (46, true, true),
+    for (operation, options, dependency_failure) in [
+        (46, Some(false), false),
+        (46, Some(true), false),
+        (9, Some(false), false),
+        (9, Some(true), false),
+        (46, Some(false), true),
+        (46, Some(true), true),
+        (46, None, false),
+        (9, None, false),
     ] {
-        let name = format!("{operation}-{keep_going}-{dependency_failure}");
+        let keep_going = options.unwrap_or(true);
+        let name = format!(
+            "{operation}-{}-{dependency_failure}",
+            options
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "default".to_owned())
+        );
         let expression = format!(
             r#"let
           failed = derivation {{ name = "multiple-failed-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
@@ -148,12 +156,14 @@ fn multiple_target_failures_obey_connection_keep_going() {
         let mut input = fixture.frontend.stdin.take().unwrap();
         let mut output = fixture.frontend.stdout.take().unwrap();
         complete_handshake(&mut input, &mut output);
-        write_integer(&mut input, 19);
-        for value in [0, u64::from(keep_going), 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] {
-            write_integer(&mut input, value);
+        if let Some(keep_going) = options {
+            write_integer(&mut input, 19);
+            for value in [0, u64::from(keep_going), 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] {
+                write_integer(&mut input, value);
+            }
+            input.flush().unwrap();
+            assert_eq!(read_integer(&mut output), STDERR_LAST);
         }
-        input.flush().unwrap();
-        assert_eq!(read_integer(&mut output), STDERR_LAST);
         write_integer(&mut input, operation);
         write_integer(&mut input, targets.len() as u64);
         for target in &targets {
@@ -241,6 +251,85 @@ fn multiple_target_failures_obey_connection_keep_going() {
         assert_eq!(count, if keep_going { 2 } else { 1 });
         fixture.finish();
     }
+}
+
+#[test]
+fn detached_multiple_targets_finish_and_retain_opaque_target() {
+    let root = tempfile::tempdir().unwrap();
+    let started = root.path().join("started");
+    let release = root.path().join("release");
+    fs::write(root.path().join("opaque"), b"opaque").unwrap();
+    let opaque = Command::new("nix-store")
+        .args(["--add", root.path().join("opaque").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(opaque.status.success(), "{opaque:?}");
+    let opaque = String::from_utf8(opaque.stdout).unwrap().trim().to_owned();
+    let expression = format!(
+        r#"let
+      leaf = derivation {{ name = "multiple-detached-leaf"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; printf leaf > $out" ]; }};
+      make = name: derivation {{ inherit name leaf; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf done > $out" ]; }};
+    in [ (make "multiple-detached-first") (make "multiple-detached-second") ]"#,
+        started.display(),
+        release.display()
+    );
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", &expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let targets = String::from_utf8(instantiated.stdout).unwrap();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [] as [(&str, String); 0],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 46);
+    write_integer(&mut input, 3);
+    write_string(&mut input, opaque.as_bytes());
+    for target in targets.lines() {
+        write_string(&mut input, format!("{target}!out").as_bytes());
+    }
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    wait_for_file_for(&started, Duration::from_secs(10), "leaf did not start");
+    let deleted = Command::new("nix-store")
+        .args(["--delete", &opaque])
+        .output()
+        .unwrap();
+    assert!(
+        !deleted.status.success(),
+        "opaque request target must be rooted: {deleted:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&deleted.stderr).contains("is still alive"),
+        "{deleted:?}"
+    );
+    fixture.frontend.kill().unwrap();
+    fixture.frontend.wait().unwrap();
+    drop(input);
+    drop(output);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stderr = fs::read_to_string(fixture.root.join("daemon.stderr")).unwrap();
+        if stderr.contains("worker.build_derivation.requester_detached") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{stderr}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&release, b"release").unwrap();
+    for target in targets.lines() {
+        wait_for_path_state_for(
+            fixture.database.url(),
+            target,
+            telchar::persistence::SharedBuildState::Succeeded,
+            Duration::from_secs(20),
+        );
+    }
+    fixture.finish();
 }
 
 #[test]

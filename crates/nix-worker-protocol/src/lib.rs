@@ -50,7 +50,7 @@ pub use requests::*;
 pub struct WorkerReader<R> {
     input: R,
     budget: SessionAllocationBudget,
-    keep_going: bool,
+    keep_going: Option<bool>,
 }
 
 impl<R: WorkerInput> WorkerReader<R> {
@@ -58,11 +58,11 @@ impl<R: WorkerInput> WorkerReader<R> {
         Self {
             input,
             budget: SessionAllocationBudget::new(limits),
-            keep_going: false,
+            keep_going: None,
         }
     }
 
-    pub fn keep_going(&self) -> bool {
+    pub fn keep_going(&self) -> Option<bool> {
         self.keep_going
     }
 
@@ -645,7 +645,7 @@ impl<R: WorkerInput> WorkerReader<R> {
             self.discard_byte_string(16_384)?;
         }
         self.input.complete_message();
-        self.keep_going = keep_going;
+        self.keep_going = Some(keep_going);
         Ok(())
     }
 

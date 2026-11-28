@@ -163,10 +163,10 @@
                 stock_client.fail(command)
                 gateway.fail("nix-store --check-validity " + shlex.quote(outputs[0]))
                 gateway.fail("nix-store --check-validity " + shlex.quote(outputs[1]))
-                if mode == "keep":
-                    gateway.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
-                    stock_client.succeed(nix + "copy --no-check-sigs --from " + store + " " + shlex.quote(outputs[2]))
-                    stock_client.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
+                # ssh-ng sends no SetOptions: both CLI forms use Telchar's keep-going default.
+                gateway.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
+                stock_client.succeed(nix + "copy --no-check-sigs --from " + store + " " + shlex.quote(outputs[2]))
+                stock_client.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
             gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select count(*) from shared_build_attempts where derivation_path like '%telchar-multiple-" + mode + "-leaf.drv'\" | grep -qx 1")
         stock_client.succeed(ssh + "timeout 90 nix-store --store " + store + " --realise " + shlex.quote(roots["build-paths"]))
         gateway.succeed("systemctl restart telchar-daemon.service")

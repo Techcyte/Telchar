@@ -103,8 +103,9 @@ fn decoded_options_retain_keep_going_and_consume_overrides() {
             reader.read_operation().unwrap(),
             nix_worker_protocol::WorkerOperation::SetOptions
         );
+        assert_eq!(reader.keep_going(), None);
         reader.complete_set_options().unwrap();
-        assert_eq!(reader.keep_going(), keep_going);
+        assert_eq!(reader.keep_going(), Some(keep_going));
         assert!(reader.into_inner().is_empty());
     }
 }

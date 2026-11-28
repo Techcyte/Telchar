@@ -83,7 +83,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
     }
 
     macro_rules! execute_admitted_build {
-        ($admitted:expr, $request_started:expr, $build_mode:expr, $requested_system:expr, $build_audit:expr, $failure_target:expr, $structured_failure:expr, $collect:expr, $write_success:expr $(,)?) => {{
+        ($admitted:expr, $request_started:expr, $build_mode:expr, $requested_system:expr, $build_audit:expr, $failure_target:expr, $structured_failure:expr, $collect:expr, $detached:expr, $write_success:expr $(,)?) => {{
             'execution: {
             let mut admitted = $admitted;
             let request_started = $request_started;
@@ -1012,7 +1012,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         return reject(&mut output, "request-lease-release", release_error_message(&error));
                     }
                     if let Some(build_audit) = build_audit.as_ref() { build_audit.completed("failed", Vec::new()); }
-                    if $collect && requester_detached.get() { return Ok(()); }
+                    $detached.set($detached.get() || requester_detached.get());
                     if !$collect && !requester_detached.get() {
                         if $structured_failure {
                             nix_worker_protocol::write_build_failure_response(
@@ -1304,7 +1304,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     build_audit.completed("succeeded", admitted.expected_outputs().iter()
                         .map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect());
                 }
-                if $collect && requester_detached.get() { return Ok(()); }
+                $detached.set($detached.get() || requester_detached.get());
                 if !requester_detached.get() {
                     crate::service::activity::run("respond", || $write_success(
                         &mut output,
@@ -1450,6 +1450,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
+                let request_detached = std::cell::Cell::new(false);
                 let _ = execute_admitted_build!(
                     admitted,
                     request_started,
@@ -1459,6 +1460,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     None,
                     true,
                     false,
+                    request_detached,
                     |output, version, already_valid, build: &BuildRequest| {
                         nix_worker_protocol::write_build_derivation_success_response(
                             output,
@@ -1511,10 +1513,35 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     )
                 });
                 let multiple = request.targets().len() > 1;
+                let request_detached = std::cell::Cell::new(false);
+                let mut completed_outputs = std::collections::BTreeSet::new();
+                let needs_roots = multiple
+                    || request.targets()[0].ends_with(b".drv")
+                    || request.targets()[0].contains(&b'!');
+                let mut graph_roots = match needs_roots
+                    .then(|| store_export.temporary_roots())
+                    .transpose()
+                {
+                    Ok(roots) => roots,
+                    Err(_) => {
+                        return reject(
+                            &mut output,
+                            "gateway-store-retention",
+                            "gateway store retention failed",
+                        );
+                    }
+                };
                 let mut outcomes = std::collections::BTreeMap::<Vec<u8>, (u64, String)>::new();
                 let mut derivation_paths = Vec::new();
                 for target in request.targets() {
                     if !target.ends_with(b".drv") && !target.contains(&b'!') {
+                        if multiple && graph_roots.as_mut().unwrap().retain(target).is_err() {
+                            return reject(
+                                &mut output,
+                                "gateway-store-retention",
+                                "gateway store retention failed",
+                            );
+                        }
                         let valid_paths = match store_query
                             .query_valid_paths([target.clone()].as_slice(), false)
                         {
@@ -1534,6 +1561,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         };
                         if valid_paths == [target.clone()] {
                             if multiple {
+                                completed_outputs
+                                    .insert(String::from_utf8_lossy(target).into_owned());
                                 outcomes.insert(target.clone(), (2, String::new()));
                                 continue;
                             }
@@ -1589,16 +1618,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     };
                     derivation_paths.push(derivation_path.to_path_buf());
                 }
-                let mut graph_roots = match store_export.temporary_roots() {
-                    Ok(roots) => roots,
-                    Err(_) => {
-                        return reject(
-                            &mut output,
-                            "gateway-store-retention",
-                            "gateway store retention failed",
-                        );
-                    }
-                };
+                let mut graph_roots = graph_roots.expect("stored graph requires temporary roots");
                 for derivation_path in &derivation_paths {
                     if graph_roots
                         .retain(derivation_path.as_os_str().as_encoded_bytes())
@@ -1741,6 +1761,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         Some(target.as_slice()),
                         with_results,
                         multiple,
+                        request_detached,
                         |output: &mut output::SessionOutput,
                          version,
                          cached,
@@ -1766,6 +1787,11 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     );
                     match succeeded {
                         Ok(()) => {
+                            completed_outputs.extend(
+                                output_paths
+                                    .iter()
+                                    .map(|path| String::from_utf8_lossy(path).into_owned()),
+                            );
                             outcomes
                                 .insert(path, (if already_valid { 2 } else { 0 }, String::new()));
                         }
@@ -1775,7 +1801,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             if !multiple {
                                 break;
                             }
-                            if !reader.keep_going() {
+                            if !reader.keep_going().unwrap_or(true) {
                                 stopped = true;
                                 if request.targets().iter().any(|target| {
                                     target.split(|byte| *byte == b'!').next()
@@ -1810,12 +1836,16 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     if let Some(audit) = build_audit.as_ref() {
                         audit.completed(
                             if failed { "failed" } else { "succeeded" },
-                            outcomes
-                                .iter()
-                                .filter(|(_, (status, _))| *status < 3)
-                                .map(|(path, _)| String::from_utf8_lossy(path).into_owned())
-                                .collect(),
+                            completed_outputs.into_iter().collect(),
                         );
+                    }
+                    if request_detached.get() {
+                        crate::service::metrics::build_request_finished(
+                            request_started.elapsed(),
+                            if failed { "failed" } else { "succeeded" },
+                            failed.then_some("nix-build"),
+                        );
+                        return Ok(());
                     }
                     if with_results {
                         nix_worker_protocol::write_build_paths_with_results_response(
