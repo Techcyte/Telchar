@@ -105,12 +105,22 @@ fn stock_daemon_direct_store_results() {
         ("valid", 46, false),
         ("failure", 46, false),
         ("failure", 46, true),
+        ("dependency-failure", 46, false),
+        ("dependency-failure", 46, true),
         ("independent", 9, false),
         ("failure", 9, false),
         ("failure", 9, true),
     ] {
         let name = format!("{scenario}-{operation}-{keep_going}");
-        let leaf = instantiate(&format!("{name}-leaf"), "printf leaf > $out", None);
+        let leaf = instantiate(
+            &format!("{name}-leaf"),
+            if scenario == "dependency-failure" {
+                "exit 7"
+            } else {
+                "printf leaf > $out"
+            },
+            None,
+        );
         let first = instantiate(
             &format!("{name}-first"),
             if scenario == "failure" {
@@ -118,7 +128,7 @@ fn stock_daemon_direct_store_results() {
             } else {
                 "printf first > $out"
             },
-            if scenario == "shared" {
+            if matches!(scenario, "shared" | "dependency-failure") {
                 Some(&leaf)
             } else {
                 None
@@ -127,7 +137,7 @@ fn stock_daemon_direct_store_results() {
         let second = instantiate(
             &format!("{name}-second"),
             "printf second > $out",
-            if matches!(scenario, "shared" | "failure") {
+            if matches!(scenario, "shared" | "failure" | "dependency-failure") {
                 Some(if scenario == "failure" { &first } else { &leaf })
             } else {
                 None
@@ -142,7 +152,7 @@ fn stock_daemon_direct_store_results() {
         match scenario {
             "duplicate" => targets = vec![format!("{first}!out"); 2],
             "specs" => targets = vec![format!("{first}!out"), format!("{second}!*"), leaf.clone()],
-            "failure" => targets.push(format!("{unrelated}!out")),
+            "failure" | "dependency-failure" => targets.push(format!("{unrelated}!out")),
             "valid" => {
                 let built = Command::new("nix-store")
                     .args(["--realise", &leaf])
@@ -222,21 +232,37 @@ fn stock_daemon_direct_store_results() {
                 .iter()
                 .map(|(_, status, _)| *status)
                 .collect::<Vec<_>>();
-            let expected = match scenario {
-                "failure" if keep_going => vec![3, 10, 0],
-                "failure" => vec![3],
-                "specs" => vec![0, 0, 2],
-                "valid" => vec![2, 0, 0],
-                _ => vec![0, 0],
-            };
+            let expected =
+                match scenario {
+                    "dependency-failure" if keep_going => vec![10, 10, 0],
+                    // Stock scheduling can finish an independent goal before a dependency failure.
+                    "dependency-failure" => {
+                        assert!(
+                            results
+                                .iter()
+                                .any(|(target, status, _)| target == &targets[0] && *status == 10)
+                        );
+                        assert!(results.iter().all(|(target, status, _)| *status
+                            == if target == &targets[2] { 0 } else { 10 }));
+                        statuses.clone()
+                    }
+                    "failure" if keep_going => vec![3, 10, 0],
+                    "failure" => vec![3],
+                    "specs" => vec![0, 0, 2],
+                    "valid" => vec![2, 0, 0],
+                    _ => vec![0, 0],
+                };
             assert_eq!(statuses, expected, "{name}");
-            assert_eq!(
-                results
-                    .iter()
-                    .map(|(target, _, _)| target)
-                    .collect::<Vec<_>>(),
-                targets.iter().take(results.len()).collect::<Vec<_>>()
-            );
+            let positions = results
+                .iter()
+                .map(|(target, _, _)| {
+                    targets
+                        .iter()
+                        .position(|requested| requested == target)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert!(positions.windows(2).all(|pair| pair[0] <= pair[1]));
         } else if scenario == "failure" {
             let error = error.as_ref().expect("BuildPaths fails");
             assert!(

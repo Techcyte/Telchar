@@ -119,6 +119,15 @@ fn several_roots_share_graph_order_and_request_limits() {
         telchar::build::stored_load_failure_phase(&error),
         Some(telchar::build::StoredLoadFailurePhase::DependencyNodeLimit)
     );
+    let error = load(
+        &mut graph(3, true),
+        telchar::build::StoredBuildLimits::new(3, 1, 67108864).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        telchar::build::stored_load_failure_phase(&error),
+        Some(telchar::build::StoredLoadFailurePhase::DependencyDepthLimit)
+    );
     let mut store = graph(3, false);
     let bytes = store
         .0

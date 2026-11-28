@@ -82,6 +82,21 @@
           middle = make "middle" { inherit leaf; } "read value < $leaf; printf '%s-middle' $value > $out";
         in make "root" { inherit leaf middle; } "read value < $middle; printf '%s-root' $value > $out"
       '';
+      multipleDerivations = pkgs.writeText "telchar-direct-store-multiple.nix" ''
+        { name, fail ? false }:
+        let
+          make = suffix: inputs: command: derivation ({
+            name = "telchar-multiple-''${name}-''${suffix}";
+            system = "aarch64-linux";
+            builder = builtins.storePath "${pkgs.runtimeShell}";
+            args = [ "-c" command ];
+          } // inputs);
+          leaf = make "leaf" {} "printf leaf > $out";
+          first = make "first" { inherit leaf; } (if fail then "exit 7" else "printf first > $out");
+          second = make "second" { inherit leaf first; } "printf second > $out";
+          unrelated = make "unrelated" { inherit leaf; } "printf unrelated > $out";
+        in [ first second unrelated ]
+      '';
     in
     harness.mkStaticSshBuildTest {
       name = "telchar-nixos-direct-store-dependencies";
@@ -129,6 +144,30 @@
                 for path, output in outputs.items():
                     gateway.succeed("nix-store --verify-path " + shlex.quote(output))
                 gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select count(*) from shared_build_attempts join shared_builds using (derivation_path) where derivation_path like '%telchar-" + mode + "-%' and shared_builds.state = 'succeeded' and shared_builds.backend_kind = 'static-ssh'\" | grep -qx 3")
+        for mode in ["success", "stop", "keep"]:
+            targets = stock_client.succeed("nix-instantiate ${multipleDerivations} --argstr name " + mode + " --arg fail " + ("false" if mode == "success" else "true")).splitlines()
+            assert len(targets) == 3, targets
+            outputs = [stock_client.succeed("nix-store -q --outputs " + shlex.quote(path)).strip() for path in targets]
+            for output in outputs:
+                gateway.fail("nix-store --check-validity " + shlex.quote(output))
+                builder.fail("nix-store --check-validity " + shlex.quote(output))
+            stock_client.succeed(nix + "copy --to " + store + " " + " ".join(map(shlex.quote, targets)))
+            command = nix + "build --store " + store + " --no-link --print-out-paths " + ("--keep-going " if mode == "keep" else "") + " ".join(shlex.quote(path + "^*") for path in targets)
+            command += " >/tmp/multiple-" + mode + ".out 2>/tmp/multiple-" + mode + ".err"
+            if mode == "success":
+                stock_client.succeed(command + " || { cat /tmp/multiple-success.err >&2; exit 1; }")
+                for output in outputs:
+                    stock_client.succeed(nix + "copy --no-check-sigs --from " + store + " " + shlex.quote(output))
+                    stock_client.succeed("nix-store --verify-path " + shlex.quote(output))
+            else:
+                stock_client.fail(command)
+                gateway.fail("nix-store --check-validity " + shlex.quote(outputs[0]))
+                gateway.fail("nix-store --check-validity " + shlex.quote(outputs[1]))
+                if mode == "keep":
+                    gateway.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
+                    stock_client.succeed(nix + "copy --no-check-sigs --from " + store + " " + shlex.quote(outputs[2]))
+                    stock_client.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
+            gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select count(*) from shared_build_attempts where derivation_path like '%telchar-multiple-" + mode + "-leaf.drv'\" | grep -qx 1")
         stock_client.succeed(ssh + "timeout 90 nix-store --store " + store + " --realise " + shlex.quote(roots["build-paths"]))
         gateway.succeed("systemctl restart telchar-daemon.service")
         gateway.wait_for_unit("telchar-daemon.service")
