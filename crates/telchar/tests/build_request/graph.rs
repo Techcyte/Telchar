@@ -276,6 +276,30 @@ fn reports_node_budget_separately_from_parse_failure() {
 #[test]
 fn reports_depth_budget_separately_from_parse_failure() {
     assert_eq!(load(&mut graph(128, true)).unwrap().len(), 128);
+    let limits = telchar::build::StoredBuildLimits::new(4096, 129, 67108864).unwrap();
+    let builds = BuildRequest::load_stored_builds(
+        Path::new(&path(0)),
+        &mut graph(129, true),
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        limits,
+    )
+    .unwrap();
+    assert_eq!(builds.len(), 129);
+    let error = BuildRequest::load_stored_builds(
+        Path::new(&path(0)),
+        &mut graph(130, true),
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        limits,
+    )
+    .unwrap_err();
+    assert_eq!(
+        telchar::build::stored_load_failure_phase(&error)
+            .unwrap()
+            .as_str(),
+        "dependency-depth-limit"
+    );
     let error = load(&mut graph(129, true)).unwrap_err();
     assert_eq!(
         telchar::build::stored_load_failure_phase(&error)

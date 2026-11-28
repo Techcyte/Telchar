@@ -438,6 +438,13 @@ fn run_daemon() -> io::Result<()> {
     let output_retention = config.output_retention();
     let maximum_retained_input_bytes = config.maximum_retained_input_bytes();
     let graph_limits = config.stored_build_limits();
+    if graph_limits.maximum_depth() > telchar::build::StoredBuildLimits::default().maximum_depth() {
+        tracing::warn!(
+            event = "gateway.stored_graph.depth_warning",
+            depth_limit = graph_limits.maximum_depth(),
+            "keep stored dependency graph depth conservatively bounded; recursive traversal can exhaust the thread stack at excessive depths"
+        );
+    }
     tracing::info!(
         event = "gateway.stored_graph.configured",
         node_limit = graph_limits.maximum_nodes(),
