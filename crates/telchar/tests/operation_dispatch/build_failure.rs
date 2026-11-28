@@ -106,14 +106,18 @@ fn failed_build_sessions(cleanup_fault: bool) {
         );
         assert!(logs.contains("telchar-exit-three"), "{logs}");
         messages.push(message);
-        write_integer(input, 31); // QueryValidPaths after failure, on this connection.
-        write_integer(input, 1);
-        write_string(input, drv.as_bytes());
-        write_integer(input, 0);
-        input.flush().unwrap();
-        assert_eq!(read_integer(output), STDERR_LAST);
-        assert_eq!(read_integer(output), 1);
-        assert_eq!(read_string(output), drv);
+        if index >= 2 {
+            assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        } else {
+            write_integer(input, 31); // QueryValidPaths after failure, on this connection.
+            write_integer(input, 1);
+            write_string(input, drv.as_bytes());
+            write_integer(input, 0);
+            input.flush().unwrap();
+            assert_eq!(read_integer(output), STDERR_LAST);
+            assert_eq!(read_integer(output), 1);
+            assert_eq!(read_string(output), drv);
+        }
     }
     assert!(messages.windows(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(

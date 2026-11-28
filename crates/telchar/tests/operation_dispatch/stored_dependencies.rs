@@ -898,6 +898,15 @@ fn conflicting_cached_request_returns_protocol_error() {
 }
 
 fn stored_dependency_request(fail: bool, collect: bool, operation: u64) {
+    stored_dependency_options(fail, collect, operation, false);
+}
+
+#[test]
+fn single_target_keep_going_preserves_first_failure() {
+    stored_dependency_options(true, false, 46, true);
+}
+
+fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_going: bool) {
     let root = tempfile::tempdir().unwrap();
     let expression = r#"
       let dependency = derivation {
@@ -932,6 +941,11 @@ fn stored_dependency_request(fail: bool, collect: bool, operation: u64) {
         "telchar-cold-stored-dependency"
     };
     let expression = expression.replace("telchar-cold-stored-dependency", dependency_name);
+    let expression = if keep_going {
+        expression.replace("telchar-cold-stored-root", "telchar-keep-going-root")
+    } else {
+        expression
+    };
     let expression = if operation == 9 {
         expression.replace("telchar-cold-stored-", "telchar-build-paths-")
     } else {
@@ -979,6 +993,14 @@ fn stored_dependency_request(fail: bool, collect: bool, operation: u64) {
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
     complete_handshake(&mut input, &mut output);
+    if keep_going {
+        write_integer(&mut input, 19);
+        for value in [0, 1, 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] {
+            write_integer(&mut input, value);
+        }
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+    }
     write_integer(&mut input, operation);
     write_integer(&mut input, 1);
     write_string(&mut input, format!("{drv}!out").as_bytes());
@@ -1074,7 +1096,7 @@ fn stored_dependency_request(fail: bool, collect: bool, operation: u64) {
         assert_eq!(read_integer(&mut output), STDERR_LAST);
         assert_eq!(read_integer(&mut output), 1);
     }
-    if fail {
+    if fail && !keep_going {
         let mut byte = [0];
         assert_eq!(
             output.read(&mut byte).unwrap(),

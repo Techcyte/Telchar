@@ -171,6 +171,7 @@ in
       name,
       testScript ? "",
       builderSystem ? pkgs.stdenv.hostPlatform.system,
+      builderConfig ? { },
     }:
     pkgs.testers.nixosTest {
       inherit name;
@@ -178,7 +179,7 @@ in
         stock-client = restrictedIngressClientModule;
         gateway = staticSshGatewayModule { inherit builderSystem; };
         builder = { ... }: {
-          imports = [ (staticSshBuilderModule { }) ];
+          imports = [ (staticSshBuilderModule { }) builderConfig ];
           nix.settings.extra-platforms = [ builderSystem ];
         };
       };
