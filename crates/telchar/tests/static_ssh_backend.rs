@@ -258,11 +258,14 @@ fn cancellation_terminates_the_static_ssh_process_group() {
 #[test]
 fn log_failure_stops_transport_before_joining_protocol_worker() {
     let fixture = BlockingTransportFixture::new("log-failure");
-    fs::write(
-        fixture.root.join("ssh"),
-        "#!/bin/sh\nprintf 'transport diagnostic\\n' >&2\nsleep 3\n",
-    )
-    .expect("SSH program writes");
+    // Concurrent child creation must not inherit a writable executable descriptor.
+    let published = std::process::Command::new("sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$2\"", "write-ssh-fixture"])
+        .arg("#!/bin/sh\nprintf 'transport diagnostic\\n' >&2\nsleep 3\n")
+        .arg(fixture.root.join("ssh"))
+        .status()
+        .expect("SSH program writer runs");
+    assert!(published.success(), "SSH program writes");
     let mut backend = fixture.backend();
     let build = admitted_request();
     let execution = BuildExecution::new("log-failure", &build, Duration::from_secs(10))
