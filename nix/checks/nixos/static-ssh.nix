@@ -94,7 +94,7 @@
           leaf = make "leaf" {} "printf leaf > $out";
           first = make "first" { inherit leaf; } (if fail then "exit 7" else "printf first > $out");
           second = make "second" { inherit leaf first; } "printf second > $out";
-          unrelated = make "unrelated" { inherit leaf; } (if fail then "while [ ! -e /tmp/telchar-multiple-''${name}-release ]; do :; done; printf unrelated > $out" else "printf unrelated > $out");
+          unrelated = make "unrelated" { inherit leaf; } (if fail then "while [ ! -e /var/lib/telchar-gates/''${name}-release ]; do :; done; printf unrelated > $out" else "printf unrelated > $out");
         in [ first second unrelated ]
       '';
       multipleFlake = pkgs.writeTextDir "flake.nix" ''
@@ -112,6 +112,10 @@
       name = "telchar-nixos-direct-store-dependencies";
       # The builder accepts an ARM platform label using x86 executables.
       builderSystem = "aarch64-linux";
+      builderConfig = {
+        nix.settings.extra-sandbox-paths = [ "/var/lib/telchar-gates" ];
+        systemd.tmpfiles.rules = [ "d /var/lib/telchar-gates 0755 root root -" ];
+      };
       testScript = ''
         import shlex
         stock_client.succeed("nix --version | grep -Fx 'nix (Nix) ${clientPackage.version}'")
@@ -175,7 +179,7 @@
                 gateway.fail("nix-store --check-validity " + shlex.quote(outputs[1]))
                 # The client has exited before the background gate opens.
                 gateway.fail("nix-store --check-validity " + shlex.quote(outputs[2]))
-                builder.succeed("touch /tmp/telchar-multiple-" + mode + "-release")
+                builder.succeed("touch /var/lib/telchar-gates/" + mode + "-release")
                 gateway.wait_until_succeeds("nix-store --verify-path " + shlex.quote(outputs[2]))
                 stock_client.succeed(nix + "copy --no-check-sigs --from " + store + " " + shlex.quote(outputs[2]))
                 stock_client.succeed("nix-store --verify-path " + shlex.quote(outputs[2]))
