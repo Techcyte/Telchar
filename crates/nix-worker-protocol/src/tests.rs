@@ -46,6 +46,49 @@ fn server_post_handshake_serializes_explicit_trust() {
 }
 
 #[test]
+fn newer_client_negotiates_usable_server_session() {
+    let mut input = Vec::new();
+    for value in [CLIENT_WORKER_MAGIC, 0x127, 0, 0, 0, 1] {
+        input.extend_from_slice(&value.to_le_bytes());
+    }
+    write_worker_byte_string(
+        &mut input,
+        b"/nix/store/00000000000000000000000000000000-client-input",
+    );
+    let mut reader = WorkerReader::new(input.as_slice(), ProtocolSessionLimits::DEFAULT);
+    let mut output = Vec::new();
+    let negotiated = reader
+        .perform_server_handshake(&mut output, &[])
+        .expect("newer client negotiates");
+    assert_eq!(negotiated.version, WorkerVersion::new(1, 38));
+    reader
+        .complete_server_post_handshake(
+            &mut output,
+            negotiated.version,
+            "telchar",
+            super::WorkerTrust::Trusted,
+        )
+        .expect("client completes handshake");
+    assert_eq!(
+        reader.read_operation().unwrap(),
+        WorkerOperation::IsValidPath
+    );
+    let request = reader.complete_store_path_request().unwrap();
+    assert_eq!(
+        request.path,
+        b"/nix/store/00000000000000000000000000000000-client-input"
+    );
+    let mut expected = Vec::new();
+    for value in [SERVER_WORKER_MAGIC, 0x126, 0, 7] {
+        expected.extend_from_slice(&value.to_le_bytes());
+    }
+    expected.extend_from_slice(b"telchar\0");
+    expected.extend_from_slice(&1_u64.to_le_bytes());
+    expected.extend_from_slice(&STDERR_LAST.to_le_bytes());
+    assert_eq!(output, expected);
+}
+
+#[test]
 fn reports_protocol_name() {
     assert_eq!(protocol_name(), "Nix worker protocol");
 }
