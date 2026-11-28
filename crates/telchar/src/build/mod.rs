@@ -243,7 +243,13 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             ));
         }
         visiting.insert(path.to_path_buf());
-        if hashes.keys().map(|(known, _)| known).chain(visiting.iter()).collect::<BTreeSet<_>>().len() > self.limits.maximum_nodes
+        if hashes
+            .keys()
+            .map(|(known, _)| known)
+            .chain(visiting.iter())
+            .collect::<BTreeSet<_>>()
+            .len()
+            > self.limits.maximum_nodes
         {
             return Err(stored_load_error(
                 StoredLoadFailurePhase::DependencyNodeLimit,

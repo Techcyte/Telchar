@@ -1253,6 +1253,7 @@ pub struct BuildPathResult<'a> {
     pub target: &'a [u8],
     pub status: u64,
     pub message: &'a str,
+    pub outputs: &'a [BuildOutput],
 }
 
 pub fn write_build_paths_with_results_response<'a>(
@@ -1289,7 +1290,7 @@ pub fn write_build_paths_with_results_response<'a>(
             version,
             result.status,
             result.message.as_bytes(),
-            &[],
+            result.outputs,
         )?;
     }
     output.flush()
@@ -1393,6 +1394,16 @@ pub struct BuildOutput {
 }
 
 impl BuildOutput {
+    pub fn name(&self) -> &str {
+        self.id.split_once('!').unwrap().1
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn new(id: String, path: String) -> io::Result<Self> {
         let (hash, name) = id.split_once('!').ok_or_else(protocol_output_error)?;
         let hash = hash

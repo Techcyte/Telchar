@@ -58,21 +58,25 @@ fn mixed_target_results_have_exact_wire_framing() {
                     target,
                     status: 0,
                     message: "",
+                    outputs: &[],
                 },
                 BuildPathResult {
                     target,
                     status: 3,
                     message: "builder failed",
+                    outputs: &[],
                 },
                 BuildPathResult {
                     target,
                     status: 10,
                     message: "1 dependency failed",
+                    outputs: &[],
                 },
                 BuildPathResult {
                     target,
                     status: 2,
                     message: "",
+                    outputs: &[],
                 },
             ],
         )
@@ -110,12 +114,14 @@ fn mixed_target_results_have_exact_wire_framing() {
                 BuildPathResult {
                     target,
                     status: 0,
-                    message: ""
+                    message: "",
+                    outputs: &[],
                 },
                 BuildPathResult {
                     target,
                     status: 15,
-                    message: "invalid"
+                    message: "invalid",
+                    outputs: &[],
                 },
             ]
         )
@@ -182,6 +188,42 @@ fn writes_already_valid_status_and_respects_version_gates() {
     assert_eq!(read_integer(&mut input), 2, "AlreadyValid status");
     assert_eq!(read_string(&mut input), b"");
     assert!(input.is_empty());
+}
+
+#[test]
+fn direct_store_results_include_output_realizations() {
+    use nix_worker_protocol::{
+        BuildOutput, BuildPathResult, write_build_paths_with_results_response,
+    };
+    let id = format!("sha256:{}!out", "1".repeat(64));
+    let path = "/nix/store/00000000000000000000000000000000-contract";
+    let result = BuildOutput::new(id.clone(), path.to_owned()).unwrap();
+    let target = b"/nix/store/00000000000000000000000000000000-contract.drv!out";
+    let mut actual = Vec::new();
+    write_build_paths_with_results_response(
+        &mut actual,
+        WorkerVersion::new(1, 38),
+        [BuildPathResult {
+            target,
+            status: 0,
+            message: "",
+            outputs: &[result],
+        }],
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    write_worker_integer(&mut expected, nix_worker_protocol::STDERR_LAST);
+    write_worker_integer(&mut expected, 1);
+    write_worker_byte_string(&mut expected, target);
+    write_worker_integer(&mut expected, 0);
+    write_worker_byte_string(&mut expected, b"");
+    for _ in 0..6 {
+        write_worker_integer(&mut expected, 0);
+    }
+    write_worker_integer(&mut expected, 1);
+    write_worker_byte_string(&mut expected, id.as_bytes());
+    write_worker_byte_string(&mut expected, serde_json::json!({"id":id,"outPath":"00000000000000000000000000000000-contract","signatures":[],"dependentRealisations":{}}).to_string().as_bytes());
+    assert_eq!(actual, expected);
 }
 
 #[test]

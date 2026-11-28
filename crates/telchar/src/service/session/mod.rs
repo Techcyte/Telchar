@@ -1528,6 +1528,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         == crate::service::deployment::RunningDisconnectPolicy::DetachAndFinish;
                 let request_detached = std::cell::Cell::new(false);
                 let mut completed_outputs = std::collections::BTreeSet::new();
+
                 let needs_roots = multiple
                     || request.targets()[0].ends_with(b".drv")
                     || request.targets()[0].contains(&b'!');
@@ -1652,53 +1653,68 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     target_count = request.targets().len(),
                     "stored derivation build requested"
                 );
-                let admitted = match crate::service::activity::run("load-derivation", || {
-                    BuildRequest::load_stored_builds_many(
-                        &derivation_paths,
-                        store_export,
-                        graph_roots.as_mut(),
-                        backend_targets,
-                        stored_build_limits,
-                    )
-                }) {
-                    Ok(admitted) => admitted,
-                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                        return reject(
-                            &mut output,
-                            "unsupported-build-paths-with-results",
-                            "unsupported BuildPathsWithResults request",
-                        );
-                    }
-                    Err(error) => {
-                        let dependency_result = crate::build::stored_load_dependency_result(&error);
-                        let dependency_target = dependency_result
-                            .as_ref()
-                            .map(|result| String::from_utf8_lossy(&result.target).into_owned())
-                            .unwrap_or_else(|| "none".to_owned());
-                        tracing::error!(
-                            event = "gateway.stored_build.failed",
-                            phase = crate::build::stored_load_failure_phase(&error)
-                                .map(crate::build::StoredLoadFailurePhase::as_str)
-                                .unwrap_or("unknown"),
-                            dependency_phase = crate::build::stored_load_dependency_phase(&error)
-                                .map(nix_worker_protocol::BuildPathsFailurePhase::as_str)
-                                .unwrap_or("none"),
-                            dependency_target,
-                            dependency_status =
-                                dependency_result.as_ref().map(|result| result.status),
-                            dependency_category = dependency_result
+                let (admitted, graph_realizations) =
+                    match crate::service::activity::run("load-derivation", || {
+                        BuildRequest::load_stored_builds_with_realizations(
+                            &derivation_paths,
+                            store_export,
+                            graph_roots.as_mut(),
+                            backend_targets,
+                            stored_build_limits,
+                        )
+                    }) {
+                        Ok(admitted) => admitted,
+                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                            return reject(
+                                &mut output,
+                                "unsupported-build-paths-with-results",
+                                "unsupported BuildPathsWithResults request",
+                            );
+                        }
+                        Err(error) => {
+                            let dependency_result =
+                                crate::build::stored_load_dependency_result(&error);
+                            let dependency_target = dependency_result
                                 .as_ref()
-                                .map(|result| result.category)
-                                .unwrap_or("none"),
-                            "stored build request loading failed"
-                        );
+                                .map(|result| String::from_utf8_lossy(&result.target).into_owned())
+                                .unwrap_or_else(|| "none".to_owned());
+                            tracing::error!(
+                                event = "gateway.stored_build.failed",
+                                phase = crate::build::stored_load_failure_phase(&error)
+                                    .map(crate::build::StoredLoadFailurePhase::as_str)
+                                    .unwrap_or("unknown"),
+                                dependency_phase =
+                                    crate::build::stored_load_dependency_phase(&error)
+                                        .map(nix_worker_protocol::BuildPathsFailurePhase::as_str)
+                                        .unwrap_or("none"),
+                                dependency_target,
+                                dependency_status =
+                                    dependency_result.as_ref().map(|result| result.status),
+                                dependency_category = dependency_result
+                                    .as_ref()
+                                    .map(|result| result.category)
+                                    .unwrap_or("none"),
+                                "stored build request loading failed"
+                            );
+                            return reject(
+                                &mut output,
+                                "invalid-build-paths-with-results",
+                                "invalid BuildPathsWithResults request",
+                            );
+                        }
+                    };
+                for target in request.targets() {
+                    let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                    if let Some(outputs) = graph_realizations.get(path)
+                        && select_direct_store_outputs(target, outputs).is_err()
+                    {
                         return reject(
                             &mut output,
                             "invalid-build-paths-with-results",
                             "invalid BuildPathsWithResults request",
                         );
                     }
-                };
+                }
                 for build in &admitted {
                     for path in build
                         .input_sources()
@@ -1715,6 +1731,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     }
                 }
                 let target = request.targets()[0].clone();
+                let mut realizations = std::collections::BTreeMap::new();
                 let mut first_failure = None;
                 let mut answered_early = false;
                 let mut failed_outputs = std::collections::BTreeSet::new();
@@ -1728,6 +1745,10 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         ])
                     });
                     let path = admitted.derivation_path().to_vec();
+                    let build_outputs = graph_realizations
+                        .get(admitted.derivation_path())
+                        .cloned()
+                        .unwrap_or_default();
                     let output_paths = admitted
                         .expected_outputs()
                         .iter()
@@ -1770,10 +1791,18 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                 output.write_all(&1_u64.to_le_bytes())?;
                                 output.flush()?;
                             } else if terminal {
-                                nix_worker_protocol::write_build_paths_with_results_success_response(
+                                nix_worker_protocol::write_build_paths_with_results_response(
                                     output,
                                     version,
-                                    [(target.as_slice(), cached)],
+                                    [nix_worker_protocol::BuildPathResult {
+                                        target: target.as_slice(),
+                                        status: if cached { 2 } else { 0 },
+                                        message: "",
+                                        outputs: &select_direct_store_outputs(
+                                            &target,
+                                            &build_outputs,
+                                        )?,
+                                    }],
                                 )?;
                             }
                             Ok::<_, io::Error>(())
@@ -1781,6 +1810,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     );
                     match succeeded {
                         Ok(()) => {
+                            realizations.insert(path.clone(), build_outputs.clone());
                             completed_outputs.extend(
                                 output_paths
                                     .iter()
@@ -1856,6 +1886,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                             with_results,
                                             request.targets(),
                                             &response_outcomes,
+                                            &realizations,
                                         )?;
                                     }
                                     output.close()
@@ -1916,6 +1947,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         with_results,
                         request.targets(),
                         &outcomes,
+                        &realizations,
                     )?;
                 } else if failed {
                     let failure = first_failure.as_ref().unwrap();
@@ -2616,24 +2648,67 @@ fn return_cached_outputs(
     Ok(true)
 }
 
+fn select_direct_store_outputs(
+    target: &[u8],
+    outputs: &[nix_worker_protocol::BuildOutput],
+) -> io::Result<Vec<nix_worker_protocol::BuildOutput>> {
+    let Some(index) = target.iter().position(|byte| *byte == b'!') else {
+        return Ok(outputs.to_vec());
+    };
+    let selected = &target[index + 1..];
+    if selected == b"*" {
+        return Ok(outputs.to_vec());
+    }
+    selected
+        .split(|byte| *byte == b',')
+        .map(|name| {
+            outputs
+                .iter()
+                .find(|output| output.name().as_bytes() == name)
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unknown selected derivation output",
+                    )
+                })
+        })
+        .collect()
+}
+
 fn write_direct_store_response(
     output: &mut impl Write,
     version: nix_worker_protocol::WorkerVersion,
     with_results: bool,
     targets: &[Vec<u8>],
     outcomes: &std::collections::BTreeMap<Vec<u8>, (u64, String)>,
+    realizations: &std::collections::BTreeMap<Vec<u8>, Vec<nix_worker_protocol::BuildOutput>>,
 ) -> io::Result<()> {
     if with_results {
-        let results = targets.iter().filter_map(|target| {
-            let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
-            outcomes
-                .get(path)
-                .map(|(status, message)| nix_worker_protocol::BuildPathResult {
-                    target,
-                    status: *status,
-                    message,
-                })
-        });
+        let selected = targets
+            .iter()
+            .map(|target| {
+                let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                match realizations.get(path) {
+                    Some(outputs) => select_direct_store_outputs(target, outputs),
+                    None => Ok(Vec::new()),
+                }
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let results = targets
+            .iter()
+            .zip(&selected)
+            .filter_map(|(target, outputs)| {
+                let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                outcomes
+                    .get(path)
+                    .map(|(status, message)| nix_worker_protocol::BuildPathResult {
+                        target,
+                        status: *status,
+                        message,
+                        outputs,
+                    })
+            });
         nix_worker_protocol::write_build_paths_with_results_response(output, version, results)
     } else {
         let failed_paths = targets
