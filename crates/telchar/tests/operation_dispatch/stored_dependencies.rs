@@ -386,6 +386,138 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
 }
 
 #[test]
+fn failed_direct_store_request_answers_before_background_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let release = root.path().join("release");
+    let started = root.path().join("started");
+    let expression = format!(
+        r#"let
+      failed = derivation {{ name = "fail-fast-failed"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
+      unrelated = derivation {{ name = "fail-fast-unrelated"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "touch {}; while [ ! -e {} ]; do :; done; printf unrelated > $out" ]; }};
+    in [ failed unrelated ]"#,
+        started.display(),
+        release.display()
+    );
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", &expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let targets = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [] as [(&str, String); 0],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    let send = |input: &mut std::process::ChildStdin, targets: &[String]| {
+        write_integer(input, 46);
+        write_integer(input, targets.len() as u64);
+        for target in targets {
+            write_string(input, format!("{target}!out").as_bytes());
+        }
+        write_integer(input, 0);
+        input.flush().unwrap();
+    };
+    send(&mut input, &targets);
+    let response = thread::spawn(move || {
+        loop {
+            let frame = read_integer(&mut output);
+            if frame == nix_worker_protocol::STDERR_NEXT {
+                read_string(&mut output);
+            } else {
+                assert_eq!(frame, STDERR_LAST);
+                break;
+            }
+        }
+        assert_eq!(read_integer(&mut output), 1);
+        assert!(read_string(&mut output).ends_with("-fail-fast-failed.drv!out"));
+        assert_eq!(read_integer(&mut output), 3);
+        assert!(!read_string(&mut output).is_empty());
+        for _ in 0..7 {
+            assert_eq!(read_integer(&mut output), 0);
+        }
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !response.is_finished() {
+        if Instant::now() >= deadline {
+            fs::write(&release, b"release").unwrap();
+            response.join().unwrap();
+            panic!("failure response waited for unrelated target");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    response.join().unwrap();
+    assert!(!release.exists());
+    wait_for_file_for(
+        &started,
+        Duration::from_secs(10),
+        "background target did not start",
+    );
+    let mut follower = fixture.spawn_frontend();
+    let mut follower_input = follower.stdin.take().unwrap();
+    let mut follower_output = follower.stdout.take().unwrap();
+    complete_handshake(&mut follower_input, &mut follower_output);
+    send(&mut follower_input, &targets[1..]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = fixture.database.connect().query_one("SELECT count(*) FROM request_attachments JOIN build_requests USING (request_id) WHERE derivation_path = $1", &[&targets[1]]).unwrap().get::<_, i64>(0);
+        if count >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "resubmission did not attach");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&release, b"release").unwrap();
+    loop {
+        let frame = read_integer(&mut follower_output);
+        if frame == nix_worker_protocol::STDERR_NEXT {
+            read_string(&mut follower_output);
+        } else {
+            assert_eq!(frame, STDERR_LAST);
+            break;
+        }
+    }
+    assert_eq!(read_integer(&mut follower_output), 1);
+    assert_eq!(
+        read_string(&mut follower_output),
+        format!("{}!out", targets[1])
+    );
+    assert_eq!(read_integer(&mut follower_output), 0);
+    assert!(read_string(&mut follower_output).is_empty());
+    for _ in 0..7 {
+        assert_eq!(read_integer(&mut follower_output), 0);
+    }
+    wait_for_path_state_for(
+        fixture.database.url(),
+        &targets[1],
+        telchar::persistence::SharedBuildState::Succeeded,
+        Duration::from_secs(10),
+    );
+    let outputs = Command::new("nix-store")
+        .args(["-q", "--outputs", &targets[1]])
+        .output()
+        .unwrap();
+    assert!(outputs.status.success(), "{outputs:?}");
+    assert_eq!(
+        fs::read(String::from_utf8(outputs.stdout).unwrap().trim()).unwrap(),
+        b"unrelated"
+    );
+    drop(input);
+    assert!(fixture.frontend.wait().unwrap().success());
+    drop(follower_input);
+    drop(follower_output);
+    assert!(follower.wait().unwrap().success());
+    fixture.finish();
+}
+
+#[test]
 fn combined_graph_limit_rejects_before_admission() {
     let expression = r#"let make = name: derivation { inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf done > $out" ]; }; in [ (make "request-limit-first") (make "request-limit-second") ]"#;
     let instantiated = Command::new("nix-instantiate")
@@ -907,16 +1039,25 @@ fn stored_dependency_request(fail: bool, collect: bool, operation: u64) {
         assert_eq!(read_integer(&mut output), STDERR_LAST);
         assert_eq!(read_integer(&mut output), 1);
     }
-    write_integer(&mut input, 31);
-    write_integer(&mut input, 0);
-    write_integer(&mut input, 0);
-    input.flush().unwrap();
-    assert_eq!(read_integer(&mut output), STDERR_LAST);
-    assert_eq!(
-        read_integer(&mut output),
-        0,
-        "one terminal response per graph"
-    );
+    if fail {
+        let mut byte = [0];
+        assert_eq!(
+            output.read(&mut byte).unwrap(),
+            0,
+            "failed graph closes protocol"
+        );
+    } else {
+        write_integer(&mut input, 31);
+        write_integer(&mut input, 0);
+        write_integer(&mut input, 0);
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        assert_eq!(
+            read_integer(&mut output),
+            0,
+            "one terminal response per graph"
+        );
+    }
     // Each dependency must have its own fenced durable execution, not a daemon-only build.
     for path in [&dependency, &drv] {
         let build = telchar::persistence::read_shared_build(fixture.database.url(), path).unwrap();
