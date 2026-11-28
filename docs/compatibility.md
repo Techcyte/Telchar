@@ -4,7 +4,9 @@ A matching worker-protocol version is not enough. Support requires executable co
 
 ## Verified client
 
-The release suite uses stock Nix and Lix from pinned nixpkgs (`flake.lock`) on `x86_64-linux`. Both exercise `ssh-ng` ingress and local builds: classic input-addressed, flat and recursive SHA-256 fixed-output, and wrong-hash failure. Fixtures do not assert exact package versions; those come from the lock.
+The release suite uses stock Nix and Lix from pinned nixpkgs (`flake.lock`) on `x86_64-linux`. Both exercise `ssh-ng` ingress and local builds: classic input-addressed, flat and recursive SHA-256 fixed-output, and wrong-hash failure. The Nix fixture asserts its package version; the Lix fixture identifies Lix without asserting a version.
+
+Nix **2.36.0** is also verified on `x86_64-linux` against pinned 2.34.9 gateway and worker daemons. Its check-only package leaves product packages and the development shell unchanged. See the [qualification report](nix-2-36-qualification.md).
 
 Supported:
 
@@ -23,6 +25,7 @@ Not supported: repair/check modes, floating content-addressed derivations, untes
 | Production worker-operation dispatch | `crates/telchar/src/service/session/mod.rs`; `crates/telchar/tests/operation_dispatch/` | stock-client VM checks below |
 | Stock Nix local and fixed-output builds | local executor, operation-dispatch, store-transfer, and promotion tests | `nixos-fixed-output-local` |
 | Lix local builds | typed protocol and local executor tests | `nixos-lix-local` |
+| Nix 2.36.0 client: local, daemon offload and direct store | exact-byte newer-client negotiation; captured real-client requests and `.drv` comparisons | `nixos-nix-2-36-local`; `nixos-nix-2-36-remote-build`; `nixos-nix-2-36-direct-store` |
 | Stock Nix OCI gateway | gateway store, transfer, authentication, and session tests | `nixos-oci-gateway`; `nixos-oci-runtime` |
 | OCI archive metadata and loadability | package and entrypoint contracts | `oci-images`; `nixos-oci-runtime` |
 | Stock Nix static SSH | static SSH backend and worker-protocol tests | `nixos-static-ssh-gateway` |
@@ -92,6 +95,6 @@ There is no cross-gateway loop detection or hop limit. Nix delegation protection
 
 ## Expanding support
 
-Require an exact version, primary serializer/protocol evidence, typed request/response/upload/result coverage, malformed/oversized cases, a complete real-client/daemon fixture, and release-suite coverage before widening support.
+Require an exact version, primary serializer/protocol evidence, typed request/response/upload/result coverage, malformed/oversized cases, a complete real-client/daemon fixture, and named executable qualification checks before widening support. Release-script additions require operator approval.
 
 Lix and floating content-addressed support cannot be inferred from Nix protocol numbers. Lix coverage is local-only. Static SSH and Nomad fixed-output propagation have focused tests; stock-Nix fixed-output end-to-end evidence remains local-only.
