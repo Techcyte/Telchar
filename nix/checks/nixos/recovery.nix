@@ -3,15 +3,31 @@
   pkgs,
   system,
   telchar,
+  clientPackage ? pkgs.nix,
   ...
 }:
 {
   nixos-remote-build-contract =
     let
       harness = import ../../../tests/nixos/lib.nix {
-        inherit pkgs;
-        telchar = telchar;
+        inherit pkgs telchar clientPackage;
       };
+      dependencyDerivation = pkgs.writeText "telchar-client-input-derivations.nix" ''
+        let
+          input = derivation {
+            name = "telchar-client-dependency";
+            system = builtins.currentSystem;
+            builder = builtins.storePath "${pkgs.runtimeShell}";
+            args = [ "-c" "printf dependency > $out" ];
+          };
+        in derivation {
+          name = "telchar-client-consumer";
+          system = builtins.currentSystem;
+          builder = builtins.storePath "${pkgs.runtimeShell}";
+          inherit input;
+          args = [ "-c" "read value < $input; printf '%s-consumer' \"$value\" > $out" ];
+        }
+      '';
       remoteOnlyDerivation = pkgs.writeText "telchar-remote-only-derivation.nix" ''
         let
           source = builtins.toFile "telchar-build-input" "telchar-source-input";
@@ -73,6 +89,11 @@
         gateway.wait_until_succeeds("journalctl -u telchar-daemon.service --no-pager | grep -q 'worker.query_path_info.completed.*valid=true'")
         gateway.wait_until_succeeds("journalctl -u telchar-daemon.service --no-pager | grep -q 'worker.nar_from_path.completed'")
         gateway.succeed("grep -q '^authenticated_key=SHA256:' /tmp/telchar-forced-command-evidence")
+        stock_client.succeed("nix --version | grep -Fx 'nix (Nix) ${clientPackage.version}'")
+        stock_client.succeed("HOME=/root NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' timeout -s KILL 180 nix --extra-experimental-features nix-command build --no-link --print-out-paths --max-jobs 0 --builders 'ssh-ng://telchar-ingress@gateway ${system}' --file ${dependencyDerivation} > /tmp/dependency-build.out 2>/tmp/dependency-build.err || { cat /tmp/dependency-build.err >&2; exit 1; }")
+        dependency_output = stock_client.succeed("tail -n 1 /tmp/dependency-build.out").strip()
+        stock_client.succeed("test \"$(cat '" + dependency_output + "')\" = dependency-consumer")
+        gateway.succeed("nix-store --verify-path '" + dependency_output + "'")
       '';
     };
   nixos-restart-reconciliation =

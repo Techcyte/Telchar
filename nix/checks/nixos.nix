@@ -9,6 +9,7 @@
   nomadWorkerImage,
   telcharModule,
   exampleModule,
+  nix236,
 }:
 let
   checkArgs = {
@@ -50,6 +51,14 @@ import ./nixos/oci.nix {
 }
 // import ./nixos/module.nix checkArgs
 // import ./nixos/local.nix checkArgs
+// {
+  nixos-nix-2-36-local =
+    (import ./nixos/local.nix (checkArgs // { clientPackage = nix236; })).nixos-fixed-output-local;
+  nixos-nix-2-36-remote-build =
+    (import ./nixos/recovery.nix (checkArgs // { clientPackage = nix236; })).nixos-remote-build-contract;
+  nixos-nix-2-36-direct-store =
+    (import ./nixos/static-ssh.nix (checkArgs // { clientPackage = nix236; })).nixos-direct-store-dependencies;
+}
 // removeAttrs (import ./nixos/nomad.nix checkArgs) [ "nixos-nomad-fixture" ]
 // {
   nixos-nomad-polling = import ./nixos/nomad-polling.nix checkArgs;

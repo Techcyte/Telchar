@@ -3,6 +3,7 @@
   pkgs,
   system,
   telchar,
+  clientPackage ? pkgs.nix,
   ...
 }:
 {
@@ -91,9 +92,25 @@
   nixos-fixed-output-local =
     let
       harness = import ../../../tests/nixos/lib.nix {
-        inherit pkgs;
-        telchar = telchar;
+        inherit pkgs telchar clientPackage;
       };
+      classic = pkgs.writeText "telchar-classic.nix" ''
+        derivation {
+          name = "telchar-classic";
+          system = builtins.currentSystem;
+          builder = builtins.storePath "${pkgs.runtimeShell}";
+          args = [ "-c" "printf telchar-classic > $out" ];
+        }
+      '';
+      structured = pkgs.writeText "telchar-structured.nix" ''
+        derivation {
+          name = "telchar-structured";
+          system = builtins.currentSystem;
+          builder = builtins.storePath "${pkgs.runtimeShell}";
+          __structuredAttrs = true;
+          args = [ "-c" "source .attrs.sh; printf telchar-structured > \"\''${outputs[out]}\"" ];
+        }
+      '';
       flat = pkgs.writeText "telchar-fixed-output-flat.nix" ''
         derivation {
           name = "telchar-fixed-flat";
@@ -139,9 +156,14 @@
         gateway.succeed("mkdir -p /var/lib/telchar-ingress/.ssh")
         gateway.succeed("printf 'command=\\\"/etc/telchar/forced-command\\\",restrict %s\\n' '" + public_key + "' > /var/lib/telchar-ingress/.ssh/authorized_keys")
         gateway.succeed("chown -R telchar-ingress:telchar /var/lib/telchar-ingress/.ssh && chmod 700 /var/lib/telchar-ingress/.ssh && chmod 600 /var/lib/telchar-ingress/.ssh/authorized_keys")
-        for expression, expected in [("${flat}", "telchar-fixed-flat"), ("${recursive}", "telchar-fixed-recursive")]:
+        stock_client.succeed("nix --version | grep -Fx 'nix (Nix) ${clientPackage.version}'")
+        for expression, expected in [("${classic}", "telchar-classic"), ("${structured}", "telchar-structured"), ("${flat}", "telchar-fixed-flat"), ("${recursive}", "telchar-fixed-recursive")]:
             stock_client.succeed("cp " + expression + " /tmp/fixed-output.nix")
             derivation_path = stock_client.succeed("nix-instantiate /tmp/fixed-output.nix").strip()
+            reference_path = gateway.succeed("nix-instantiate " + expression).strip()
+            client_drv = stock_client.succeed("${pkgs.coreutils}/bin/base64 -w0 '" + derivation_path + "'").strip()
+            reference_drv = gateway.succeed("${pkgs.coreutils}/bin/base64 -w0 '" + reference_path + "'").strip()
+            assert client_drv == reference_drv, "derivation bytes differ for " + expression
             derivation_export = stock_client.succeed("nix-store --export '" + derivation_path + "' | ${pkgs.coreutils}/bin/base64 -w0").strip()
             gateway.succeed("printf '%s' '" + derivation_export + "' | ${pkgs.coreutils}/bin/base64 -d | nix-store --import >/dev/null")
             command = "HOME=/root NIX_CONFIG='substituters =' NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' nix --extra-experimental-features nix-command build --no-link --print-out-paths --max-jobs 0 --builders 'ssh-ng://telchar-ingress@gateway ${system}' '" + derivation_path + "^*'"

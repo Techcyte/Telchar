@@ -1,8 +1,14 @@
 # Provides reusable NixOS VM node topologies and test constructors for Telchar integration checks.
-{ pkgs, telchar }:
+{
+  pkgs,
+  telchar,
+  clientPackage ? pkgs.nix,
+}:
 let
   common = import ./common.nix { inherit pkgs telchar; };
-  ingress = import ./ingress.nix { inherit pkgs telchar common; };
+  ingress = import ./ingress.nix {
+    inherit pkgs telchar common clientPackage;
+  };
   staticSsh = import ./static-ssh.nix { inherit pkgs common ingress; };
   cascading = import ./cascading.nix { inherit pkgs ingress; };
   nomad = import ./nomad.nix { inherit pkgs ingress; };
