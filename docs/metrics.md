@@ -18,6 +18,8 @@ Duration histograms (`s`) have explicit buckets from 10 microseconds to two hour
 including submillisecond/subsecond boundaries, then overflow. Percentiles are bucket
 estimates; use traces for individual timings. Byte/count histograms use SDK defaults.
 
+Event `worker.direct_store.continued` records early response followed by detached traversal, with request ID, failed derivation, and remaining node count. IDs and paths belong in structured event fields, never metric labels.
+
 Attributes are bounded: configured backend name/kind, operation, outcome, failure class, direction, cache result, build mode, and fixed-output presence. Never label requester/quota identity, request/trace IDs, derivation/store paths, shared-build keys, execution/allocation IDs, credentials, endpoints, namespaces, or arbitrary errors.
 
 ## Terminology
@@ -43,6 +45,7 @@ Attributes are bounded: configured backend name/kind, operation, outcome, failur
 | `telchar.service.session.limit` | gauge | `{session}` | Configured daemon session capacity. |
 | `telchar.service.session.rejections` | counter | `{session}` | Frontend sessions rejected by bounded reason, currently capacity. |
 | `telchar.build.requests` | counter | `{request}` | Admitted build requests. |
+| `telchar.direct_store.failure_responses` | counter | `{request}` | Early failure replies; `continuation=continued` or `stopped`. |
 | `telchar.build.request.duration` | histogram | `s` | Request service time from admission to terminal client result. |
 | `telchar.build.executions` | counter | `{execution}` | Shared-build leader executions by terminal outcome. |
 | `telchar.build.execution.duration` | histogram | `s` | Shared-build leader time from execution ownership to terminal result. |
