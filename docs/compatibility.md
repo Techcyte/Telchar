@@ -76,8 +76,9 @@ fail-closed.
 
 Telchar deliberately treats plain `.drv` targets as build requests, whereas stock
 Nix treats them as opaque store paths. Output selection retains split-on-`!`
-parsing; this does not add dynamic derivation support. Single-target response
-framing is preserved. `direct_store_reference` records pinned daemon behavior;
+parsing; this does not add dynamic derivation support. Failure-response framing
+is preserved. Successful derivation results include output realizations so flake
+installables evaluated with `--eval-store auto` can return output paths. `direct_store_reference` records pinned daemon behavior;
 `operation_dispatch::stored_dependencies` covers execution and connection reuse.
 This does not qualify macOS clients or Lix 2.96. Only classic input-addressed and
 fixed-output derivations are supported. The `nixos-direct-store-dependencies` contract uses

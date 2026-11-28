@@ -2,6 +2,89 @@
 
 use super::*;
 
+fn read_result_tail(output: &mut impl Read, expected_outputs: usize) {
+    for _ in 0..6 {
+        assert_eq!(read_integer(output), 0);
+    }
+    assert_eq!(read_integer(output), expected_outputs as u64);
+    for _ in 0..expected_outputs {
+        let id = read_string(output);
+        let value: serde_json::Value = serde_json::from_str(&read_string(output)).unwrap();
+        assert_eq!(value["id"], id);
+        let path = format!("/nix/store/{}", value["outPath"].as_str().unwrap());
+        assert!(std::path::Path::new(&path).exists(), "{path}");
+    }
+}
+
+#[test]
+fn direct_store_results_select_requested_outputs() {
+    let expression = r#"derivation { name = "selected-store-outputs"; system = builtins.currentSystem; builder = "/bin/sh"; outputs = [ "out" "dev" ]; args = [ "-c" "printf out > $out; printf dev > $dev" ]; }"#;
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let drv = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [] as [(&str, String); 0],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    for selections in [vec!["out"], vec!["out", "dev", "*", "out,dev"]] {
+        write_integer(&mut input, 46);
+        write_integer(&mut input, selections.len() as u64);
+        for selection in &selections {
+            write_string(&mut input, format!("{drv}!{selection}").as_bytes());
+        }
+        write_integer(&mut input, 0);
+        input.flush().unwrap();
+        loop {
+            let frame = read_integer(&mut output);
+            if frame == nix_worker_protocol::STDERR_NEXT {
+                read_string(&mut output);
+            } else {
+                assert_eq!(frame, STDERR_LAST);
+                break;
+            }
+        }
+        assert_eq!(read_integer(&mut output), selections.len() as u64);
+        for selection in selections {
+            assert_eq!(read_string(&mut output), format!("{drv}!{selection}"));
+            assert!(matches!(read_integer(&mut output), 0 | 2));
+            assert!(read_string(&mut output).is_empty());
+            for _ in 0..6 {
+                assert_eq!(read_integer(&mut output), 0);
+            }
+            let count = read_integer(&mut output);
+            let expected = if selection == "*" || selection == "out,dev" {
+                vec!["dev", "out"]
+            } else {
+                vec![selection]
+            };
+            assert_eq!(count, expected.len() as u64);
+            let mut names = Vec::new();
+            for _ in 0..count {
+                let id = read_string(&mut output);
+                names.push(id.split('!').next_back().unwrap().to_owned());
+                let value: serde_json::Value =
+                    serde_json::from_str(&read_string(&mut output)).unwrap();
+                assert_eq!(value["id"], id);
+            }
+            names.sort();
+            assert_eq!(names, expected);
+        }
+    }
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    fixture.finish();
+}
+
 #[test]
 fn several_stored_targets_share_one_execution() {
     let expression = r#"let
@@ -52,9 +135,7 @@ fn several_stored_targets_share_one_execution() {
         assert_eq!(read_string(&mut output), *target);
         assert_eq!(read_integer(&mut output), 0);
         assert_eq!(read_string(&mut output), "");
-        for _ in 0..7 {
-            assert_eq!(read_integer(&mut output), 0);
-        }
+        read_result_tail(&mut output, 1);
     }
     let first_drv = targets[0].split('!').next().unwrap();
     let output_path = Command::new("nix-store")
@@ -84,9 +165,7 @@ fn several_stored_targets_share_one_execution() {
                 assert_eq!(read_string(&mut output), target);
                 assert_eq!(read_integer(&mut output), 2);
                 assert_eq!(read_string(&mut output), "");
-                for _ in 0..7 {
-                    assert_eq!(read_integer(&mut output), 0);
-                }
+                read_result_tail(&mut output, usize::from(target.ends_with(".drv")));
             }
         }
     }
@@ -244,9 +323,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
                     assert!(message.contains("1 dependency failed"), "{message}");
                 }
                 assert_eq!(message.is_empty(), status == 0);
-                for _ in 0..7 {
-                    assert_eq!(read_integer(&mut output), 0);
-                }
+                read_result_tail(&mut output, usize::from(status < 3));
             }
         }
         if keep_going {
@@ -411,9 +488,7 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
     assert_eq!(read_string(&mut leader_output), format!("{shared}!out"));
     assert_eq!(read_integer(&mut leader_output), 0);
     assert_eq!(read_string(&mut leader_output), "");
-    for _ in 0..7 {
-        assert_eq!(read_integer(&mut leader_output), 0);
-    }
+    read_result_tail(&mut leader_output, 1);
     drop(leader_input);
     drop(leader_output);
     assert!(leader.wait().unwrap().success());
@@ -443,9 +518,11 @@ fn failed_direct_store_request_answers_before_background_completion() {
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 2\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
-        [] as [(&str, String); 0],
+        [("TELCHAR_CONFIG", config.display().to_string())],
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
@@ -500,7 +577,9 @@ fn failed_direct_store_request_answers_before_background_completion() {
     let mut follower_output = follower.stdout.take().unwrap();
     complete_handshake(&mut follower_input, &mut follower_output);
     write_integer(&mut follower_input, 19);
-    for value in [0, 1, 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] { write_integer(&mut follower_input, value); }
+    for value in [0, 1, 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] {
+        write_integer(&mut follower_input, value);
+    }
     follower_input.flush().unwrap();
     assert_eq!(read_integer(&mut follower_output), STDERR_LAST);
     send(&mut follower_input, &targets);
@@ -524,19 +603,22 @@ fn failed_direct_store_request_answers_before_background_completion() {
         }
     }
     assert_eq!(read_integer(&mut follower_output), 2);
-    assert_eq!(read_string(&mut follower_output), format!("{}!out", targets[0]));
+    assert_eq!(
+        read_string(&mut follower_output),
+        format!("{}!out", targets[0])
+    );
     assert_eq!(read_integer(&mut follower_output), 3);
     assert!(!read_string(&mut follower_output).is_empty());
-    for _ in 0..7 { assert_eq!(read_integer(&mut follower_output), 0); }
+    for _ in 0..7 {
+        assert_eq!(read_integer(&mut follower_output), 0);
+    }
     assert_eq!(
         read_string(&mut follower_output),
         format!("{}!out", targets[1])
     );
     assert_eq!(read_integer(&mut follower_output), 0);
     assert!(read_string(&mut follower_output).is_empty());
-    for _ in 0..7 {
-        assert_eq!(read_integer(&mut follower_output), 0);
-    }
+    read_result_tail(&mut follower_output, 1);
     wait_for_path_state_for(
         fixture.database.url(),
         &targets[1],
@@ -1185,10 +1267,7 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
         } else {
             assert!(message.is_empty());
         }
-        for _ in 0..6 {
-            read_integer(&mut output);
-        }
-        assert_eq!(read_integer(&mut output), 0);
+        read_result_tail(&mut output, usize::from(!fail));
     }
     if !fail {
         write_integer(&mut input, 41);
