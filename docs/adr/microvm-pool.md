@@ -1,130 +1,111 @@
 # Demand-driven MicroVM workers and per-build stores
 
 > Retired feature: historical design and evidence, not a supported backend.
+> This was a design target, not an implementation report. The later implementation
+> had no nonzero warm floor or implemented GC policy; see the [historical guide](../microvm.md#demand-driven-retention).
 
 ## Outcome
 
-A bounded MicroVM pool reuses local inputs across sequential derivations. Workers
-accept one active derivation at a time. When the queue empties, idle workers drain
-according to operator retention policy. No EFS dependency is required.
-
-This document defines the implementation target, not implemented behavior.
+Reuse local inputs across sequential derivations, one active job per worker.
+Drain idle workers according to retention policy when demand ends. No EFS dependency.
 
 ## Policy
 
-- Maximum workers bounds starting, ready, busy, draining and unresolved launches.
-- Idle timeout bounds retention after a clean job reset. Zero retires immediately.
-- Minimum warm workers defaults to zero; a configured floor cannot exceed capacity.
-- Maximum worker lifetime bounds the entire provider instance, including idle time.
-  A job is admitted only if its full execution and cleanup budget fits before expiry.
-- Maximum jobs per worker optionally bounds reuse; exhausted workers drain.
-- Retained-store size bounds local input growth. Disk admission precedes imports;
-  garbage collection runs only between jobs, with no mounted job overlay.
+- Maximum workers counted starting, ready, busy, draining and unresolved launches.
+- Zero idle timeout retired immediately after clean reset. A proposed configurable
+  warm floor defaulted to zero and could not exceed capacity.
+- Lifetime included idle time. Admission required full execution/cleanup budget
+  before expiry; maximum jobs optionally bounded reuse.
+- Disk admission preceded imports. Retained-store GC was proposed only between
+  jobs, with no mounted overlay.
 
-Pool policy must not silently lengthen provider lifetimes or bypass monthly quota
-reservations. Capacity and spend belong to the worker lifetime, not each assignment.
+Capacity and quota belonged to the worker lifetime, not each assignment. Pool policy
+could not silently extend provider lifetime or bypass monthly reservations.
 
 ## Durable authority
 
-Separate provider-worker identity from build-assignment identity. Persist each
-worker's backend, deployment identity, owner generation, launch obligation, expiry,
-state and current assignment. Bind provider ID only from a successful launch reply.
-Ambiguous launch remains quarantined; never launch a replacement under the same
-capacity reservation merely because no callback arrived.
+Separate provider worker from build assignment. Persist backend/deployment/owner,
+launch obligation, expiry, state and current assignment. Bind provider ID only from
+a successful reply; quarantine ambiguous launches without replacement under the
+same reservation.
 
-Assignment claim and idle retirement compete in one fenced database transaction.
-Only an idle worker can become assigned; only an idle worker can become draining.
-Draining is irreversible and cannot accept work. Starting and draining workers
-continue consuming capacity until exact termination is observed.
-
-On ownership loss, close admission and terminate known workers. Restart recovery
-remains output-only for interrupted builds; do not adopt or replay their execution.
-Idle workers from a prior owner are drained rather than trusted for further jobs.
+Assignment and idle retirement competed in one fenced transaction. Only idle workers
+could become assigned or irreversibly draining. Starting/draining workers retained
+capacity until exact termination. Ownership loss closed admission and required known
+worker termination. Restart used output-only recovery, drained predecessor idle
+workers and never adopted/replayed interrupted execution.
 
 ## Protocol and runtime
 
-A provider instance opens an authenticated worker control channel. Each assignment
-has its own identifier, bounded deadline and capability, distinct from launch
-credentials. Stale, duplicate and foreign assignment messages fail closed.
+Use an authenticated provider-worker control channel with per-assignment identity,
+bounded deadline and capability separate from launch credentials. Reject stale,
+duplicate and foreign messages.
 
-An assignment starts a fresh execution PID/mount namespace, private Nix daemon,
-private metadata and disposable writable overlay. The retained input store is the
-read-only lower. Existing bounded input/output transfer and gateway verification
-remain authoritative. Completion does not mark a worker idle until process teardown,
-store connection closure, overlay unmount and credential reset succeed.
-
-On cancellation, disconnect, malformed protocol or uncertain reset, drain the worker.
-Never infer successful cleanup from the worker's build result alone. No automatic
-build retry is introduced.
+Each job started a fresh PID/mount namespace, daemon, private metadata and disposable
+writable overlay over retained read-only inputs. Existing bounded transfer and gateway
+verification remained authoritative. Idle required process teardown, connection closure,
+unmount and credential reset—not a build result alone. Cancellation, disconnect,
+malformed protocol or uncertain reset drained the worker, without build retry.
 
 ## Retained inputs
 
-Populate missing verified inputs before mounting the job overlay. Freeze the lower
-for the duration of the assignment. Preserve canonical /nix/store paths and lower
-metadata through Nix local-overlay; do not share writable SQLite state.
+Import missing verified inputs before mounting the overlay; freeze the lower during
+execution. Preserve canonical `/nix/store` paths and lower metadata through Nix
+local-overlay, never shared writable SQLite state.
 
-After verified gateway output collection and clean teardown, accept retained paths
-through the trusted store import boundary. Do not copy arbitrary writable-upper
-contents into the retained store. Failed or unverified outputs are discarded.
-
-GC, additions and promotion occur only when no assignment uses the lower. Reuse is
-sequential inside a worker; concurrency comes from independent workers.
+After verified gateway collection and clean teardown, promotion had to use trusted
+store import, not arbitrary upper-directory copies. Failed/unverified outputs were
+discarded. GC, additions and promotion required no assignment using the lower.
+Reuse was sequential per worker; independent workers supplied concurrency.
 
 ## Optional cross-worker input tier
 
-Retained local inputs are the initial backing store, not a requirement that every
-worker download every closure independently forever. Preserve a future second input
-tier populated by Telchar, without making it a dependency of warm-worker delivery.
+Local retained inputs were the starting point. A future Telchar-populated second tier
+could avoid repeated whole-closure downloads, but was not a dependency of warm reuse.
+Candidate layers were image-baked inputs, shared immutable inputs, worker-local retained
+inputs and per-job upper. Filesystem and Nix metadata had to agree on paths/references.
+Keep assignment transport independent of population; add no generic storage interface
+before a qualified implementation needed one.
 
-Candidate layouts include image-baked runtime inputs, a shared immutable input tier,
-a worker-local retained tier, and a disposable per-job writable upper. Filesystem
-layers and Nix metadata sources must describe the same store paths and references.
-Do not add generic storage interfaces until a qualified backing implementation needs
-them, but keep assignment transport independent of how retained inputs are populated.
+EFS was measured, not selected. Other candidates were immutable SquashFS/EROFS
+generations fetched/demand-mounted over object storage, a Nix-aware lazy filesystem
+such as Snix with chunk cache, or binary-cache replication/prewarming. Replication
+still copied closures per worker; lazy mounts traded fewer reads for metadata,
+availability and trust concerns.
 
-EFS is one measured candidate, not the selected production shared tier. Alternatives
-worth qualifying are immutable SquashFS/EROFS generations fetched or demand-mounted
-over object storage, a Nix-aware lazy filesystem such as Snix with local chunk cache,
-and local replication/prewarming from a binary cache. Binary-cache replication still
-copies closure contents into each worker; it is not a shared filesystem. Lazy mounts
-can avoid reading entire closures, but add metadata, availability and trust concerns.
-
-A mounted Linux OverlayFS lower must remain unchanged. A Telchar publisher therefore
-needs immutable generations and reader lifetime protection, or another filesystem
-with an explicitly qualified consistency model. Publication, metadata integrity,
-reference retention and GC must be designed together; do not mutate a live lower.
-
-Selection requires representative closure size/access measurements, cold and warm
-compile comparisons, concurrent-reader tests, failure behavior, sandbox compatibility,
-credential handling and total operating cost. No shared-tier implementation or EFS
-production rollout is approved by this extension point.
+OverlayFS lowers must remain unchanged. Publication needed immutable generations and
+reader lifetime protection, or a separately qualified consistency model. Metadata
+integrity, reference retention and GC required a joint design. Selection needed
+representative closure/access data, cold/warm compiles, concurrent readers, failure
+behavior, sandbox compatibility, credentials and total cost. No shared-tier implementation
+or production EFS rollout was approved.
 
 ## Acceptance and verification
 
-A1. Multiple sequential derivations use one provider instance; the second input
-transfer omits retained valid paths. Both outputs are verified in the gateway.
+A1. Two sequential derivations used one provider instance, omitted retained valid
+inputs from the second transfer and verified both outputs in the gateway.
 
-A2. Fresh per-job sandbox, namespace, daemon, upper and credentials prevent job state
-from leaking. Lower inputs remain valid, immutable during builds and reusable.
+A2. Fresh sandbox/namespace/daemon/upper/credentials prevented cross-job state leaks;
+lower inputs stayed valid, immutable during execution and reusable.
 
-A3. Queue demand, idle timeout, warm floor, maximum jobs, lifetime and disk policy
-control actual dispatch/retirement. Concurrent claim versus retirement cannot double
-assign a worker or dispatch to a draining worker.
+A3. Demand, idle timeout, proposed warm floor, job/lifetime/disk bounds controlled
+actual dispatch/retirement. Claim-versus-retirement could not double assign or dispatch
+to a draining worker.
 
-A4. Cancellation, callback loss, daemon restart, ownership fencing, reset failure,
-ambiguous launch and provider expiry preserve exact cleanup/capacity obligations.
-Quota accounting reserves the worker lifetime once, including idle exposure.
+A4. Cancellation, callback loss, restart, fencing, failed reset, ambiguous launch and
+expiry preserved exact cleanup/capacity obligations. Quota reserved lifetime once.
 
-A5. Configuration, operator inspection, image/runtime packaging and documentation
-match the connected implementation. No backward compatibility layer is implied.
+A5. Configuration, inspection, packaging and docs matched connected behavior, with
+no backward compatibility layer implied.
 
-Final gate: failure-first behavioral tests, real isolated PostgreSQL/Nix lifecycle
-qualification, workspace checks and packaged MicroVM VM tests. Live AWS qualification
-is separate and must identify the exact image and simulated dependencies, if any.
+The proposed gate required failure-first tests, isolated PostgreSQL/Nix lifecycle tests,
+workspace checks and packaged MicroVM VM tests. Live AWS qualification was separate
+and had to identify the exact image and simulated dependencies. These criteria were
+not evidence that every gate passed.
 
 ## Experimental evidence
 
 Local nested Nix overlays and two concurrent MicroVM readers of an immutable EFS
 lower passed sandboxed builds. Larger synthetic C++ tests showed approximately 26%
-warm EFS compile overhead within each worker. These support a local retained store
-as the initial design; they do not qualify production pooling or cross-job isolation.
+warm EFS compile overhead within each worker. This supported starting with local
+retention, not production pooling or cross-job isolation qualification.

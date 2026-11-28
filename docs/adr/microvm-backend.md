@@ -2,531 +2,366 @@
 
 ## Status
 
-Retired feature. Historical design reference, not a supported backend or a production-readiness claim. The
-[operator guide](../microvm.md) describes implemented interfaces and qualification
-limits. Launch ambiguity, output-only recovery and residual snapshot risk have
-the explicit limits recorded below; this document grants no deployment authority.
+Retired feature. This ADR records the original design and approved limits, not
+current behavior or deployment approval. Support was removed in `d526a1d4464a`;
+`71a98ad61fa9` is the last pre-removal revision. The [historical operator guide](../microvm.md)
+records later interfaces and qualification, which differed from some proposals here.
 
 ## Scope
 
-Add an ARM64 build backend executing one admitted build per AWS Lambda MicroVM.
-Preserve stock Nix ingress, subject-fair coalescing, gateway-store authority and
-single-active database ownership. This proposes a narrow exception to the
-[architecture](../design.md) non-goal of provisioning compute: launching and
-terminating one managed execution is backend work. Publishing images, creating
-networks/IAM roles, fleet management and deployment remain operator-owned.
-Image construction and successful compilation do not establish production
-recovery, capacity or snapshot cryptographic safety.
+The proposal added one admitted ARM64 build per AWS Lambda MicroVM while preserving
+stock Nix ingress, fair coalescing, gateway-store authority and single-active ownership.
+Launching/terminating managed execution was a narrow exception to the
+[architecture](../design.md) compute-provisioning non-goal. Images, networks, IAM,
+fleets and deployment remained operator-owned. Compilation and image construction
+were not evidence of recovery, capacity or snapshot cryptographic safety.
 
 ## Existing extension points
 
-Paths are repository-root-relative:
+Paths are repository-root-relative; the table records the boundaries used by the design.
 
-| Boundary | Owner | Design constraint |
+| Boundary | Owner | Constraint |
 | --- | --- | --- |
-| Target compatibility/capacity | `crates/telchar/src/backend/mod.rs` | Exact system/features; existing permits, no separate scheduler |
-| Selection, execution, adoption | `crates/telchar/src/backend/routing.rs` | Explicit backend branch; no plugin registry |
-| Shared build/attempt identity | `crates/telchar/src/persistence/shared_builds.rs` | One active admitted execution; preserve attempt agreement |
-| Startup reconciliation | `crates/telchar/src/shared_build/recovery.rs` | Exact valid gateway outputs win first |
-| Ownership | `crates/telchar/src/service/singleton_ownership.rs` | Database generation fences durable mutations, not AWS itself |
-| Worker build/transfer | `crates/telchar-nomad-worker/src/lib.rs` | Reuse authenticated session mechanics without Nomad identity |
-| Callback admission | `crates/telchar/src/nomad/callback.rs` | Nomad allocation/job checks cannot authenticate MicroVMs |
+| Compatibility/capacity | `crates/telchar/src/backend/mod.rs` | Exact system/features; existing permits, no second scheduler |
+| Selection/execution/adoption | `crates/telchar/src/backend/routing.rs` | Explicit branch, no plugin registry |
+| Build/attempt identity | `crates/telchar/src/persistence/shared_builds.rs` | One active execution; attempt agreement |
+| Recovery | `crates/telchar/src/shared_build/recovery.rs` | Exact valid gateway outputs first |
+| Ownership | `crates/telchar/src/service/singleton_ownership.rs` | Database generation fences writes, not AWS |
+| Worker transfer/build | `crates/telchar-nomad-worker/src/lib.rs` | Shared mechanics without Nomad identity |
+| Callback admission | `crates/telchar/src/nomad/callback.rs` | Nomad job/allocation checks cannot authenticate MicroVMs |
 
-Existing `BackendKind` has local, static SSH and Nomad variants. Recovery
-capabilities distinguish output-only from adoptable execution. A MicroVM launch
-intent must have its own durable identity before the provider assigns an ID;
-it must not pretend that the local executor aggregate is a remote launch ledger.
-Current Nomad execution optionally retries infrastructure failures through its
-configured `max_retries`; MicroVM policy must be specified independently rather
-than inheriting that branch. No existing retry behavior is changed by this ADR.
+Local, static SSH and Nomad were the existing backend kinds; recovery distinguished
+output-only from adoptable execution. A remote launch needed its own intent ledger,
+not the local executor aggregate. Nomad's optional `max_retries` for infrastructure
+failures was separate; this ADR neither inherited nor changed it.
 
 ## Provider contracts
 
-Provider documentation defines these boundaries:
+The design relied on the following documented contracts, not a fresh API review:
 
-- [RunMicrovm](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_RunMicrovm.html)
-  accepts a case-sensitive `clientToken` of 1–128 characters for idempotency.
-  The referenced contract does not specify token retention or recovery after
-  that window. Do not treat arbitrary future replay as guaranteed safe.
-- [ListMicrovms](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_ListMicrovms.html)
-  filters by image/version; returned items contain ID/image/version/start/state,
-  not the client token or hook payload. Image/time proximity is not identity.
-- [GetMicrovm](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_GetMicrovm.html)
-  requires an exact ID and explicitly describes state as eventually consistent.
-  A status poll is not worker readiness or proof that no execution exists.
-- [Running and using MicroVMs](https://docs.aws.amazon.com/lambda/latest/dg/microvms-launching.html)
-  documents a maximum 16 KB runtime payload and a provider-injected `microvmId`
-  in the `/run` body. The runtime payload is launch-specific. Endpoint traffic
-  begins after the hook returns200; an outbound worker connection need not wait
-  for gateway receipt of the launch response.
-- The same guide says asynchronous applications should disable automatic
-  suspension or configure an appropriate idle duration. CPU activity alone
-  must not be treated as endpoint traffic. Production build policy should not
-  suspend active execution or use snapshots as a build-recovery mechanism.
-- [TerminateMicrovm](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_TerminateMicrovm.html)
-  targets an exact ID. A termination request is not independent observation of
-  completed termination; bound cleanup polling and preserve unresolved cleanup.
+- [RunMicrovm](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_RunMicrovm.html):
+  case-sensitive `clientToken`, 1–128 characters. No specified retention/recovery
+  window adequate to justify arbitrary future replay.
+- [ListMicrovms](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_ListMicrovms.html):
+  image/version filters and ID/image/version/start/state results, but no client token
+  or hook payload. Image/time proximity was not launch identity.
+- [GetMicrovm](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_GetMicrovm.html):
+  exact ID, eventually consistent state. Polling proved neither readiness nor absence.
+- [Launch lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/microvms-launching.html):
+  maximum 16 KB runtime payload and provider-injected `microvmId` in `/run`.
+  Endpoint traffic began after HTTP 200 from the hook; outbound connection could
+  precede gateway receipt of the launch response. CPU activity was not endpoint
+  traffic; asynchronous builds needed suspension disabled or an appropriate idle
+  duration, never snapshots as build recovery.
+- [TerminateMicrovm](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_TerminateMicrovm.html):
+  exact ID. Request acknowledgment was not observed termination; cleanup needed
+  bounded polling and durable unresolved obligations.
 
 ## Decision summary
 
-Launch ambiguity and restart behavior have narrow first-release approval below.
-Remaining sections propose exact admission, bounded cleanup and fresh-process
-image startup. Unknown provider token-retention and acceptance-delay guarantees
-remain explicitly unknown; this design does not require them for launch replay
-or automatic unknown-ID capacity release. Snapshot security and deployment IAM
-review are implementation release gates, not claims established by this ADR.
+The approved first-release limits were no ambiguous launch replay and output-only
+restart recovery. Admission, cleanup and fresh-process startup below describe the
+original proposal. Unknown token retention/late acceptance could not justify replay
+or automatic unknown-ID capacity release. Snapshot risk was later accepted under
+the constraints below; deployment IAM still needed review.
 
 ## Proposed launch transaction
 
-Use a gateway-generated random execution-intent ID as the durable backend
-execution identity. Store provider ID separately; neither derivation identity
-nor provider list order is a substitute. Create one launch record linked to the
-exact shared-build attempt, under current ownership and before any remote call.
+Create a random gateway intent ID, linked to the exact shared-build attempt under
+current ownership, before any remote call. Keep provider ID separate from derivation
+identity and list order. The proposed record contained:
 
-Proposed launch record fields:
+- Intent/attempt/specification digest/backend; immutable account/region/image/version
+  and deployment digest.
+- Client token and exact request digest excluding secrets; phase, creator generation
+  and timestamps.
+- Admission cutoff, provider lifetime, nullable provider ID and independent cleanup
+  status, with transitions comparing exact attempt/intent.
+- Bootstrap verifier, expiry and consumption state—never bearer bytes, NARs or logs.
 
-- intent ID, attempt ID, admitted specification digest and backend name;
-- immutable account/region/image ARN/version and deployment configuration digest;
-- client token and digest of the exact launch request, excluding secret material;
-- launch phase, creator ownership generation and creation timestamps;
-- admission cutoff, provider maximum duration, nullable provider ID and cleanup
-  obligation/status; all state transitions compare the exact attempt/intent;
-- bootstrap credential verifier, expiration and session-consumed state, never
-  bearer bytes, NARs or logs. The credential policy below intentionally prevents
-  bearer reconstruction after restart.
+A digest could not reconstruct secret payload bytes. Disable SDK launch retries;
+use a unique token only as defense in depth. Exact-ID reads/termination could use
+bounded backoff without replacement execution.
 
-The request digest must not be presented as replayable request content. A digest
-cannot recover omitted secret payload bytes. The first-release proposal does not
-replay `RunMicrovm` after an ambiguous outcome; explicitly disable SDK automatic
-launch retries too. Pass a unique client token as defense in depth, not as an
-undocumented restart-recovery guarantee. Reads and exact-ID termination may use
-bounded backoff without creating replacement execution.
+One fenced transaction marked `dispatching` and granted one local dispatch, committing
+before AWS. A crash before the call was indistinguishable from a lost response:
+availability was sacrificed to avoid duplicate builds. A successful response needed
+account-scoped context, expected image/version and bounded identity before atomic
+binding. Conflicting IDs were incidents, not last-write-wins updates.
 
-In one fenced transaction, mark the intent `dispatching` and grant exactly one
-local dispatch. Commit before calling AWS. A crash between that commit and the
-call is deliberately treated as possibly launched; it cannot be distinguished
-from a lost response. This trades availability for avoiding duplicate builds.
-If a response arrives, validate account-scoped client context, expected image and
-version, and bounded response identity before atomically binding provider ID.
-Conflicting IDs are an incident, never a last-write-wins update.
-
-`prepared`, `dispatching`, `bound`, `ambiguous` and `closed` describe the launch
-record, not additional shared-build states. Cleanup status is independent of
-shared-build success/failure so a successful registered result cannot erase an
-unconfirmed termination obligation. Append-only migration and ownership trigger
-coverage are required for every mutable table.
+Launch phases `prepared`, `dispatching`, `bound`, `ambiguous`, `closed` were not shared
+build states. Cleanup survived success/failure independently. New mutable tables
+required append-only migrations and ownership triggers.
 
 ### Crash and ambiguity matrix
 
 | Boundary | Proposed handling |
 | --- | --- |
-| Before launch record commit | No remote call permitted; ordinary queued/admission handling |
-| Prepared but not dispatching | Original issuing process may dispatch after cutoff/cancellation checks; restart abandons unused intent because bearer is not persisted |
-| Dispatching committed, no bound ID | Treat as ambiguous; never issue another launch |
-| Response received, ID commit fails | No build authorization; preserve exact response in surviving process memory for fenced reconciliation by current owner, otherwise ambiguity remains |
-| Exact ID durably bound, worker not admitted | Current owner may authorize the original bounded bootstrap session; no new launch |
-| Worker session admitted, gateway dies | Outputs-first reconciliation; incomplete transfer fails first-release recovery; retain cleanup obligation |
-| Some outputs registered | Not success until all expected outputs validate; no output-set inference from provider termination |
-| All outputs valid, terminal result absent | Existing outputs-first recovery records success; still reconcile cleanup |
-| Termination requested, confirmation missing | Bounded retry/query exact ID; retained cleanup-pending status |
-| Provider ID unknown through cutoff | Fail request with launch-ambiguous classification, retain capacity/cleanup quarantine; no inferred absence from listing |
+| Before launch-record commit | No remote call; ordinary admission/queueing |
+| Prepared, not dispatching | Issuer could dispatch after cutoff/cancellation checks; restart abandoned it because bearer was not persisted |
+| Dispatching, no bound ID | Ambiguous; never launch again |
+| Response received, ID commit fails | No build authorization; surviving process could retain exact response for fenced reconciliation, otherwise ambiguity remained |
+| Bound ID, worker not admitted | Current owner could authorize only the original bounded bootstrap |
+| Admitted session, gateway dies | Outputs-first; incomplete transfer failed; cleanup remained |
+| Some outputs registered | Not success until every expected output validated |
+| All outputs valid, no terminal result | Outputs-first recovery recorded success; cleanup remained |
+| Termination requested, unconfirmed | Bounded exact-ID retry/query; cleanup pending |
+| ID unknown through cutoff | Fail as launch-ambiguous; retain capacity/cleanup quarantine |
 
-Unknown-ID quarantine cannot be safely released solely at `intent creation +
-maximum duration`: the provider may accept/start later, and the documented API
-request timeout does not establish cancellation of server work. A defensible
-release bound needs a provider-guaranteed acceptance/start limit or an explicit
-operator reconciliation decision. This is a release blocker for unattended
-capacity reuse, not a reason to silently add a guessed time margin. Known IDs
-have exact cleanup polling; provider maximum duration remains defense in depth.
+`creation + maximum duration` could not release unknown-ID quarantine: acceptance
+might be delayed and request timeout did not cancel server work. Safe automatic
+release needed a provider-guaranteed start bound; otherwise explicit operator
+reconciliation was required. This blocked unattended capacity reuse, not exact-ID
+cleanup. Provider lifetime was defense in depth, not an invented release margin.
 
 ## Proposed early worker rendezvous
 
-Replace the experimental opaque TCP relay with an application-level bounded
-bootstrap rendezvous. The worker receives intent ID, expiring random capability,
-callback URL and trust configuration only through `/run`, and freshly executes
-the TLS client after restore. The operator owns public TLS termination; Telchar
-must not acquire native TLS termination as a side effect of this backend.
+Replace the experimental opaque TCP relay with a bounded application bootstrap.
+Intent, expiring capability, callback URL and trust configuration arrived through
+`/run`; a fresh TLS client connected after restore. Public TLS termination remained
+operator-owned, not a new native Telchar TLS service.
 
-Authenticate a small bootstrap message before retaining any wait slot. Capability
-possession proves knowledge of launch-specific initialization, not independently
-attested AWS identity. Until the API-returned exact ID is durably bound and
-matches the hook-reported ID, send no manifest, inputs or build authorization.
-Do not bind the provider ID solely from a bearer client's assertion. Bounded
-waiting ends at admission cutoff; malformed/unknown/foreign sessions fail closed.
-Global/per-backend pending-connection limits and per-message byte/time limits
-prevent a capability-free connection flood from consuming execution capacity.
+Authenticate before retaining a wait slot. Capability possession proved knowledge
+of initialization, not independent AWS identity. Send no manifest, inputs or build
+authorization until API-returned ID was durably bound and matched hook-reported ID.
+Never bind solely from bearer assertion. Admission cutoff, global/per-backend pending
+limits and message byte/time limits bounded waiting and unauthenticated connections.
 
-After binding, one fenced admission transaction verifies current owner, exact
-attempt, nonterminal shared build, matching provider ID, credential verifier,
-expiry and unused session slot, then consumes the slot. A crash after consumption
-but before manifest delivery fails closed; no transparent session replay. Hook
-idempotence is distinct from reconnect permission. Repeated identical `/run`
-cannot start another worker; different binding must be rejected.
-
-This conservative proposal does not use a callback to rescue a lost launch
-response. That alternative would need a stronger documented identity binding or
-explicitly accepted trusted-image capability attestation model. Record it as an
-alternative rather than quietly broadening credential authority.
+A fenced admission transaction checked owner, exact attempt, nonterminal build,
+provider ID, verifier, expiry and unused session slot, then consumed it. A crash
+before manifest delivery still forbade replay. Identical `/run` was idempotent;
+a different binding failed. Using callbacks to recover lost launch replies needed
+stronger identity binding or explicit acceptance of trusted-image attestation,
+not an implementation shortcut.
 
 ## Ownership and first-release recovery boundaries
 
-PostgreSQL lease verification immediately precedes remote mutations but cannot
-make AWS calls atomic with ownership. A paused former owner may resume between
-verification and remote launch. It must never authorize a build after losing its
-fenced database authority; new ownership never dispatches an intent already
-marked dispatching. This limits duplicate launches for one intent but does not
-prove instantaneous cessation of remote side effects.
+Lease checks immediately before AWS mutations could not make them atomic. A paused
+old owner might launch after losing authority, but could not authorize a build or
+write through its expired generation. New owners never redispatched `dispatching`
+intents. Fencing also could not undo an issued store import: validation and eventual
+outputs-first reconciliation remained necessary.
 
-Stale owners must stop callback/store activity and must not terminate an execution
-based on stale cancellation state. Exact cleanup belongs to current
-ownership; queued cleanup survives process death. Database fencing also does not
-roll back an already issued Nix store import. Store validation and eventual
-outputs-first recovery remain necessary, with no claim of distributed atomicity.
-
-Travis approved output-only build recovery for the first release. A durable
-worker reconnect protocol is outside that release. A known provider ID supports
-cleanup/inspection, not automatic adoption of a dead WebSocket. After restart,
-complete exact gateway outputs win; otherwise fail the interrupted build and
-terminate its known execution. Do not label provider RUNNING status as resumable
-build recovery. This deliberate availability limitation is approved for the
-first release.
+Stale owners had to stop callback/store activity and could not terminate from stale
+cancellation state. Cleanup belonged to current ownership and survived process death.
+Known ID meant inspection/cleanup, not restoration of a dead WebSocket. After restart,
+exact complete gateway outputs won; otherwise the interrupted build failed and its
+known VM was terminated. Durable reconnect/transfer resume was outside the release.
 
 ## Approved first-release limits
 
-Travis approved these recommendations during design:
+Travis approved:
 
-- An ambiguous launch fails the build without automatic relaunch or binding
-  solely from callback-reported identity. Retain capacity quarantine and cleanup
-  obligation until operator reconciliation; do not invent a time-based release.
-- After gateway restart, exact validated gateway outputs win. Otherwise fail the
-  interrupted build and terminate the known MicroVM; no running-build adoption
-  or resumable WebSocket claim.
+- Fail ambiguous launches without relaunch or callback-only ID binding. Retain
+  quarantine until operator reconciliation; no guessed time-based release.
+- Recover exact validated gateway outputs, otherwise fail/terminate interrupted
+  execution. No running-build adoption or resumable-WebSocket claim.
 
-These decisions constrain the remaining design; approval is not permission to
-discard an unknown execution or terminate unrelated resources.
+Neither decision authorized discarding unknown execution or terminating unrelated VMs.
 
 ## Capacity quarantine and operator reconciliation
 
-A normal backend permit governs active dispatch, but an in-memory permit cannot
-represent unresolved remote cost after process death. Add a durable per-backend
-execution reservation linked to the intent. Reserve transactionally before
-marking dispatching, counting all nonreleased reservations across generations.
-Reservation admission counts rows sharing either the backend name or the exact
-AWS account/region, so renaming a policy cannot bypass retained obligations.
-The requesting policy's limit applies to this combined count; aliases with
-different limits do not define a separate account-wide quota. A short shared
-transaction lock serializes reservation decisions; provider I/O is outside it.
-The existing fair scheduler still selects work; this reservation is an external
-execution safety gate, not another queue or a second quota charged to followers.
+In-memory dispatch permits could not represent remote cost after process death.
+Durable reservations counted all nonreleased intents across owner generations that
+shared either backend name or account/region. A renamed policy could not evade them.
+The requesting policy's limit applied to that combined count; differing alias limits
+were not a separate account-wide quota. A short shared transaction lock serialized
+admission, with provider I/O outside it. Fair scheduling remained unchanged and
+followers incurred no second execution charge.
 
-Known-ID capacity releases only after observed terminal execution or an explicit
-operator resolution. Build completion may release subject admission while remote
-capacity remains occupied for cleanup. An ambiguous intent keeps its reservation
-after the build fails. Restart reconstructs these obligations before accepting
-new MicroVM dispatches. If quarantined reservations consume all configured
-capacity, that backend becomes unschedulable; do not borrow capacity from another
-backend to resume the same execution. Separate configured aggregate launch-rate
-and unresolved-intent limits prevent runaway API traffic.
+Build completion could release subject admission while remote capacity stayed reserved.
+Known IDs required observed terminal state or explicit resolution; failed ambiguous
+intents retained reservations. Startup reconstructed obligations before dispatch.
+Exhausted quarantine made a backend unschedulable, not eligible for migration of the
+same execution. Aggregate launch-rate and unresolved-intent limits bounded API traffic.
 
-Keep `telchar operator` read-only. It reports intent/attempt/backend, phase,
-creation time, provider ID if known, cleanup status and bounded failure reason;
-no capability, hook body or credential hash is exposed. Resolution is a proposed
-separate explicit administrative action routed to the active daemon, with local
-administrator authentication, current ownership and compare-and-set against the
-exact unresolved intent. Do not create an unfenced direct database repair path.
+Keep inspection read-only and bounded: identity/phase/time/cleanup/failure summaries,
+never capabilities, hook bodies or credential hashes. Repair went through a separate
+local-administrator interface on the active daemon, fenced and compare-and-set against
+the exact unresolved intent—not direct database edits. The proposed resolutions were:
 
-Resolution choices:
+1. Attach exact provider ID with audited launch-linking evidence, such as a recovered
+   successful response. Verify account/region/image/version; resemblance alone was
+   insufficient. Attachment enabled cleanup, never build resurrection/admission.
+2. Record exact-query verified termination of a bound ID.
+3. Release capacity with explicit remote-risk acceptance, intent/reason/evidence,
+   actor/generation/database time. No automatic TTL or blanket reset.
 
-1. Attach an exact provider ID only with an audited evidence reference linking
-   it to this launch (for example a retained exact successful response recovered
-   by the operator). Verify configured account/region and image/version with the
-   provider. Image/version/time matching alone is insufficient. Attachment enables
-   exact cleanup only; it never resurrects a failed build or authorizes worker
-   admission after cutoff.
-2. Record verified termination for an already bound ID after an exact query.
-3. Explicitly acknowledge unresolved remote-execution risk and release the
-   reservation. Require intent ID, reason and evidence reference, record actor,
-   ownership generation and database timestamp, and clearly label this as risk
-   acceptance, not verified absence. No automatic TTL or blanket reset operation.
-
-Release does not delete the obligation or its audit history. A later exact ID
-observation remains visible and eligible for cleanup by current ownership, even
-if capacity was manually released. Do not claim token/list matching can discover
-all orphan instances. Operators may elect to disable backend dispatch rather
-than accept this risk. Administrative resolution uses the local root-authenticated
-interface described in the [operator guide](../microvm.md#local-administrative-resolution);
-no public mutation endpoint is implied.
+Release preserved cleanup and audit. Later exact identity remained actionable even
+after release; token/list matching could not discover all orphans. Operators could
+instead disable dispatch. Later implementation used the [root-authenticated local interface](../microvm.md#local-administrative-resolution),
+not a public mutation endpoint.
 
 ## Credential and transport proposal
 
-Generate a fresh 256-bit random bootstrap capability in the gateway after intent
-creation, using OS entropy. Persist only its cryptographic verifier, expiry and
-consumption status. Carry the bearer only in the bounded `/run` payload and
-worker runtime-only0600 file; never in generated Nix configuration, database,
-CLI arguments, telemetry or diagnostic bodies. No need to recover the bearer on
-restart: approved output-only recovery closes interrupted work. If the process
-dies before dispatch, abandon that unused intent rather than silently generate a
-different request under its token. Marking dispatching requires a verifier already
-committed and the original payload available in the issuing process memory.
+Generate a fresh 256-bit capability from OS entropy after intent creation. Persist
+only verifier/expiry/consumption. Carry bearer in bounded `/run` and runtime-only
+`0600` file, never Nix configuration, database, arguments, telemetry or diagnostics.
+Pre-dispatch process death abandoned the intent rather than changing payload under
+the same token. Dispatch required the committed verifier and original in-memory payload.
 
-Use a dedicated versioned MicroVM bootstrap schema and callback route; the
-experimental headers and certificate transport are not a production protocol.
-Require `wss://` externally, normal hostname/certificate validation against
-operator-configured trust roots, no insecure certificate switch or URL userinfo.
-A private local plaintext hop behind operator TLS termination is permitted only
-as protected deployment wiring, matching the current product boundary. Reverse
-proxy logs must redact authentication, and proxy idle/frame limits must permit
-bounded silent compilation without removing application deadlines.
+Use a versioned MicroVM schema/route, not experimental headers/certificate transport.
+External WSS required hostname/certificate validation, no insecure mode or URL userinfo.
+A private plaintext hop behind TLS termination was deployment wiring. Proxy logs
+needed redaction; frame/idle limits had to allow silent compilation within deadlines.
 
-Separate bootstrap verification from authenticated transfer. Prefer the smallest
-extraction of backend-independent transfer/session mechanics into a Telchar domain
-module, retaining Nomad authentication, allocation verification and wire contract
-unchanged. Do not rename the Nomad protocol or broaden its Authentication fields
-with fabricated job/allocation IDs. The actual extraction boundary requires a
-complete read of callback_service/protocol and their real-store tests before a
-concrete module/API is selected. No generic plugin framework or blanket workspace
-crate rename is proposed.
+Extract only backend-independent transfer mechanics, preserving Nomad allocation/job
+authentication and wire contract. Synthetic Nomad identities, blanket crate renames
+and generic plugins were rejected. The concrete extraction needed a full read of
+callback service/protocol and real-store tests first.
 
-MicroVM transfer limits must be operator-configured and mutually validated with
-existing gateway admission limits: metadata/path count, per-NAR and aggregate
-bytes, chunk size, bounded live logs, staging disk reserve, input/build/collection
-and whole-execution deadlines. Stream/stage using production NAR validation and
-typed store import. Independent declared metadata, exact admitted outputs and
-fixed-output content addresses remain authoritative. Receipt follows successful
-gateway registration, never just worker build success. No replay of old logs or
-partial transfer resume in the first release.
+Validate MicroVM limits against gateway admission: path/metadata counts, per-NAR/total
+bytes, chunks, live logs, disk reserve and input/build/collection/whole deadlines.
+Production NAR validation and typed import remained mandatory. Independent declared
+metadata, admitted outputs and fixed-output addresses were authoritative. Receipt
+followed gateway registration, not worker success. No log replay or partial resume.
 
 ## Image startup and snapshot safety proposal
 
-Prefer a minimal hook supervisor at snapshot time, with no live Nix daemon,
-worker TLS client, gateway connection, per-execution credentials or initialized
-OpenSSL-dependent application process. Bake immutable Nix/worker closures and GC
-roots on disk; do not snapshot a service solely to avoid startup latency. `/ready`
-checks the static artifact/startup prerequisites without starting a build. Image
-validation may start fresh processes on its separate validation instance, not
-leave them alive in the captured source snapshot.
+Snapshot only a minimal hook supervisor, not a live daemon, TLS client, gateway
+connection, execution credential or initialized OpenSSL application. Bake immutable
+Nix/worker closures and GC roots. `/ready` checked static prerequisites; validation
+could start separate fresh processes but not leave them in the source snapshot.
 
-On `/run`, atomically install the exact binding, start a fresh root Nix daemon
-with dedicated nonroot build users, require sandbox=true and
-sandbox-fallback=false, then fresh-exec the worker. Startup failure never admits a
-build. Nix daemon socket readiness is a protocol check, not a sleep. Duplicate
-identical hooks cannot launch another daemon/worker; conflicting hooks fail.
-The daemon and worker process group is terminated on local deadline. Reject
-active suspend/snapshot requests; do not implement warm suspended builders.
+`/run` atomically installed binding, started a fresh root daemon with nonroot build
+users, `sandbox=true`, `sandbox-fallback=false`, then fresh-execed the worker. Socket
+readiness required a protocol check, not sleep. Duplicate hooks could not duplicate
+processes; conflicting hooks failed. Startup failure denied admission. Local deadlines
+killed the execution process group. Active suspend/snapshot was rejected; warm suspended
+builders were not proposed.
 
-Snapshot/PRNG residual risk is accepted by Travis as documentation-only, not a
-release blocker. The AWS base supplies patched system OpenSSL; it does not replace
-Nix store-linked OpenSSL. Fresh daemon/worker startup avoids retaining their live
-application state at capture, but is not a claim of snapshot cryptographic
-uniqueness. No crypto replacement, inventory campaign or external security/provider
-sign-off is required for this concern. Preserve fresh-process startup and the
-prohibition on capturing active builds.
+Travis accepted residual snapshot/PRNG risk as documentation-only, not a release
+blocker. AWS-patched system OpenSSL did not replace Nix-linked OpenSSL. Fresh startup
+avoided captured application state but did not prove cryptographic uniqueness. No
+crypto replacement, inventory campaign or external sign-off was required; fresh
+processes and no active-build capture remained constraints.
 
-Pin image ARN and exact numeric version with reproducible package provenance;
-never follow a moving version implicitly. Only a successful active version is
-schedulable. Monitor the [managed base image lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/microvms-images.html)
-(available/deprecated/expiring/expired/recalled) and require operator rebuilds;
-image publication and privileged capability approval remain deployment-owned.
-ARM64 only initially; do not advertise x86 through implicit emulation. All OS
-capabilities needed for Nix sandboxing must be explicit and qualified.
+Pin ARM64 image ARN/exact numeric version and package provenance; require successful,
+active state. No implicit x86 emulation. Deployment owned publication, privileged
+capabilities and rebuilds for the [base image lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/microvms-images.html)
+(available/deprecated/expiring/expired/recalled). Sandbox capabilities needed qualification.
 
-Set provider maximum lifetime explicitly and local deadlines strictly inside it,
-with time reserved for transfer/cleanup. For outbound-only execution,
-set the documented idle threshold beyond maximum execution lifetime, explicitly
-set the required suspended-duration field and disable auto-resume, rather than assume autoResumeEnabled=false disables suspension.
-[IdlePolicy](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_IdlePolicy.html)
-measures inbound proxy traffic and requires a threshold of at least60s; omission
-and default behavior must be verified before allowing them. Do not use an idle
-policy that can suspend a legitimate silent build.
+Set provider lifetime explicitly, with shorter local execution and transfer/cleanup
+budgets. For outbound-only work, set idle threshold beyond maximum execution lifetime,
+set required suspended-duration and disable auto-resume. `autoResumeEnabled=false`
+alone did not disable suspension. [IdlePolicy](https://docs.aws.amazon.com/lambda/latest/microvm-api/API_IdlePolicy.html)
+measured inbound proxy traffic, required at least 60 seconds, and could not suspend
+legitimate silent builds. Defaults/omission needed verification.
 
 ## Cancellation, deadlines and cleanup lifecycle
 
-Maintain three distinct outcomes: caller attachment, shared build and remote
-execution cleanup. Default detach-and-finish only removes the caller attachment;
-other followers and admitted execution continue. Operator-configured
-cancel-running uses the existing shared-build cancellation decision, not an
-individual follower disconnect as authority to kill shared work.
+Keep caller attachment, shared build and remote cleanup separate. Detach-and-finish
+removed only the caller; other followers/execution continued. `cancel-running` used
+the shared-build decision, not one follower disconnect as kill authority.
 
-Before dispatch, cancellation atomically closes the unused intent and releases
-its reservation. Dispatch grant and cancellation compare-and-set the same phase;
-only one can win. A process cannot dispatch using a previously read prepared
-state after cancellation committed. After dispatch, close admission first and fail/cancel the shared
-build through existing terminal-state arbitration. A known ID becomes cleanup
-pending; an unknown ID becomes ambiguous/quarantined. Do not call Run again in
-either case. A response arriving after cutoff may bind the exact ID for cleanup,
-never reopen admission or revive the failed build. A late callback cannot renew
-the deadline. Concurrent cancellation/success resolves through fenced conditional
-terminal mutation; neither handler overwrites an already recorded result.
+Prepared cancellation and dispatch competed on the same phase. Cancellation closed
+unused intent/released reservation; stale reads could not dispatch afterward. After
+dispatch, close admission and arbitrate shared terminal state: known IDs became
+cleanup-pending, unknown IDs ambiguous. No relaunch. Late replies could bind only
+for cleanup; late callbacks could not renew deadlines. Fenced terminal mutations
+could not overwrite a recorded result.
 
-Separate deadlines cover provider request, hook startup, preauthorization
-rendezvous, input setup/import, build, output collection and whole execution.
-Use monotonic time within one process and durable database-time cutoffs for
-restart/admission decisions. Provider lifetime is a final independent ceiling,
-not proof the local worker stops immediately when its socket disconnects. Local
-supervisor must kill the whole execution process group, including Nix daemon
-children, rather than only the TLS client. Shutdown closes new admission and
-boundedly drains sessions; anything incomplete then follows output-only recovery.
+Use separate provider/hook/rendezvous/input/build/collection/whole deadlines,
+monotonic in-process time and database-time durable cutoffs. Provider lifetime did
+not prove immediate local stop on disconnect. Supervision killed daemon children,
+not just TLS client. Shutdown closed admission and boundedly drained; incomplete
+work followed output-only recovery.
 
-Loss of the admitted stream is terminal for that execution session: stop further
-transfer, fail incomplete build, queue exact termination. No reconnect, reimport
-resume, replacement launch or automatic attempt rotation. Preauthorization
-connection retry is distinct: a worker may retry transport establishment within
-its original cutoff only while no admission slot has been consumed. A pending
-connection owns no session-consumed slot. Once consumed, even loss before the
-first manifest cannot be replayed. HTTP/TLS connection attempts and DNS resolution
-need actual bounded connect/read deadlines, not just a loop deadline checked
-after a potentially unbounded connect.
+Admitted stream loss was terminal: stop transfer, fail incomplete build, queue exact
+termination. No reconnect, import resume, replacement launch or attempt rotation.
+Only preauthorization transport establishment could retry within the original cutoff
+before session consumption. DNS/HTTP/TLS needed bounded calls, not merely a loop
+checking time after blocking.
 
-Current ownership runs a bounded cleanup reconciler independently of active
-builds. Persist cleanup requested before exact-ID TerminateMicrovm; retry only
-that exact identity with bounded backoff and inspect its state. API success alone
-is not cleanup completion. A single eventually consistent not-found/error is
-not automatically definitive absence. Persist observations and keep capacity
-until an exact successful Get response reports TERMINATED for the bound identity
-(with its termination timestamp retained), or an operator explicitly resolves it.
-The API documents this state and timestamp. Automatic 404-only release is not
-part of the first release; no undocumented tombstone-retention rule is assumed. IAM denial, throttling, unavailable region and timeout
-leave cleanup pending and alertable; no catch-all success. Never terminate all
-instances of an image or act on list/time resemblance. Known ID and original
-account/region cleanup context must survive backend disablement.
+Current ownership persisted cleanup request before exact-ID termination, then boundedly
+retried/polled independently of builds. Only exact successful `Get` reporting
+`TERMINATED` (retaining termination time), or operator resolution, released capacity.
+Acknowledgment, eventual-consistency errors and a single 404 did not prove absence;
+no undocumented tombstone retention was assumed. IAM denial, throttling, unavailable
+region or timeout stayed pending/alertable. Never terminate by image/list resemblance.
+Original account/region cleanup context survived backend disablement.
 
-On lease loss, close sockets and halt fresh AWS/store operations; in-flight
-operations may still complete. A stale process with a late successful response
-cannot write under its expired generation. If still alive, it may offer that
-bounded exact response to the current owner through a future authenticated
-handoff; do not require this optional optimization for correctness. Without
-handoff, ambiguity remains. A stale process must not issue compensating terminate
-based on stale state. Current owner first reconciles exact gateway outputs, then
-fails incomplete builds and assumes all durable cleanup obligations. This is
-single-active fail-closed operation, not active/active handover.
+Lease loss closed sockets and stopped new AWS/store work, though issued calls could
+finish. A future authenticated handoff of a late exact response was optional, not
+required for correctness; without it ambiguity remained. Stale owners could not
+compensate by terminating. This was single-active fail-closed operation, not active/active.
 
 ## Transfer boundary
 
-MicroVM outputs use `store/promotion.rs::validate_and_promote_nar` and the gateway
-promotion backend, with admitted output authority supplied separately from worker
-metadata. Verify hashes, sizes, references, deriver and content address through
-the owning store interfaces, then record authoritative outputs before terminal
-success.
-
-Worker transfer/build mechanics are shared through `WorkerSession`; the MicroVM
-connector and credential admission remain separate from Nomad authentication.
-Preserve the TLNW Nomad wire contract and its existing callers. Pre-manifest
-waiting requires its own bounded deadline. No Nomad execution identity crosses
-the MicroVM boundary.
+The proposal used `store/promotion.rs::validate_and_promote_nar` with admitted output
+authority separate from worker metadata. Hashes, sizes, references, deriver and content
+address had to validate before authoritative output recording and terminal success.
+`WorkerSession` shared transfer/build mechanics; MicroVM connector/admission stayed
+separate. Preserve TLNW Nomad callers/wire identity and bound pre-manifest waiting.
 
 ## Configuration and deployment responsibilities
 
-Add a distinct optional MicroVM backend collection using the existing
-`service/config/{raw,model,validation}.rs` strict decoding/validated-model pattern.
-Proposed fields are domains, not a final TOML API:
+Use the strict `service/config/{raw,model,validation}.rs` pattern for an optional
+backend collection. These were proposed domains, **not a final TOML API**:
 
-- Backend name, `aarch64-linux`, explicitly qualified system features, selection
-  priority and concurrent execution capacity.
-- Expected AWS account, explicit region, exact image ARN/version, approved
-  image resource class, provider maximum lifetime and idle policy. Image baseline
-  and elastic peak are not interchangeable with fixed reserved resources; size
-  Nix parallelism and disk admission for the qualified class, not an assumed
-  hard per-build CPU/RAM cap. Client derivation
-  environment never selects these. Reject inconsistent image/account/region.
-- Bounded provider request/read timeouts, polling/backoff, launch rate and
-  unresolved-intent limits; no build-retry field.
-- Dedicated callback listen address, public WSS URL, protected TLS proxy hop,
-  bounded pending/active connection counts and authentication/rendezvous deadlines.
-- Transfer/staging limits, disk reserve, build/collection/whole-session deadlines
-  and trust-root file references. No bearer/shared secret in TOML.
+- Name, ARM64 system/qualified features, priority and capacity.
+- Account/region, exact image/version, qualified resource class, lifetime/idle policy.
+  Baseline versus elastic peak was not a hard per-build CPU/RAM guarantee; size Nix
+  parallelism and disk admission for measured capacity. Clients could not select it.
+- Bounded provider timeouts/polling/backoff, launch-rate/unresolved limits; no retry field.
+- Callback listener/public WSS/protected hop, pending/active limits and auth deadlines.
+- Transfer/staging/disk/time bounds and trust files; no bearer/shared secret in TOML.
 
-Validate duration relationships and overflow, finite/nonzero capacities, shape
-compatibility, URLs and cross-backend name uniqueness. Do not accept a generic
-SDK endpoint override in ordinary production config: redirecting credentialed
-control-plane requests is a security boundary. Test-only local provider targets
-must be isolated from production credentials/state. Pin the backend configuration
-fingerprint in each intent; reject unsafe in-place changes while unresolved
-obligations exist. Changing image/account/region under a name cannot erase cleanup
-routing. Keep old exact cleanup context usable or require resolution before the
-configuration transition. No new SIGHUP semantics are implied.
+Validate duration relationships/overflow, finite nonzero capacity, shape, URLs and
+cross-backend names. No production SDK endpoint override: redirecting signed requests
+was a security boundary. Test providers required isolated credentials/state. Persist
+deployment fingerprint; unsafe in-place changes could not erase unresolved routing.
+Keep exact cleanup context or require resolution before transition. No new SIGHUP API.
 
-The operator provisions and owns images/versions, snapshot privileges, VPC/subnet
-and security controls, DNS/certificates/TLS proxy, IAM, credentials, monitoring
-and cost alarms. Telchar only launches and terminates executions from this
-configuration; it does not create images, buckets, networks, roles or fleets.
-Telchar checks execution compatibility and resource sizing, not image network
-configuration. Connector allowlists and network-policy correspondence are not
-Telchar configuration or release gates. The network guidance below applies to
-operator-owned deployment policy, not gateway enforcement.
-Use a gateway-only AWS credential provider with refresh and least privilege for
-launch/exact inspection/termination and necessary image inspection. Pin account
-identity at startup; fail closed on mismatch. Review exact IAM action/resource
-support against the provider authorization reference before shipping a policy;
-do not publish guessed ARN wildcard policy as least privilege. The authoritative
-[MicroVM security guide](https://docs.aws.amazon.com/lambda/latest/dg/microvms-security.html)
-lists the `lambda:RunMicrovm`, `lambda:GetMicrovm`, `lambda:TerminateMicrovm` and
-`lambda:GetMicrovmImage` actions, and illustrates image-scoped lifecycle access.
-Its broad operator example is not the gateway policy: exclude image mutation,
-suspend/resume and inbound/shell token actions. The outbound-only design needs no
-MicroVM endpoint authentication token. The guide states runtime execution roles
-are optional (without one, no runtime CloudWatch logging or guest AWS-service
-access); prefer none unless a concrete logging/operational requirement justifies
-one. Review any role-passing and network-connector permissions independently. Worker hook
-payload contains no gateway AWS credential. If guest roles are unavoidable for
-platform operation, restrict them to the minimum independently audited service
-needs; build sandbox must not inherit metadata credentials or hook binding files.
+Deployment owned images/snapshots, VPC/subnets/security, DNS/TLS, IAM/credentials,
+monitoring and cost alarms; Telchar only launched/terminated configured execution.
+The original proposal left connector allowlists/network correspondence outside gateway
+release gates; later implementation required an explicit VPC connector as recorded
+in the [guide](../microvm.md#vpc-egress-policy).
 
-Permit worker egress only as needed for gateway DNS/TLS and explicitly configured
-fixed-output fetch policy; ordinary builds get Nix sandbox network restrictions.
-No inbound worker listener or public gateway native TLS implementation is
-introduced. Build users cannot read bootstrap capabilities, daemon credentials,
-store signing keys or host sentinels. Proxy body/frame/idle limits and access-log
-redaction are deployment contracts that need executable coverage.
+Use a refreshable gateway-only credential source, attest account at startup and fail
+closed. Review exact IAM action/resource support, not guessed wildcard least privilege.
+The [provider security guide](https://docs.aws.amazon.com/lambda/latest/dg/microvms-security.html)
+listed `lambda:RunMicrovm`, `lambda:GetMicrovm`, `lambda:TerminateMicrovm` and
+`lambda:GetMicrovmImage`, illustrating image-scoped lifecycle access. Its broad
+operator example was not a gateway policy: exclude image mutation, suspend/resume,
+inbound/shell tokens. Outbound execution needed no endpoint token. Runtime roles
+were optional (without one, no runtime CloudWatch/guest AWS access); use none unless
+justified. Audit role-passing/connector permissions independently. Hook payloads
+contained no gateway AWS credentials; sandbox builds could not inherit metadata
+credentials or binding files.
 
-Expose bounded metrics for launch outcome, authentication rejection class,
-phase latency, active/quarantined reservations, cleanup age/failure, validated
-input/output bytes and deadline failures. Backend name and finite reason labels
-are sufficient; intent/provider/path/subject identities belong only in protected
-structured events, not metric labels. Never emit hook payload, bearer/verifier,
-AWS credentials, NAR bytes or build-log bodies into control-plane records.
+Limit egress to callback DNS/TLS and explicit fixed-output fetch policy; ordinary
+builds retained sandbox network restrictions. No inbound worker service/native gateway
+TLS. Build users could not read capabilities, daemon credentials, signing keys or
+host sentinels. Proxy frame/body/idle/redaction contracts needed executable coverage.
+Metrics used bounded backend/reason labels for launch/auth/latency/reservations/cleanup/
+bytes/deadlines. Intent/provider/path/subject identities belonged in protected events,
+not labels; payloads, secrets, NARs and build-log bodies stayed out of control-plane records.
 
 ## Qualification boundaries
 
-Local provider simulations exercise serialization and orchestration, not AWS
-semantics. Real PostgreSQL, TLS and isolated-store contracts have distinct
-coverage from native ARM runtime and live provider qualification. Successful
-builds do not establish production recovery, capacity or snapshot safety.
-
-Production readiness requires representative worker memory/disk and gateway
-staging observations, deliberate disk exhaustion, provider expiry behavior,
-live failure/restart/fencing/concurrency and actual billing/cost reconciliation.
-Live qualification requires an explicit budget, account/region/resource ledger
-and exact-owned cleanup authority. Residual snapshot/PRNG risk remains accepted
-under the fresh-process constraints above.
+Local simulations tested serialization/orchestration, not AWS semantics. PostgreSQL,
+TLS and isolated stores, native ARM runtime and live provider tests had separate
+coverage. Production readiness still needed representative memory/disk/staging,
+disk exhaustion, expiry, live failure/restart/fencing/concurrency and actual billing.
+Live tests required explicit budget, account/region/resource ledger and exact-owned
+cleanup authority. Residual snapshot risk remained accepted under fresh-process rules.
 
 ## Alternatives and invariant review
 
-- **Replay launch using clientToken.** Rejected for first release: documented
-  token support lacks a retention/late-acceptance guarantee adequate for restart
-  replay. Changing SDK retry configuration cannot supply that guarantee.
-- **Bind from authenticated callback or image/time listing.** Rejected: bearer
-  possession is the stated trust model, not independent provider attestation;
-  listing lacks request identity. A future stronger binding needs explicit
-  architectural review, not an implementation shortcut.
-- **Adopt running execution after restart.** Deferred: provider RUNNING does not
-  reconstruct a socket or staged import. Approved output-only recovery avoids
-  introducing durable resumable transfer or build retries.
-- **Retain Nix daemon in snapshot using ordinary OpenSSL.** Not qualified.
-  Fresh-process startup is preferred over patching the entire Nix crypto closure;
-  any remaining captured crypto consumer still needs snapshot-safe treatment.
-- **Extend Nomad auth with synthetic job/allocation values.** Rejected: destroys
-  authentication meaning. Reuse bounded transfer logic behind distinct admission.
-- **Add a generic executor framework.** Rejected: explicit backend branch and
-  narrow shared mechanics suffice. No fleet scheduler, image provisioner or
-  automatic failover is proposed.
+- **Token replay:** rejected without adequate retention/late-acceptance guarantees;
+  SDK retry settings could not create them.
+- **Callback or image/time binding:** rejected without stronger attestation; listings
+  lacked launch identity.
+- **Restart adoption:** deferred; `RUNNING` reconstructed neither socket nor staged import.
+- **Snapshot a daemon with ordinary OpenSSL:** unqualified. Fresh startup avoided
+  patching the full closure; remaining captured crypto consumers still needed review.
+- **Synthetic Nomad identities:** rejected; reuse mechanics, not authentication fiction.
+- **Generic executor framework:** rejected; explicit branch/narrow shared mechanics sufficed.
 
-Review invariants across every slice: exact admitted specification and all
-expected gateway outputs decide success; provider success never does. At most
-one dispatch grant and one admitted session exist per intent. Cancellation,
-admission and terminal mutation compare current attempt/phase under ownership.
-Unknown launch cannot release capacity automatically. Cleanup survives terminal
-build state and backend disablement. A stale owner cannot write durable results,
-but may already have issued external side effects; validated store registration
-and cleanup/recovery handle this limit rather than claim atomic distributed
-fencing. Disconnect never silently becomes an automatic build retry.
-
+Core invariants: admitted specification and every validated gateway output decided
+success; one dispatch grant/session per intent; ownership-fenced attempt/phase checks;
+no automatic unknown-launch capacity release; cleanup independent of build state or
+backend enablement. External calls/store imports were not database-atomic. Disconnect
+never silently became a build retry.

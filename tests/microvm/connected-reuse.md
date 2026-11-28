@@ -3,22 +3,23 @@
 > Historical evidence for retired MicroVM support. Commands and source paths
 > below describe that qualification revision, not current executable interfaces.
 
-The normal `microvm_reuse::sequential_jobs_reuse_one_supervised_worker` test stays small.
-The ignored `microvm_reuse::cold_warm_connected_benchmark` uses **the same
-`connected_jobs` implementation**, including production ExecutionState, distinct Rust
-worker processes, TLS/WebSocket transport, retained input imports, checkpointed
-metadata, private overlay/daemon, gateway output validation/registration, and durable
-assignment/reset checks. Every build hashes the entire incompressible shared input
-and returns that hash with a distinct job suffix; the gateway verifies the content.
-Each build also checks that the other jobs' outputs are absent. Warm jobs keep the
-same helper PID, retained root, owner generation and durable provider identity, and
-must omit the shared input from their requests. No isolation or scan is bypassed.
+The normal `microvm_reuse::sequential_jobs_reuse_one_supervised_worker` test and
+ignored `microvm_reuse::cold_warm_connected_benchmark` shared `connected_jobs`.
+It exercised production ExecutionState, separate Rust workers, TLS/WebSocket,
+retained imports, checkpointed metadata, private overlay/daemon, gateway registration
+and durable assignment/reset. Each job hashed the full incompressible input,
+returned a distinct suffix and checked other jobs' outputs were absent. Warm jobs
+retained helper PID, root, owner generation and provider ID, and omitted shared
+input requests. Isolation and scans remained enabled.
+
+Source reference: `crates/telchar-nomad-worker/tests/microvm_build/reuse.rs` at
+`caa85e03`. Support and the harness were later removed in `d526a1d4464a`.
 
 ## Run
 
-Requires the flake development environment, working unprivileged user/mount/PID
-namespaces, overlayfs and subordinate UID/GID mappings, as for the connected test.
-Run as a nonroot user; PostgreSQL and all stores are private fixture state.
+Historical reproduction required a pre-removal checkout, flake environment,
+unprivileged user/mount/PID namespaces, overlayfs and subordinate UID/GID mappings.
+PostgreSQL and stores were private fixtures run as nonroot.
 
 ```sh
 mkdir -p "$HOME/.local/state/microvm-connected-reuse"
@@ -33,13 +34,12 @@ python3 tests/microvm/summarize-reuse.py \
   "$HOME/.local/state/microvm-connected-reuse/benchmark.log"
 ```
 
-Defaults: three measured jobs per mode, 32 MiB shared random input. Bounds:
-1–10 samples and 1–64 MiB (bounded for the unchanged 30-second job/session deadline). The input is generated once per independent fixture
-from `/dev/urandom`; all jobs in a warm fixture share that exact closure. There
-are no timing assertions. Each cold sample has a new fixture/database/helper/root
-and epoch 1. The warm fixture performs one excluded cold seed and then the requested
-number of measured epochs. Derivations/output identities differ across epochs.
-The normal Rust test summary must pass before treating the measurements as valid.
+Defaults were three jobs per mode and 32 MiB input; bounds were 1–10 samples,
+1–64 MiB within the unchanged 30-second job/session deadline. Each independent
+fixture generated input from `/dev/urandom`; warm jobs shared its exact closure.
+Cold samples used fresh database/helper/root and epoch 1. Warm measurement followed
+one excluded cold seed, with distinct derivations/outputs per epoch. There were no
+timing assertions; measurements were valid only with a passing Rust test summary.
 
 ## Measurement boundaries
 
@@ -82,12 +82,9 @@ it is a bounded diagnostic control, not a recommended deployment tuning.
 See [cold-transfer profiling](cold-transfer-profile.md) for measured evidence and
 limitations, including temporary instrumentation that is not kept in production.
 
-These phase intervals are coarse and not a complete additive partition.
-The summary reports median and observed maximum, not a statistically meaningful
-p95/p99 from a tiny sample. Cold runs precede warm runs; host filesystem/page caches
-are not flushed. This compares fresh **worker state**, not cold host caches.
-Provider launch/hook delivery and TLS termination are simulated local seams; AWS
-boot, network latency, snapshot restore and ARM image behavior are not measured.
-Do not infer a production bottleneck (such as capacity scans or daemon startup)
-from an aggregate phase alone. Only optimize a demonstrated dominant cost while
-preserving all production isolation and reset boundaries.
+Intervals were coarse, overlapping and not a complete additive partition. Summaries
+reported median/observed maximum, not meaningful p95/p99. Cold preceded warm; host
+caches were not flushed. This measured fresh **worker state**, not cold host caches.
+Local provider/hook/TLS-termination simulation excluded AWS boot/network/snapshot/ARM
+behavior. Aggregate phases alone could not identify scans or daemon startup as a
+production bottleneck.

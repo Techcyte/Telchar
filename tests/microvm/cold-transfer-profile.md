@@ -3,12 +3,13 @@
 > Historical evidence for retired MicroVM support. Commands and source paths
 > below describe that qualification revision, not current executable interfaces.
 
-Measurement/diagnosis only: no production optimization. Measured 2026-11-05 on
-local x86_64 Linux, debug Rust builds, starting at `1e2c8602` (clean empty child
-`0d176ae1`). Real production gateway session, Rust worker, TLS, Nix import/build,
-ExecutionState, checkpoint/private daemon/overlay and durable reset all ran.
-Only provider delivery/TLS termination are local simulated seams. Host page caches
-were **not** flushed; these are fresh workers, not cold host caches.
+Initial diagnosis: 2026-11-05, local x86_64 Linux, debug Rust, starting at
+`1e2c8602` (clean empty child `0d176ae1`), with no production optimization in that
+run. A later comparison below measured a bounded optimization. Gateway session,
+Rust worker, TLS, Nix, ExecutionState, checkpoint/private daemon/overlay and reset
+were real; provider delivery/TLS termination were simulated. Host caches were
+**not** flushed: cold meant fresh workers. Support/harness removal followed in
+`d526a1d4464a`; commands require the named historical checkouts.
 
 ## Commands and evidence
 
@@ -30,12 +31,11 @@ MICROVM_TRANSFER_PROFILE="$HOME/.local/state/microvm-cold-profile/worker-nodelay
   -- --exact --ignored --nocapture --test-threads=1
 ```
 
-Both commands passed, including all child fixtures; baseline had three cold jobs,
-one excluded seed and three warm jobs, control had two cold, one seed and two warm.
-No test failures, fixture skips or execution retries occurred in these runs.
-Each cold/seed transferred 46,884,656 NAR payload bytes in seven paths; warm jobs
-transferred zero input NAR bytes. All jobs returned/registered the distinct output
-with the correct full-input SHA-256 and passed isolation/reset assertions.
+Both passed with no failed/skipped fixtures or execution retries. Baseline: three
+cold, one excluded seed, three warm; control: two cold, one seed, two warm. Each
+cold/seed transferred 46,884,656 NAR bytes in seven paths; warm transferred zero.
+Every distinct output registered with correct full-input SHA-256 and isolation/reset
+assertions passed.
 
 External sanitized evidence directory: `$HOME/.local/state/microvm-cold-profile/`:
 
@@ -52,28 +52,22 @@ External sanitized evidence directory: `$HOME/.local/state/microvm-cold-profile/
 
 ## Boundaries
 
-Temporary gateway probes surround each per-frame authority `verify`, metadata/frame
-preparation, `TransferSession::accept`, and WebSocket `send` inside `InputSink`.
-The per-path outer timer surrounds `GatewayStoreConnection::nar_from_path`.
-Its residual is export reads plus loop/counter overhead, not pure export CPU time.
-`accept` checks transfer metadata/order/length; it is **not** a payload hash pass.
-Gateway export does not separately recompute a payload hash on this path. Worker
-Nix import still validates the NAR/hash before successful registration.
+Temporary gateway probes timed per-frame authority `verify`, frame preparation,
+`TransferSession::accept` and WebSocket `send` in `InputSink`; the outer timer covered
+`GatewayStoreConnection::nar_from_path`. Residual meant export reads/loop overhead,
+not pure CPU. `accept` checked metadata/order/length, **not payload hashing**. Gateway
+export did not separately hash here; worker Nix import validated NAR/hash.
 
-Temporary worker probes surround each `add_to_store_nar` plus `source.finish`,
-with accumulated WebSocket receive and frame decode/validation/copy time inside
-`InputNarReader`. The residual includes Unix socket writes, Nix completion/validation
-wait and overhead; it cannot isolate daemon hash CPU from disk or scheduling.
-Worker import spans most of the same interval as gateway export/relay.
+Worker probes covered `add_to_store_nar` plus `source.finish`, accumulating WebSocket
+receive and `InputNarReader` decode/validation/copy. Residual included socket writes,
+Nix completion/validation waits and overhead, not isolated hash CPU or disk time.
+Relay probes timed read/decode/TLS send/flush and counted bytes/frames/maxima/stalls.
+No per-frame logs, packet captures, secrets, input contents or insecure transport
+were recorded.
 
-Retained relay probes time upstream read, decode, downstream TLS send/flush, and
-count payloads/frames/maxima/stalls. No per-frame logs, packet capture, credentials,
-input contents or unauthenticated/insecure transport were recorded.
-
-**Do not add gateway + relay + worker times.** These are overlapping/pipelined
-views of the same bytes. Within the gateway loop, instrumented operations are
-serial; within the relay loop its operations are serial. Microsecond sums truncate
-individual durations and include measurement overhead.
+**Do not add gateway + relay + worker times:** import/export/relay overlap. Operations
+within each gateway or relay loop were serial. Microsecond sums truncated durations
+and included probe overhead.
 
 ## Baseline results
 
@@ -155,20 +149,18 @@ but no gateway/worker probe output. See `final-no-production-probes.log`,
 expired during compilation/file-lock waiting; observation continued without
 restarting the command, which completed successfully.
 
-The full workspace/VM/deployment/ARM/AWS gates were intentionally not run. LSP
-extension diagnostics were unavailable to this worker's tool allowlist; focused
-compiler/Clippy checks supplied type diagnostics instead.
+Full workspace, VM, deployment, ARM and AWS gates were not run. LSP diagnostics were
+unavailable; focused compiler/Clippy supplied type checks.
 
 ## Bounded input transfer comparison
 
-The input sink coalesces writes into frames no larger than 64 KiB or the configured
-chunk limit, whichever is smaller. Each input write and emitted frame checks
-ownership availability. Durable request reads during input streaming are amortized
-over 100 ms; an independent 100 ms monitor interrupts the transport on changed
-execution authority. Control and output boundaries perform fresh durable reads.
-NAR hashes, declared sizes, offsets and authoritative output registration remain
-validated. The pending input buffer is bounded by 64 KiB; serialization and
-transfer validation also hold bounded frame copies.
+At optimized revision `caa85e03`, `crates/telchar/src/microvm/session.rs` coalesced
+frames to min(64 KiB, configured chunk limit). Each write/frame checked ownership;
+input durable reads were amortized over 100 ms, with an independent 100 ms monitor
+interrupting changed authority. Control/output boundaries read fresh durable state.
+NAR hash/size/offset/output checks remained. The pending buffer was at most 64 KiB,
+plus bounded serialization/validation frame copies. This is historical behavior,
+not a current input-streaming API.
 
 A local debug comparison used `3174b9c3` and `caa85e03`, separate Cargo target
 directories, three fresh-worker cold jobs, one excluded seed and three warm jobs
@@ -205,12 +197,11 @@ CARGO_BUILD_JOBS=2 MICROVM_BENCH_SAMPLES=3 MICROVM_BENCH_INPUT_MIB=32 \
   -- --exact --ignored --nocapture --test-threads=1
 ```
 
-Retained evidence lives under `$HOME/.local/state/telchar-reviewfixes/`:
+Recorded evidence location: `$HOME/.local/state/telchar-reviewfixes/`, containing
 `microvm-before-repeated.jsonl`, `microvm-after-repeated.jsonl`, the
-`microvm-transfer-comparison` checkout and `microvm-comparison-target` build
-artifacts. Recorded command terminals retain gateway verifier component timings,
-relay frame counts and full test output. Connected interruption cases cancel,
-expire ownership or change the persisted assignment after the first nonfinal
-shared-input chunk, before dropping either relay connection; gateway execution
-fails, no output is registered and the unresolved reservation remains held.
-The full workspace gate is separate from these focused measurements.
+`microvm-transfer-comparison` checkout and `microvm-comparison-target` artifacts.
+Recorded terminals held verifier timings, frame counts and full output. Connected
+interruption cases cancelled, expired ownership or changed the assignment after the
+first nonfinal shared-input chunk, before either relay connection dropped. Execution
+failed, no output registered and unresolved capacity stayed held. These focused
+measurements did not replace the full workspace gate.
