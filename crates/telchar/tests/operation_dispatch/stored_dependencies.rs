@@ -27,8 +27,11 @@ fn several_stored_targets_share_one_execution() {
     let mut output = fixture.frontend.stdout.take().unwrap();
     complete_handshake(&mut input, &mut output);
     write_integer(&mut input, 46);
-    write_integer(&mut input, targets.len() as u64);
-    for target in &targets {
+    let mut requested = targets.clone();
+    requested[1] = requested[1].replace("!out", "!*");
+    requested.push(targets[0].clone());
+    write_integer(&mut input, requested.len() as u64);
+    for target in &requested {
         write_string(&mut input, target.as_bytes());
     }
     write_integer(&mut input, 0);
@@ -44,13 +47,47 @@ fn several_stored_targets_share_one_execution() {
         frame, STDERR_LAST,
         "multi-target request must complete normally"
     );
-    assert_eq!(read_integer(&mut output), 2);
-    for target in &targets {
+    assert_eq!(read_integer(&mut output), 3);
+    for target in &requested {
         assert_eq!(read_string(&mut output), *target);
         assert_eq!(read_integer(&mut output), 0);
         assert_eq!(read_string(&mut output), "");
         for _ in 0..7 {
             assert_eq!(read_integer(&mut output), 0);
+        }
+    }
+    let first_drv = targets[0].split('!').next().unwrap();
+    let output_path = Command::new("nix-store")
+        .args(["-q", "--outputs", first_drv])
+        .output()
+        .unwrap();
+    assert!(output_path.status.success(), "{output_path:?}");
+    let output_path = String::from_utf8(output_path.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    // Telchar treats plain .drv as a build request; stock Nix treats it as an opaque path.
+    for operation in [46, 9] {
+        write_integer(&mut input, operation);
+        write_integer(&mut input, 2);
+        write_string(&mut input, output_path.as_bytes());
+        write_string(&mut input, first_drv.as_bytes());
+        write_integer(&mut input, 0);
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        assert_eq!(
+            read_integer(&mut output),
+            if operation == 46 { 2 } else { 1 }
+        );
+        if operation == 46 {
+            for target in [&output_path, first_drv] {
+                assert_eq!(read_string(&mut output), target);
+                assert_eq!(read_integer(&mut output), 2);
+                assert_eq!(read_string(&mut output), "");
+                for _ in 0..7 {
+                    assert_eq!(read_integer(&mut output), 0);
+                }
+            }
         }
     }
     drop(input);
@@ -66,6 +103,122 @@ fn several_stored_targets_share_one_execution() {
     );
     assert_eq!(database.query_one("SELECT count(*) FROM shared_build_attempts WHERE derivation_path LIKE '%-telchar-multiple-leaf.drv'", &[]).unwrap().get::<_, i64>(0), 1);
     fixture.finish();
+}
+
+#[test]
+fn multiple_target_failures_obey_connection_keep_going() {
+    for (operation, keep_going) in [(46, false), (46, true), (9, false), (9, true)] {
+        let name = format!("{operation}-{keep_going}");
+        let expression = format!(
+            r#"let
+          failed = derivation {{ name = "multiple-failed-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
+          dependent = derivation {{ name = "multiple-dependent-{name}"; inherit failed; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf dependent > $out" ]; }};
+          unrelated = derivation {{ name = "multiple-unrelated-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
+        in [ failed dependent unrelated ]"#
+        );
+        let instantiated = Command::new("nix-instantiate")
+            .args(["--store", "local", "--expr", &expression])
+            .output()
+            .unwrap();
+        assert!(instantiated.status.success(), "{instantiated:?}");
+        let targets = String::from_utf8(instantiated.stdout)
+            .unwrap()
+            .lines()
+            .map(|path| format!("{path}!out"))
+            .collect::<Vec<_>>();
+        let mut fixture = FrontendFixture::spawn_multi_with_store(
+            "unix:///nix/var/nix/daemon-socket/socket",
+            [] as [(&str, String); 0],
+        );
+        let mut input = fixture.frontend.stdin.take().unwrap();
+        let mut output = fixture.frontend.stdout.take().unwrap();
+        complete_handshake(&mut input, &mut output);
+        write_integer(&mut input, 19);
+        for value in [0, u64::from(keep_going), 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] {
+            write_integer(&mut input, value);
+        }
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        write_integer(&mut input, operation);
+        write_integer(&mut input, 3);
+        for target in &targets {
+            write_string(&mut input, target.as_bytes());
+        }
+        write_integer(&mut input, 0);
+        input.flush().unwrap();
+        loop {
+            let frame = read_integer(&mut output);
+            if frame == nix_worker_protocol::STDERR_NEXT {
+                read_string(&mut output);
+            } else {
+                assert_eq!(
+                    frame,
+                    if operation == 46 {
+                        STDERR_LAST
+                    } else {
+                        STDERR_ERROR
+                    }
+                );
+                break;
+            }
+        }
+        if operation == 9 {
+            assert_eq!(read_string(&mut output), "Error");
+            assert_eq!(read_integer(&mut output), 0);
+            assert_eq!(read_string(&mut output), "Error");
+            let message = read_string(&mut output);
+            let paths = targets
+                .iter()
+                .take(if keep_going { 2 } else { 3 })
+                .map(|target| target.split('!').next().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                message,
+                format!(
+                    "build of \u{1b}[35;1m{}\u{1b}[0m failed",
+                    paths
+                        .iter()
+                        .map(|path| format!("'{path}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            );
+            assert_eq!(read_integer(&mut output), 0);
+            assert_eq!(read_integer(&mut output), 0);
+        } else {
+            let statuses = if keep_going { vec![3, 10, 0] } else { vec![3] };
+            assert_eq!(read_integer(&mut output), statuses.len() as u64);
+            for (target, status) in targets.iter().zip(statuses) {
+                assert_eq!(read_string(&mut output), *target);
+                assert_eq!(read_integer(&mut output), status);
+                let message = read_string(&mut output);
+                if status == 10 {
+                    assert!(message.contains("1 dependency failed"), "{message}");
+                }
+                assert_eq!(message.is_empty(), status == 0);
+                for _ in 0..7 {
+                    assert_eq!(read_integer(&mut output), 0);
+                }
+            }
+        }
+        write_integer(&mut input, 31);
+        write_integer(&mut input, 0);
+        write_integer(&mut input, 0);
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        assert_eq!(read_integer(&mut output), 0);
+        drop(input);
+        drop(output);
+        assert!(fixture.frontend.wait().unwrap().success());
+        let count = fixture
+            .database
+            .connect()
+            .query_one("SELECT count(*) FROM shared_build_attempts", &[])
+            .unwrap()
+            .get::<_, i64>(0);
+        assert_eq!(count, if keep_going { 2 } else { 1 });
+        fixture.finish();
+    }
 }
 
 #[test]

@@ -157,12 +157,12 @@ fn single_target_unsupported_modes_preserve_wire_rejection() {
 }
 
 #[test]
-fn multiple_direct_store_targets_explain_daemon_offload_mode() {
+fn multiple_direct_store_targets_reject_unsupported_mode() {
     direct_store_target_rejection(46);
 }
 
 #[test]
-fn multiple_build_paths_targets_explain_daemon_offload_mode() {
+fn multiple_build_paths_targets_reject_unsupported_mode() {
     direct_store_target_rejection(9);
 }
 
@@ -181,7 +181,7 @@ fn direct_store_target_rejection(operation: u64) {
             format!("/nix/store/11111111111111111111111111111111-{name}.drv!out").as_bytes(),
         );
     }
-    write_integer(&mut input, 0);
+    write_integer(&mut input, 1);
     input
         .flush()
         .expect("BuildPathsWithResults request flushes");
@@ -193,7 +193,7 @@ fn direct_store_target_rejection(operation: u64) {
     assert_eq!(
         read_string(&mut output),
         format!(
-            "{} requires one target; use a local Nix daemon with --builders ssh-ng://telchar for multiple targets",
+            "unsupported {} request",
             if operation == 9 {
                 "BuildPaths"
             } else {

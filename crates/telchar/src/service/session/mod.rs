@@ -83,7 +83,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
     }
 
     macro_rules! execute_admitted_build {
-        ($admitted:expr, $request_started:expr, $build_mode:expr, $requested_system:expr, $build_audit:expr, $failure_target:expr, $structured_failure:expr, $write_success:expr $(,)?) => {{
+        ($admitted:expr, $request_started:expr, $build_mode:expr, $requested_system:expr, $build_audit:expr, $failure_target:expr, $structured_failure:expr, $collect:expr, $write_success:expr $(,)?) => {{
             'execution: {
             let mut admitted = $admitted;
             let request_started = $request_started;
@@ -127,15 +127,17 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             .map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect());
                     }
                     crate::service::activity::run("respond", || $write_success(&mut output, negotiated.version, true, &admitted))?;
-                    crate::service::metrics::build_request_finished(
-                        request_started.elapsed(), "succeeded", None,
-                    );
+                    if !$collect {
+                        crate::service::metrics::build_request_finished(
+                            request_started.elapsed(), "succeeded", None,
+                        );
+                    }
                     tracing::info!(
                         event = "worker.build_derivation.cached",
                         output_count = admitted.expected_outputs().len(),
                         "cached BuildDerivation outputs returned"
                     );
-                    break 'execution true;
+                    break 'execution Ok(());
                 }
                 if let Err(error) = disk_reserve.admit_build(
                     disk_probe,
@@ -1010,7 +1012,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         return reject(&mut output, "request-lease-release", release_error_message(&error));
                     }
                     if let Some(build_audit) = build_audit.as_ref() { build_audit.completed("failed", Vec::new()); }
-                    if !requester_detached.get() {
+                    if $collect && requester_detached.get() { return Ok(()); }
+                    if !$collect && !requester_detached.get() {
                         if $structured_failure {
                             nix_worker_protocol::write_build_failure_response(
                                 &mut output, negotiated.version, $failure_target, failure.status, &failure.message,
@@ -1020,8 +1023,10 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             output.flush()?;
                         }
                     }
-                    crate::service::metrics::build_request_finished(request_started.elapsed(), "failed", Some("nix-build"));
-                    break 'execution false;
+                    if !$collect {
+                        crate::service::metrics::build_request_finished(request_started.elapsed(), "failed", Some("nix-build"));
+                    }
+                    break 'execution Err(failure.clone());
                 }
                 let validation_started = std::time::Instant::now();
                 let output_paths = if result.gateway_validated() {
@@ -1299,6 +1304,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     build_audit.completed("succeeded", admitted.expected_outputs().iter()
                         .map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect());
                 }
+                if $collect && requester_detached.get() { return Ok(()); }
                 if !requester_detached.get() {
                     crate::service::activity::run("respond", || $write_success(
                         &mut output,
@@ -1307,23 +1313,25 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         &admitted,
                     ))?;
                 }
-                crate::service::metrics::build_request_finished(
-                    request_started.elapsed(),
-                    "succeeded",
-                    None,
-                );
+                if !$collect {
+                    crate::service::metrics::build_request_finished(
+                        request_started.elapsed(),
+                        "succeeded",
+                        None,
+                    );
+                }
                 tracing::info!(
                     event = "worker.build_derivation.completed",
                     output_count = result.outputs().len(),
                     status = ?result.status(),
                     "BuildDerivation execution completed"
                 );
-                true
+                Ok::<(), crate::backend::BuildFailure>(())
             }
         }};
     }
 
-    loop {
+    'operations: loop {
         let receiving = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
         let operation = reader.read_operation();
         tracing::trace!(event = "worker.operation.received", operation = ?operation.as_ref().ok(), elapsed_us = receiving.map(|start| start.elapsed().as_micros() as u64), success = operation.is_ok());
@@ -1442,7 +1450,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
-                execute_admitted_build!(
+                let _ = execute_admitted_build!(
                     admitted,
                     request_started,
                     request.build_mode(),
@@ -1450,6 +1458,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     build_audit,
                     None,
                     true,
+                    false,
                     |output, version, already_valid, build: &BuildRequest| {
                         nix_worker_protocol::write_build_derivation_success_response(
                             output,
@@ -1473,17 +1482,11 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 let request = match crate::service::activity::run("decode-build", || {
                     reader.complete_build_paths_with_results()
                 }) {
-                    Ok(request) if request.build_mode() == 0 && request.targets().len() == 1 => {
+                    Ok(request) if request.build_mode() == 0 && !request.targets().is_empty() => {
                         request
                     }
-                    Ok(request) => {
-                        let message = if request.targets().len() != 1 {
-                            format!(
-                                "{operation_name} requires one target; use a local Nix daemon with --builders ssh-ng://telchar for multiple targets"
-                            )
-                        } else {
-                            format!("unsupported {operation_name} request")
-                        };
+                    Ok(_) => {
+                        let message = format!("unsupported {operation_name} request");
                         return reject(
                             &mut output,
                             "unsupported-build-paths-with-results",
@@ -1507,10 +1510,14 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             .collect(),
                     )
                 });
-                let target = &request.targets()[0];
-                if !target.ends_with(b".drv") && !target.contains(&b'!') {
-                    let valid_paths =
-                        match store_query.query_valid_paths([target.clone()].as_slice(), false) {
+                let multiple = request.targets().len() > 1;
+                let mut outcomes = std::collections::BTreeMap::<Vec<u8>, (u64, String)>::new();
+                let mut derivation_paths = Vec::new();
+                for target in request.targets() {
+                    if !target.ends_with(b".drv") && !target.contains(&b'!') {
+                        let valid_paths = match store_query
+                            .query_valid_paths([target.clone()].as_slice(), false)
+                        {
                             Ok(paths) => paths,
                             Err(error) => {
                                 tracing::error!(
@@ -1525,56 +1532,63 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                 );
                             }
                         };
-                    if valid_paths == [target.clone()] {
-                        if let Some(build_audit) = build_audit.as_ref() {
-                            build_audit.completed(
-                                "already-valid",
-                                vec![String::from_utf8_lossy(target).into_owned()],
-                            );
-                        }
-                        if with_results {
-                            nix_worker_protocol::write_build_paths_with_results_success_response(
+                        if valid_paths == [target.clone()] {
+                            if multiple {
+                                outcomes.insert(target.clone(), (2, String::new()));
+                                continue;
+                            }
+                            if let Some(build_audit) = build_audit.as_ref() {
+                                build_audit.completed(
+                                    "already-valid",
+                                    vec![String::from_utf8_lossy(target).into_owned()],
+                                );
+                            }
+                            if with_results {
+                                nix_worker_protocol::write_build_paths_with_results_success_response(
                                 &mut output,
                                 negotiated.version,
                                 [(target.as_slice(), true)],
                             )?;
-                        } else {
-                            output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
-                            output.write_all(&1_u64.to_le_bytes())?;
-                            output.flush()?;
+                            } else {
+                                output
+                                    .write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
+                                output.write_all(&1_u64.to_le_bytes())?;
+                                output.flush()?;
+                            }
+                            crate::service::metrics::build_request_finished(
+                                request_started.elapsed(),
+                                "succeeded",
+                                None,
+                            );
+                            tracing::info!(
+                                event = "worker.build_paths_with_results.completed",
+                                status = "already-valid",
+                                "BuildPathsWithResults request completed"
+                            );
+                            continue 'operations;
                         }
-                        crate::service::metrics::build_request_finished(
-                            request_started.elapsed(),
-                            "succeeded",
-                            None,
-                        );
-                        tracing::info!(
-                            event = "worker.build_paths_with_results.completed",
-                            status = "already-valid",
-                            "BuildPathsWithResults request completed"
-                        );
-                        continue;
-                    }
-                    return reject(
-                        &mut output,
-                        "invalid-build-paths-with-results",
-                        "invalid BuildPathsWithResults request",
-                    );
-                }
-                let derivation_path = target
-                    .split(|byte| *byte == b'!')
-                    .next()
-                    .unwrap_or(target.as_slice());
-                let derivation_path = match std::str::from_utf8(derivation_path) {
-                    Ok(path) => std::path::Path::new(path),
-                    Err(_) => {
                         return reject(
                             &mut output,
                             "invalid-build-paths-with-results",
                             "invalid BuildPathsWithResults request",
                         );
                     }
-                };
+                    let derivation_path = target
+                        .split(|byte| *byte == b'!')
+                        .next()
+                        .unwrap_or(target.as_slice());
+                    let derivation_path = match std::str::from_utf8(derivation_path) {
+                        Ok(path) => std::path::Path::new(path),
+                        Err(_) => {
+                            return reject(
+                                &mut output,
+                                "invalid-build-paths-with-results",
+                                "invalid BuildPathsWithResults request",
+                            );
+                        }
+                    };
+                    derivation_paths.push(derivation_path.to_path_buf());
+                }
                 let mut graph_roots = match store_export.temporary_roots() {
                     Ok(roots) => roots,
                     Err(_) => {
@@ -1585,29 +1599,29 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
-                if graph_roots
-                    .retain(derivation_path.as_os_str().as_encoded_bytes())
-                    .is_err()
-                {
-                    return reject(
-                        &mut output,
-                        "gateway-store-retention",
-                        "gateway store retention failed",
-                    );
+                for derivation_path in &derivation_paths {
+                    if graph_roots
+                        .retain(derivation_path.as_os_str().as_encoded_bytes())
+                        .is_err()
+                    {
+                        return reject(
+                            &mut output,
+                            "gateway-store-retention",
+                            "gateway store retention failed",
+                        );
+                    }
                 }
-                let build_span = tracing::info_span!(
-                    "worker.build",
-                    derivation_path = %derivation_path.display(),
-                );
+                let build_span =
+                    tracing::info_span!("worker.build", target_count = request.targets().len(),);
                 let _build_span = build_span.enter();
                 tracing::info!(
                     event = "worker.build.requested",
-                    derivation_path = %derivation_path.display(),
+                    target_count = request.targets().len(),
                     "stored derivation build requested"
                 );
                 let admitted = match crate::service::activity::run("load-derivation", || {
-                    BuildRequest::load_stored_builds(
-                        derivation_path,
+                    BuildRequest::load_stored_builds_many(
+                        &derivation_paths,
                         store_export,
                         graph_roots.as_mut(),
                         backend_targets,
@@ -1667,12 +1681,13 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         }
                     }
                 }
-                let target = target.clone();
+                let target = request.targets()[0].clone();
+                let mut failed_outputs = std::collections::BTreeSet::new();
                 let mut builds = admitted.into_iter().peekable();
                 while let Some(admitted) = builds.next() {
                     let terminal = builds.peek().is_none();
                     let requested_system = admitted.system().as_bytes().to_vec();
-                    let dependency_audit = (!terminal)
+                    let dependency_audit = (multiple || !terminal)
                         .then(|| {
                             audit.map(|audit| {
                                 audit.build(vec![
@@ -1682,22 +1697,47 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             })
                         })
                         .flatten();
+                    let path = admitted.derivation_path().to_vec();
+                    let output_paths = admitted
+                        .expected_outputs()
+                        .iter()
+                        .map(|(_, path)| path.clone())
+                        .collect::<Vec<_>>();
+                    if multiple
+                        && admitted
+                            .input_sources()
+                            .iter()
+                            .any(|path| failed_outputs.contains(path))
+                    {
+                        outcomes.insert(path.clone(), (10, dependency_failure_message(&admitted)));
+                        failed_outputs.extend(output_paths);
+                        if let Some(audit) = dependency_audit.as_ref() {
+                            audit.completed("failed", Vec::new());
+                        }
+                        continue;
+                    }
+                    let mut already_valid = false;
                     let succeeded = execute_admitted_build!(
                         admitted,
                         request_started,
                         request.build_mode(),
                         requested_system.as_slice(),
-                        if terminal {
+                        if terminal && !multiple {
                             build_audit.as_ref()
                         } else {
                             dependency_audit.as_ref()
                         },
                         Some(target.as_slice()),
                         with_results,
+                        multiple,
                         |output: &mut output::SessionOutput,
                          version,
-                         already_valid,
+                         cached,
                          _build: &BuildRequest| {
+                            already_valid = cached;
+                            if multiple {
+                                return Ok::<_, io::Error>(());
+                            }
                             if terminal && !with_results {
                                 output
                                     .write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
@@ -1707,15 +1747,93 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                 nix_worker_protocol::write_build_paths_with_results_success_response(
                                     output,
                                     version,
-                                    [(target.as_slice(), already_valid)],
+                                    [(target.as_slice(), cached)],
                                 )?;
                             }
                             Ok::<_, io::Error>(())
                         },
                     );
-                    if !succeeded {
-                        break;
+                    match succeeded {
+                        Ok(()) => {
+                            outcomes
+                                .insert(path, (if already_valid { 2 } else { 0 }, String::new()));
+                        }
+                        Err(failure) => {
+                            outcomes.insert(path, (failure.status, failure.message));
+                            failed_outputs.extend(output_paths);
+                            if !multiple || !reader.keep_going() {
+                                break;
+                            }
+                        }
                     }
+                }
+                if multiple {
+                    let results = request
+                        .targets()
+                        .iter()
+                        .filter_map(|target| {
+                            let path = if target.ends_with(b".drv") || target.contains(&b'!') {
+                                target.split(|byte| *byte == b'!').next().unwrap_or(target)
+                            } else {
+                                target.as_slice()
+                            };
+                            outcomes.get(path).map(|(status, message)| {
+                                nix_worker_protocol::BuildPathResult {
+                                    target,
+                                    status: *status,
+                                    message,
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let failed = outcomes.values().any(|(status, _)| *status >= 3);
+                    if let Some(audit) = build_audit.as_ref() {
+                        audit.completed(
+                            if failed { "failed" } else { "succeeded" },
+                            outcomes.iter().filter(|(_, (status, _))| *status < 3).map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect(),
+                        );
+                    }
+                    if with_results {
+                        nix_worker_protocol::write_build_paths_with_results_response(
+                            &mut output,
+                            negotiated.version,
+                            results,
+                        )?;
+                    } else if failed {
+                        let failed_paths = request
+                            .targets()
+                            .iter()
+                            .filter_map(|target| {
+                                let path =
+                                    target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                                match outcomes.get(path) {
+                                    Some((status, _)) if *status < 3 => None,
+                                    _ => Some(String::from_utf8_lossy(path).into_owned()),
+                                }
+                            })
+                            .collect::<std::collections::BTreeSet<_>>();
+                        nix_worker_protocol::write_worker_error(
+                            &mut output,
+                            &format!(
+                                "build of \u{1b}[35;1m{}\u{1b}[0m failed",
+                                failed_paths
+                                    .iter()
+                                    .map(|path| format!("'{path}'"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        )?;
+                        output.flush()?;
+                    } else {
+                        output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
+                        output.write_all(&1_u64.to_le_bytes())?;
+                        output.flush()?;
+                    }
+                    crate::service::metrics::build_request_finished(
+                        request_started.elapsed(),
+                        if failed { "failed" } else { "succeeded" },
+                        failed.then_some("nix-build"),
+                    );
                 }
             }
             Ok(WorkerOperation::EnsurePath) => {
@@ -2393,6 +2511,19 @@ fn return_cached_outputs(
         return Err(error);
     }
     Ok(true)
+}
+
+fn dependency_failure_message(build: &BuildRequest) -> String {
+    format!(
+        "Cannot build '\u{1b}[35;1m{}\u{1b}[0m'.\nReason: \u{1b}[31;1m1 dependency failed\u{1b}[0m.\nOutput paths:\n{}",
+        String::from_utf8_lossy(build.derivation_path()),
+        build
+            .expected_outputs()
+            .iter()
+            .map(|(_, path)| format!("  \u{1b}[35;1m{}\u{1b}[0m", String::from_utf8_lossy(path)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 fn build_request_id() -> String {
