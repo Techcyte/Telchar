@@ -87,6 +87,69 @@ fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
 }
 
 #[test]
+fn several_roots_share_graph_order_and_request_limits() {
+    let paths = [
+        PathBuf::from(path(1)),
+        PathBuf::from(path(0)),
+        PathBuf::from(path(1)),
+    ];
+    let load = |store: &mut Store, limits| {
+        BuildRequest::load_stored_builds_many(
+            &paths,
+            store,
+            &mut Roots,
+            &backends("x86_64-linux", &[]),
+            limits,
+        )
+    };
+    let builds = load(&mut graph(3, false), Default::default()).unwrap();
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path())
+            .collect::<Vec<_>>(),
+        vec![path(1).as_bytes(), path(2).as_bytes(), path(0).as_bytes()]
+    );
+    let error = load(
+        &mut graph(3, false),
+        telchar::build::StoredBuildLimits::new(2, 128, 67108864).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        telchar::build::stored_load_failure_phase(&error),
+        Some(telchar::build::StoredLoadFailurePhase::DependencyNodeLimit)
+    );
+    let mut store = graph(3, false);
+    let bytes = store
+        .0
+        .values()
+        .map(|nar| {
+            telchar::store::nar::read_regular_nar(nar.as_slice(), 1048576)
+                .unwrap()
+                .len() as u64
+        })
+        .sum::<u64>();
+    assert_eq!(
+        load(
+            &mut store,
+            telchar::build::StoredBuildLimits::new(3, 128, bytes).unwrap()
+        )
+        .unwrap()
+        .len(),
+        3
+    );
+    let error = load(
+        &mut store,
+        telchar::build::StoredBuildLimits::new(3, 128, bytes - 1).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        telchar::build::stored_load_failure_phase(&error),
+        Some(telchar::build::StoredLoadFailurePhase::DerivationByteLimit)
+    );
+}
+
+#[test]
 fn configured_limits_control_graph_admission() {
     let root = std::env::temp_dir().join(format!("telchar-graph-config-{}", std::process::id()));
     std::fs::write(&root, "maximum_stored_build_nodes = 2\nmaximum_stored_build_depth = 2\nmaximum_stored_build_bytes = 1048576\n").unwrap();
