@@ -4,6 +4,8 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(super) struct RawServiceConfig {
     pub(super) running_disconnect_policy: Option<String>,
+    pub(super) direct_store_keep_going: Option<bool>,
+    pub(super) direct_store_continue_after_failure: Option<bool>,
     pub(super) output_retention_seconds: Option<u64>,
     pub(super) lifecycle_detail_retention_days: Option<u64>,
     pub(super) history_retention: Option<HistoryRetentionSection>,

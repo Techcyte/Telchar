@@ -127,6 +127,8 @@ pub struct LogRetention {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceConfig {
     running_disconnect_policy: RunningDisconnectPolicy,
+    direct_store_keep_going: bool,
+    direct_store_continue_after_failure: bool,
     output_retention: OutputRetention,
     lifecycle_detail_retention: Duration,
     history_retention: Option<HistoryRetention>,
@@ -182,6 +184,14 @@ impl ServiceConfig {
 
     pub fn running_disconnect_policy(&self) -> RunningDisconnectPolicy {
         self.running_disconnect_policy
+    }
+
+    pub fn direct_store_keep_going(&self) -> bool {
+        self.direct_store_keep_going
+    }
+
+    pub fn direct_store_continue_after_failure(&self) -> bool {
+        self.direct_store_continue_after_failure
     }
 
     pub fn output_retention(&self) -> OutputRetention {
@@ -302,7 +312,10 @@ impl ServiceConfig {
         &self,
         replacement: &Self,
     ) -> io::Result<StaticSshReloadChanges> {
-        if self.running_disconnect_policy != replacement.running_disconnect_policy
+        if self.direct_store_keep_going != replacement.direct_store_keep_going
+            || self.direct_store_continue_after_failure
+                != replacement.direct_store_continue_after_failure
+            || self.running_disconnect_policy != replacement.running_disconnect_policy
             || self.output_retention != replacement.output_retention
             || self.lifecycle_detail_retention != replacement.lifecycle_detail_retention
             || self.history_retention != replacement.history_retention
@@ -700,6 +713,10 @@ impl ServiceConfig {
             &nomad_backends,
         )?;
         Ok(Self {
+            direct_store_keep_going: raw.direct_store_keep_going.unwrap_or(false),
+            direct_store_continue_after_failure: raw
+                .direct_store_continue_after_failure
+                .unwrap_or(true),
             running_disconnect_policy,
             output_retention,
             lifecycle_detail_retention,
