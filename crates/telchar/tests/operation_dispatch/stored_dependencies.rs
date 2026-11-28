@@ -499,7 +499,11 @@ fn failed_direct_store_request_answers_before_background_completion() {
     let mut follower_input = follower.stdin.take().unwrap();
     let mut follower_output = follower.stdout.take().unwrap();
     complete_handshake(&mut follower_input, &mut follower_output);
-    send(&mut follower_input, &targets[1..]);
+    write_integer(&mut follower_input, 19);
+    for value in [0, 1, 0, 0, 1, 0, 1, 7, 0, 0, 1, 0, 0] { write_integer(&mut follower_input, value); }
+    follower_input.flush().unwrap();
+    assert_eq!(read_integer(&mut follower_output), STDERR_LAST);
+    send(&mut follower_input, &targets);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let count = fixture.database.connect().query_one("SELECT count(*) FROM request_attachments JOIN build_requests USING (request_id) WHERE derivation_path = $1", &[&targets[1]]).unwrap().get::<_, i64>(0);
@@ -519,7 +523,11 @@ fn failed_direct_store_request_answers_before_background_completion() {
             break;
         }
     }
-    assert_eq!(read_integer(&mut follower_output), 1);
+    assert_eq!(read_integer(&mut follower_output), 2);
+    assert_eq!(read_string(&mut follower_output), format!("{}!out", targets[0]));
+    assert_eq!(read_integer(&mut follower_output), 3);
+    assert!(!read_string(&mut follower_output).is_empty());
+    for _ in 0..7 { assert_eq!(read_integer(&mut follower_output), 0); }
     assert_eq!(
         read_string(&mut follower_output),
         format!("{}!out", targets[1])
