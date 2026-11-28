@@ -218,7 +218,10 @@ fn stock_daemon_direct_store_results() {
         println!("REFERENCE {name}: requested={targets:?} results={results:?} error={error:?}");
         if operation == 46 {
             assert!(error.is_none(), "{name}: {error:?}");
-            let statuses = results.iter().map(|(_, status, _)| *status).collect::<Vec<_>>();
+            let statuses = results
+                .iter()
+                .map(|(_, status, _)| *status)
+                .collect::<Vec<_>>();
             let expected = match scenario {
                 "failure" if keep_going => vec![3, 10, 0],
                 "failure" => vec![3],
@@ -227,10 +230,19 @@ fn stock_daemon_direct_store_results() {
                 _ => vec![0, 0],
             };
             assert_eq!(statuses, expected, "{name}");
-            assert_eq!(results.iter().map(|(target, _, _)| target).collect::<Vec<_>>(), targets.iter().take(results.len()).collect::<Vec<_>>());
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|(target, _, _)| target)
+                    .collect::<Vec<_>>(),
+                targets.iter().take(results.len()).collect::<Vec<_>>()
+            );
         } else if scenario == "failure" {
             let error = error.as_ref().expect("BuildPaths fails");
-            assert!(error.starts_with("build of ") && error.ends_with(" failed"), "{error}");
+            assert!(
+                error.starts_with("build of ") && error.ends_with(" failed"),
+                "{error}"
+            );
             assert!(error.contains(&first), "{error}");
             assert!(error.contains(&second), "{error}");
             assert_eq!(error.contains(&unrelated), !keep_going, "{error}");

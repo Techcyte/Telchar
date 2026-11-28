@@ -26,6 +26,105 @@ fn decodes_bounded_build_paths_with_results_request() {
 }
 
 #[test]
+fn duplicate_build_targets_preserve_request_order() {
+    let target = b"/nix/store/00000000000000000000000000000000-contract.drv!out";
+    let mut wire = Vec::new();
+    write_worker_integer(&mut wire, 2);
+    for _ in 0..2 {
+        write_worker_byte_string(&mut wire, target);
+    }
+    write_worker_integer(&mut wire, 0);
+    let mut reader = WorkerReader::new(wire.as_slice(), ProtocolSessionLimits::DEFAULT);
+    assert_eq!(
+        reader
+            .complete_build_paths_with_results()
+            .unwrap()
+            .targets(),
+        &[target.to_vec(), target.to_vec()]
+    );
+}
+
+#[test]
+fn mixed_target_results_have_exact_wire_framing() {
+    use nix_worker_protocol::{BuildPathResult, write_build_paths_with_results_response};
+    let target = b"/nix/store/00000000000000000000000000000000-contract.drv!out";
+    for minor in [28, 29, 37, 38] {
+        let mut actual = Vec::new();
+        write_build_paths_with_results_response(
+            &mut actual,
+            WorkerVersion::new(1, minor),
+            [
+                BuildPathResult {
+                    target,
+                    status: 0,
+                    message: "",
+                },
+                BuildPathResult {
+                    target,
+                    status: 3,
+                    message: "builder failed",
+                },
+                BuildPathResult {
+                    target,
+                    status: 10,
+                    message: "1 dependency failed",
+                },
+                BuildPathResult {
+                    target,
+                    status: 2,
+                    message: "",
+                },
+            ],
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        write_worker_integer(&mut expected, nix_worker_protocol::STDERR_LAST);
+        write_worker_integer(&mut expected, 4);
+        for (status, message) in [
+            (0, ""),
+            (3, "builder failed"),
+            (10, "1 dependency failed"),
+            (2, ""),
+        ] {
+            write_worker_byte_string(&mut expected, target);
+            write_worker_integer(&mut expected, status);
+            write_worker_byte_string(&mut expected, message.as_bytes());
+            for _ in 0..if minor >= 37 {
+                7
+            } else if minor >= 29 {
+                5
+            } else {
+                1
+            } {
+                write_worker_integer(&mut expected, 0);
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    let mut actual = Vec::new();
+    assert!(
+        write_build_paths_with_results_response(
+            &mut actual,
+            WorkerVersion::new(1, 38),
+            [
+                BuildPathResult {
+                    target,
+                    status: 0,
+                    message: ""
+                },
+                BuildPathResult {
+                    target,
+                    status: 15,
+                    message: "invalid"
+                },
+            ]
+        )
+        .is_err()
+    );
+    assert!(actual.is_empty());
+}
+
+#[test]
 fn writes_keyed_build_paths_success_result() {
     let mut output = Vec::new();
     let target = b"/nix/store/00000000000000000000000000000000-contract.drv!*";

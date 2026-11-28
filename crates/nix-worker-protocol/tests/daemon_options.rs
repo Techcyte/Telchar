@@ -83,6 +83,33 @@ fn options_encode_all_fields_and_empty_override_exactly() {
 }
 
 #[test]
+fn decoded_options_retain_keep_going_and_consume_overrides() {
+    for keep_going in [false, true] {
+        let mut client = client(&STDERR_LAST.to_le_bytes());
+        client
+            .set_options(&WorkerOptions {
+                keep_going,
+                overrides: vec![(b"builders".to_vec(), vec![])],
+                ..WorkerOptions::default()
+            })
+            .unwrap();
+        let output = client.into_inner().output;
+        // Handshake has five integer fields before the operation.
+        let mut reader = nix_worker_protocol::WorkerReader::new(
+            &output[40..],
+            nix_worker_protocol::ProtocolSessionLimits::DEFAULT,
+        );
+        assert_eq!(
+            reader.read_operation().unwrap(),
+            nix_worker_protocol::WorkerOperation::SetOptions
+        );
+        reader.complete_set_options().unwrap();
+        assert_eq!(reader.keep_going(), keep_going);
+        assert!(reader.into_inner().is_empty());
+    }
+}
+
+#[test]
 fn options_require_a_complete_terminal_response() {
     for response in [
         Vec::new(),
