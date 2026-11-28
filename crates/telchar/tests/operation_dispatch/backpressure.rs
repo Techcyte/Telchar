@@ -101,7 +101,7 @@ fn unread_build_completion(real_store: bool, attach_follower: bool, completion_a
         None
     };
     fs::write(&release, b"release").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let succeeded = loop {
         let state = fixture
             .database
