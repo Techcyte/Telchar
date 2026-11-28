@@ -249,14 +249,18 @@ fn build_paths_with_results_reports_plain_valid_store_path_as_already_valid() {
         .flush()
         .expect("BuildPathsWithResults request flushes");
 
-    assert_eq!(read_integer(&mut output), STDERR_LAST);
-    assert_eq!(read_integer(&mut output), 1, "one keyed result");
-    assert_eq!(read_string(&mut output), output_path);
-    assert_eq!(read_integer(&mut output), 2, "AlreadyValid status");
-    assert_eq!(read_string(&mut output), "");
+    let mut expected = Vec::new();
+    write_integer(&mut expected, STDERR_LAST);
+    write_integer(&mut expected, 1);
+    write_string(&mut expected, output_path.as_bytes());
+    write_integer(&mut expected, 2);
+    write_string(&mut expected, b"");
     for _ in 0..7 {
-        assert_eq!(read_integer(&mut output), 0);
+        write_integer(&mut expected, 0);
     }
+    let mut response = vec![0; expected.len()];
+    output.read_exact(&mut response).unwrap();
+    assert_eq!(response, expected, "single-target wire response");
 
     drop(input);
     assert!(child.wait().expect("Telchar exits").success());

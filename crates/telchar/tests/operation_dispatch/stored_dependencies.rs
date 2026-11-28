@@ -3,6 +3,72 @@
 use super::*;
 
 #[test]
+fn several_stored_targets_share_one_execution() {
+    let expression = r#"let
+      leaf = derivation { name = "telchar-multiple-leaf"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf leaf > $out" ]; };
+      make = name: derivation { inherit name leaf; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "read value < $leaf; printf '%s-target' $value > $out" ]; };
+    in [ (make "telchar-multiple-first") (make "telchar-multiple-second") ]"#;
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let targets = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .lines()
+        .map(|path| format!("{path}!out"))
+        .collect::<Vec<_>>();
+    assert_eq!(targets.len(), 2);
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [] as [(&str, String); 0],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 46);
+    write_integer(&mut input, targets.len() as u64);
+    for target in &targets {
+        write_string(&mut input, target.as_bytes());
+    }
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    let frame = loop {
+        let frame = read_integer(&mut output);
+        if frame != nix_worker_protocol::STDERR_NEXT {
+            break frame;
+        }
+        read_string(&mut output);
+    };
+    assert_eq!(
+        frame, STDERR_LAST,
+        "multi-target request must complete normally"
+    );
+    assert_eq!(read_integer(&mut output), 2);
+    for target in &targets {
+        assert_eq!(read_string(&mut output), *target);
+        assert_eq!(read_integer(&mut output), 0);
+        assert_eq!(read_string(&mut output), "");
+        for _ in 0..7 {
+            assert_eq!(read_integer(&mut output), 0);
+        }
+    }
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    let mut database = fixture.database.connect();
+    assert_eq!(
+        database
+            .query_one("SELECT count(*) FROM shared_build_attempts", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        3
+    );
+    assert_eq!(database.query_one("SELECT count(*) FROM shared_build_attempts WHERE derivation_path LIKE '%-telchar-multiple-leaf.drv'", &[]).unwrap().get::<_, i64>(0), 1);
+    fixture.finish();
+}
+
+#[test]
 fn cold_stored_dependencies_use_telchar_execution() {
     stored_dependency_build(false, false);
 }
