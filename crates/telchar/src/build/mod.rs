@@ -207,11 +207,13 @@ struct StoredBuilds<'a, B: ?Sized> {
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
-    fn load(mut self, path: &std::path::Path) -> io::Result<Vec<BuildRequest>> {
-        self.visit(path).inspect_err(|error| {
+    fn load(mut self, paths: &[std::path::PathBuf]) -> io::Result<Vec<BuildRequest>> {
+        for path in paths {
+            self.visit(path).inspect_err(|error| {
             tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes = self.completed.len() + self.visiting.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
         })?;
-        tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
+            tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
+        }
         Ok(self.builds)
     }
 
@@ -372,6 +374,22 @@ impl BuildRequest {
         backends: &[BackendTarget],
         limits: StoredBuildLimits,
     ) -> io::Result<Vec<Self>> {
+        Self::load_stored_builds_many(
+            &[derivation_path.to_path_buf()],
+            backend,
+            roots,
+            backends,
+            limits,
+        )
+    }
+
+    pub fn load_stored_builds_many(
+        derivation_paths: &[std::path::PathBuf],
+        backend: &mut (impl crate::store::export::StoreExportBackend + ?Sized),
+        roots: &mut dyn crate::store::export::TemporaryRoots,
+        backends: &[BackendTarget],
+        limits: StoredBuildLimits,
+    ) -> io::Result<Vec<Self>> {
         StoredBuilds {
             backend,
             roots,
@@ -384,7 +402,7 @@ impl BuildRequest {
             completed: BTreeSet::new(),
             builds: Vec::new(),
         }
-        .load(derivation_path)
+        .load(derivation_paths)
     }
 
     fn load_stored_with_inputs(
