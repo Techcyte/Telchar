@@ -9,6 +9,8 @@ pub struct SessionBuilder<'a> {
     output_retention: Option<crate::service::deployment::OutputRetention>,
     maximum_retained_input_bytes: Option<u64>,
     stored_build_limits: Option<crate::build::StoredBuildLimits>,
+    direct_store_keep_going: bool,
+    direct_store_continue_after_failure: bool,
     store_query: Option<&'a mut dyn QueryValidPathsStore>,
     build_executor: Option<&'a mut dyn BuildBackend>,
     store_export: Option<&'a mut dyn crate::store::export::StoreExportBackend>,
@@ -40,6 +42,8 @@ pub(super) struct SessionContext<'a> {
     pub output_retention: crate::service::deployment::OutputRetention,
     pub maximum_retained_input_bytes: u64,
     pub stored_build_limits: crate::build::StoredBuildLimits,
+    pub direct_store_keep_going: bool,
+    pub direct_store_continue_after_failure: bool,
     pub store_query: &'a mut dyn QueryValidPathsStore,
     pub build_executor: &'a mut dyn BuildBackend,
     pub store_export: &'a mut dyn crate::store::export::StoreExportBackend,
@@ -77,6 +81,8 @@ impl<'a> SessionBuilder<'a> {
             output_retention: None,
             maximum_retained_input_bytes: None,
             stored_build_limits: None,
+            direct_store_keep_going: false,
+            direct_store_continue_after_failure: true,
             store_query: None,
             build_executor: None,
             store_export: None,
@@ -102,6 +108,12 @@ impl<'a> SessionBuilder<'a> {
 
     pub fn stored_build_limits(mut self, value: crate::build::StoredBuildLimits) -> Self {
         self.stored_build_limits = Some(value);
+        self
+    }
+
+    pub fn direct_store_policy(mut self, keep_going: bool, continue_after_failure: bool) -> Self {
+        self.direct_store_keep_going = keep_going;
+        self.direct_store_continue_after_failure = continue_after_failure;
         self
     }
 
@@ -216,6 +228,8 @@ impl<'a> SessionBuilder<'a> {
             output_retention: self.output_retention.ok_or_else(missing)?,
             maximum_retained_input_bytes: self.maximum_retained_input_bytes.ok_or_else(missing)?,
             stored_build_limits: self.stored_build_limits.ok_or_else(missing)?,
+            direct_store_keep_going: self.direct_store_keep_going,
+            direct_store_continue_after_failure: self.direct_store_continue_after_failure,
             store_query: self.store_query.ok_or_else(missing)?,
             build_executor: self.build_executor.ok_or_else(missing)?,
             store_export: self.store_export.ok_or_else(missing)?,

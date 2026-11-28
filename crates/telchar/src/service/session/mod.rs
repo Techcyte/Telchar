@@ -36,6 +36,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
         output_retention,
         maximum_retained_input_bytes,
         stored_build_limits,
+        direct_store_keep_going,
+        direct_store_continue_after_failure,
         store_query,
         build_executor,
         store_export,
@@ -126,7 +128,9 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         build_audit.completed("already-valid", admitted.expected_outputs().iter()
                             .map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect());
                     }
-                    crate::service::activity::run("respond", || $write_success(&mut output, negotiated.version, true, &admitted))?;
+                    if !$detached.get() {
+                        crate::service::activity::run("respond", || $write_success(&mut output, negotiated.version, true, &admitted))?;
+                    }
                     if !$collect {
                         crate::service::metrics::build_request_finished(
                             request_started.elapsed(), "succeeded", None,
@@ -1514,7 +1518,12 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             .collect(),
                     )
                 });
+                let direct_store_request_id = build_request_id();
                 let multiple = request.targets().len() > 1;
+                let keep_going = reader.keep_going().unwrap_or(direct_store_keep_going);
+                let continue_after_failure = direct_store_continue_after_failure
+                    && running_disconnect_policy
+                        == crate::service::deployment::RunningDisconnectPolicy::DetachAndFinish;
                 let request_detached = std::cell::Cell::new(false);
                 let mut completed_outputs = std::collections::BTreeSet::new();
                 let needs_roots = multiple
@@ -1705,7 +1714,6 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 }
                 let target = request.targets()[0].clone();
                 let mut failed_outputs = std::collections::BTreeSet::new();
-                let mut stopped = false;
                 let mut builds = admitted.into_iter().peekable();
                 while let Some(admitted) = builds.next() {
                     let terminal = builds.peek().is_none();
@@ -1726,27 +1734,16 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         .iter()
                         .map(|(_, path)| path.clone())
                         .collect::<Vec<_>>();
-                    if multiple
-                        && admitted
-                            .input_sources()
-                            .iter()
-                            .any(|path| failed_outputs.contains(path))
+                    if admitted
+                        .input_sources()
+                        .iter()
+                        .any(|path| failed_outputs.contains(path))
                     {
                         outcomes.insert(path.clone(), (10, dependency_failure_message(&admitted)));
                         failed_outputs.extend(output_paths);
                         if let Some(audit) = dependency_audit.as_ref() {
                             audit.completed("failed", Vec::new());
                         }
-                        if stopped
-                            && request.targets().iter().any(|target| {
-                                target.split(|byte| *byte == b'!').next() == Some(path.as_slice())
-                            })
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    if stopped {
                         continue;
                     }
                     let mut already_valid = false;
@@ -1762,7 +1759,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         },
                         Some(target.as_slice()),
                         with_results,
-                        multiple,
+                        true,
                         request_detached,
                         |output: &mut output::SessionOutput,
                          version,
@@ -1800,97 +1797,126 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         Err(failure) => {
                             outcomes.insert(path.clone(), (failure.status, failure.message));
                             failed_outputs.extend(output_paths);
-                            if !multiple {
-                                break;
-                            }
-                            if !reader.keep_going().unwrap_or(true) {
-                                stopped = true;
-                                if request.targets().iter().any(|target| {
-                                    target.split(|byte| *byte == b'!').next()
-                                        == Some(path.as_slice())
-                                }) {
+                            if !keep_going && !request_detached.get() {
+                                if !multiple {
+                                    let (status, message) = outcomes.get(&path).unwrap();
+                                    if with_results {
+                                        nix_worker_protocol::write_build_failure_response(
+                                            &mut output,
+                                            negotiated.version,
+                                            Some(target.as_slice()),
+                                            *status,
+                                            message,
+                                        )?;
+                                    } else {
+                                        nix_worker_protocol::write_worker_error(
+                                            &mut output,
+                                            message,
+                                        )?;
+                                    }
+                                } else {
+                                    let mut response_outcomes = outcomes.clone();
+                                    let mut response_failed_outputs = failed_outputs.clone();
+                                    for pending in builds.clone().take(
+                                        if request.targets().iter().any(|target| {
+                                            target.split(|byte| *byte == b'!').next()
+                                                == Some(path.as_slice())
+                                        }) {
+                                            0
+                                        } else {
+                                            usize::MAX
+                                        },
+                                    ) {
+                                        if pending
+                                            .input_sources()
+                                            .iter()
+                                            .any(|path| response_failed_outputs.contains(path))
+                                        {
+                                            response_outcomes.insert(
+                                                pending.derivation_path().to_vec(),
+                                                (10, dependency_failure_message(&pending)),
+                                            );
+                                            response_failed_outputs.extend(
+                                                pending
+                                                    .expected_outputs()
+                                                    .iter()
+                                                    .map(|(_, path)| path.clone()),
+                                            );
+                                            if request.targets().iter().any(|target| {
+                                                target.split(|byte| *byte == b'!').next()
+                                                    == Some(pending.derivation_path())
+                                            }) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    write_direct_store_response(
+                                        &mut output,
+                                        negotiated.version,
+                                        with_results,
+                                        request.targets(),
+                                        &response_outcomes,
+                                    )?;
+                                }
+                                output.close()?;
+                                request_detached.set(true);
+                                crate::service::metrics::direct_store_failure_response(
+                                    continue_after_failure,
+                                );
+                                if continue_after_failure {
+                                    tracing::info!(event = "worker.direct_store.continued", request_id = direct_store_request_id, failed_derivation = %String::from_utf8_lossy(&path), remaining_nodes = builds.len(), "failed direct-store request continues detached");
+                                }
+                                if !continue_after_failure {
                                     break;
                                 }
                             }
                         }
                     }
                 }
-                if multiple {
-                    let results = request
-                        .targets()
-                        .iter()
-                        .filter_map(|target| {
-                            let path = if target.ends_with(b".drv") || target.contains(&b'!') {
-                                target.split(|byte| *byte == b'!').next().unwrap_or(target)
-                            } else {
-                                target.as_slice()
-                            };
-                            outcomes.get(path).map(|(status, message)| {
-                                nix_worker_protocol::BuildPathResult {
-                                    target,
-                                    status: *status,
-                                    message,
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let failed = outcomes.values().any(|(status, _)| *status >= 3);
-                    if let Some(audit) = build_audit.as_ref() {
-                        audit.completed(
-                            if failed { "failed" } else { "succeeded" },
-                            completed_outputs.into_iter().collect(),
-                        );
-                    }
-                    if request_detached.get() {
-                        crate::service::metrics::build_request_finished(
-                            request_started.elapsed(),
-                            if failed { "failed" } else { "succeeded" },
-                            failed.then_some("nix-build"),
-                        );
-                        return Ok(());
-                    }
-                    if with_results {
-                        nix_worker_protocol::write_build_paths_with_results_response(
-                            &mut output,
-                            negotiated.version,
-                            results,
-                        )?;
-                    } else if failed {
-                        let failed_paths = request
-                            .targets()
-                            .iter()
-                            .filter_map(|target| {
-                                let path =
-                                    target.split(|byte| *byte == b'!').next().unwrap_or(target);
-                                match outcomes.get(path) {
-                                    Some((status, _)) if *status < 3 => None,
-                                    _ => Some(String::from_utf8_lossy(path).into_owned()),
-                                }
-                            })
-                            .collect::<std::collections::BTreeSet<_>>();
-                        nix_worker_protocol::write_worker_error(
-                            &mut output,
-                            &format!(
-                                "build of \u{1b}[35;1m{}\u{1b}[0m failed",
-                                failed_paths
-                                    .iter()
-                                    .map(|path| format!("'{path}'"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                        )?;
-                        output.flush()?;
-                    } else {
-                        output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
-                        output.write_all(&1_u64.to_le_bytes())?;
-                        output.flush()?;
-                    }
+                let failed = outcomes.values().any(|(status, _)| *status >= 3);
+                if multiple && let Some(audit) = build_audit.as_ref() {
+                    audit.completed(
+                        if failed { "failed" } else { "succeeded" },
+                        completed_outputs.into_iter().collect(),
+                    );
+                }
+                if request_detached.get() {
                     crate::service::metrics::build_request_finished(
                         request_started.elapsed(),
                         if failed { "failed" } else { "succeeded" },
                         failed.then_some("nix-build"),
                     );
+                    return Ok(());
                 }
+                if multiple {
+                    write_direct_store_response(
+                        &mut output,
+                        negotiated.version,
+                        with_results,
+                        request.targets(),
+                        &outcomes,
+                    )?;
+                } else if failed {
+                    let (status, message) =
+                        outcomes.values().find(|(status, _)| *status >= 3).unwrap();
+                    if with_results {
+                        nix_worker_protocol::write_build_failure_response(
+                            &mut output,
+                            negotiated.version,
+                            Some(target.as_slice()),
+                            *status,
+                            message,
+                        )?;
+                    } else {
+                        nix_worker_protocol::write_worker_error(&mut output, message)?;
+                        output.flush()?;
+                    }
+                }
+                crate::service::metrics::build_request_finished(
+                    request_started.elapsed(),
+                    if failed { "failed" } else { "succeeded" },
+                    failed.then_some("nix-build"),
+                );
             }
             Ok(WorkerOperation::EnsurePath) => {
                 let request = match reader.complete_store_path_request() {
@@ -2567,6 +2593,56 @@ fn return_cached_outputs(
         return Err(error);
     }
     Ok(true)
+}
+
+fn write_direct_store_response(
+    output: &mut impl Write,
+    version: nix_worker_protocol::WorkerVersion,
+    with_results: bool,
+    targets: &[Vec<u8>],
+    outcomes: &std::collections::BTreeMap<Vec<u8>, (u64, String)>,
+) -> io::Result<()> {
+    if with_results {
+        let results = targets.iter().filter_map(|target| {
+            let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+            outcomes
+                .get(path)
+                .map(|(status, message)| nix_worker_protocol::BuildPathResult {
+                    target,
+                    status: *status,
+                    message,
+                })
+        });
+        nix_worker_protocol::write_build_paths_with_results_response(output, version, results)
+    } else {
+        let failed_paths = targets
+            .iter()
+            .filter_map(|target| {
+                let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                match outcomes.get(path) {
+                    Some((status, _)) if *status < 3 => None,
+                    _ => Some(String::from_utf8_lossy(path).into_owned()),
+                }
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if failed_paths.is_empty() {
+            output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
+            output.write_all(&1_u64.to_le_bytes())?;
+        } else {
+            nix_worker_protocol::write_worker_error(
+                output,
+                &format!(
+                    "build of \u{1b}[35;1m{}\u{1b}[0m failed",
+                    failed_paths
+                        .iter()
+                        .map(|path| format!("'{path}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )?;
+        }
+        output.flush()
+    }
 }
 
 fn dependency_failure_message(build: &BuildRequest) -> String {
