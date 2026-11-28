@@ -36,13 +36,35 @@ Not supported: repair/check modes, floating content-addressed derivations, untes
 
 ## Direct-store target boundary
 
-Direct `ssh-ng` requests accept one `BuildPaths` or `BuildPathsWithResults` target in normal mode. Multiple targets are rejected before admission. For multiple installables, use a local daemon with `--builders ssh-ng://telchar` (replace `telchar` with your SSH destination); it submits individual builds.
+Direct `ssh-ng` store requests support multiple `BuildPaths` or
+`BuildPathsWithResults` targets in normal build mode. Execution remains serial,
+dependency-first; shared dependencies and duplicate targets execute once. Telchar
+loads all roots before admission, applying the default 4,096-distinct-derivation, depth-128 and 64 MiB
+exported-derivation limits across the whole request. Missing prerequisites use the
+same admission, coalescing, backend routing and durable recovery path as individual
+builds. No parent execution slot is held while prerequisites run, and the gateway
+daemon is not asked to build the graph. Operators can configure all three limits;
+keep depth conservatively bounded to avoid recursive stack exhaustion.
+See [operations](operations.md#stores-and-retention).
 
-`operation_dispatch::validation::multiple_direct_store_targets_explain_daemon_offload_mode` checks that rejection and guidance, not multi-target support, macOS clients, or Lix 2.96.
+Connection `SetOptions` controls keep-going. Without it, execution stops at the
+first failure and keyed results omit unstarted targets, matching pinned Nix
+2.34.9. With keep-going, unrelated targets execute and failed dependents receive
+status 10. Results preserve requested order and duplicate entries. Stock Nix's
+goal scheduling may finish unrelated work before a failed prerequisite; Telchar's
+serial traversal deliberately does not start later work after that failure. `BuildPaths`
+returns an aggregate error instead of a keyed result vector. Unsupported modes
+and invalid output-path targets remain fail-closed.
 
-For a single target, Telchar loads dependencies first and runs missing prerequisites through normal admission, coalescing, routing, and recovery. It holds no parent execution slot while prerequisites run and does not ask the gateway daemon to execute the whole graph. Default loading limits are **4,096 distinct derivations visited**, depth 128, and 64 MiB of exported derivation text. Operators can configure all three; keep depth conservatively bounded to avoid recursive stack exhaustion. See [operations](operations.md#stores-and-retention). Only classic input-addressed and fixed-output derivations are supported.
-
-`nixos-direct-store-dependencies` uses separate x86 gateway/builder stores and ARM platform labels with x86 executables. It proves routing, not native ARM execution.
+Telchar deliberately treats plain `.drv` targets as build requests, whereas stock
+Nix treats them as opaque store paths. Output selection retains split-on-`!`
+parsing; this does not add dynamic derivation support. Single-target response
+framing is preserved. `direct_store_reference` records pinned daemon behavior;
+`operation_dispatch::stored_dependencies` covers execution and connection reuse.
+This does not qualify macOS clients or Lix 2.96. Only classic input-addressed and
+fixed-output derivations are supported. The `nixos-direct-store-dependencies` contract uses
+separate x86 gateway/builder stores and ARM platform labels with x86 executables;
+it qualifies routing, not native ARM execution.
 
 ## Gateway Nix daemon
 

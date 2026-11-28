@@ -46,7 +46,7 @@ Worker-wire implementation is split across:
 - `fixture.rs`: reusable protocol fixtures;
 - `tests.rs` and `tests/*_contract.rs`: unit and exact byte contracts.
 
-For operation behavior, see `crates/telchar/tests/operation_dispatch.rs` and its behavior modules under `tests/operation_dispatch/`.
+For operation behavior, see `crates/telchar/tests/operation_dispatch.rs` and its behavior modules under `tests/operation_dispatch/`. Direct-store requests load multiple roots through `BuildRequest::load_stored_builds_many`, sharing graph deduplication and limits. The session executes serially, collects requested-target outcomes, and honors connection keep-going without changing backend options. `tests/direct_store_reference.rs` characterises the pinned daemon's result ordering and failure framing.
 
 ### 3. Validation, configuration, and backend selection
 
