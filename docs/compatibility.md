@@ -47,20 +47,32 @@ daemon is not asked to build the graph. Operators can configure all three limits
 keep depth conservatively bounded to avoid recursive stack exhaustion.
 See [operations](operations.md#stores-and-retention).
 
-Multi-target requests default to keep-going: unrelated targets execute after an
-ordinary build failure, while failed dependents receive status 10 and the request
-still fails overall. Explicit connection `SetOptions` overrides this default,
-including disabling keep-going. Pinned Nix 2.34.9's `ssh-ng` transport sends no
-`SetOptions`, so its CLI `--keep-going` flag does not change this default. This is
-an intentional difference from stock daemon defaults, not a retry policy.
+Client-facing keep-going uses explicit connection `SetOptions`, otherwise
+`direct_store_keep_going` (default `false`). Pinned Nix 2.34.9's `ssh-ng` transport
+sends no `SetOptions`; its CLI `--keep-going` flag does not select this policy.
+`direct_store_continue_after_failure` defaults to `true` but applies only with
+`running_disconnect_policy = "detach-and-finish"`.
 
-With keep-going explicitly disabled, execution stops at the first failure and
-keyed results omit unstarted targets. Stock Nix's goal scheduling may finish
-unrelated work before a failed prerequisite; Telchar's serial traversal does not
-start later work after that failure. Results preserve requested order and duplicate
-entries. `BuildPaths` returns an aggregate error instead of a keyed result vector.
+| Client keep-going | Background continuation | Behavior |
+| --- | --- | --- |
+| true | either | Wait for all targets; return results at completion. |
+| false | true, detach-and-finish | Answer first failure, close protocol, continue independent nodes detached. |
+| false | false, or cancel-running | Answer first failure, close protocol, stop the walk. |
+
+These rules also apply to independent sibling dependencies of single targets.
+Failure-response framing is preserved. Early keyed replies omit unstarted targets,
+as pinned stock Nix does; failed requested dependents receive status 10. Stock
+Nix may finish unrelated goals before a failed prerequisite; serial traversal
+cannot reproduce that scheduling-dependent subset. Results preserve request order
+and duplicates. `BuildPaths` returns an aggregate error, not keyed results.
+
+After an early reply the connection closes and accepts no further operations.
+Background walks retain graph roots and use normal quota, coalescing, routing and
+recovery; resubmissions join in-flight work or reuse completed outputs. Failed
+builds are not retried automatically. Running executions recover normally after
+restart, but unstarted graph nodes are process-local and are lost on daemon restart.
 Unsupported modes, invalid output-path targets and infrastructure failures remain
-fail-closed. Single-target execution and response behavior are unchanged.
+fail-closed.
 
 Telchar deliberately treats plain `.drv` targets as build requests, whereas stock
 Nix treats them as opaque store paths. Output selection retains split-on-`!`

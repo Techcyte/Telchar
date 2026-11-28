@@ -206,10 +206,14 @@ Persist GC roots and monitor them with the gateway store, import spool, and disk
 Stored dependency graph admission uses these top-level service TOML settings (daemon restart required):
 
 ```toml
+direct_store_keep_going = false
+direct_store_continue_after_failure = true
 maximum_stored_build_nodes = 4096
 maximum_stored_build_depth = 128
 maximum_stored_build_bytes = 67108864
 ```
+
+`direct_store_keep_going` controls whether direct-store clients wait for all targets after ordinary failure. Explicit connection `SetOptions` wins; stock ssh-ng sends none. With the default `false`, failure is answered immediately and the protocol connection closes. `direct_store_continue_after_failure = true` keeps walking independent nodes only under `detach-and-finish`; `cancel-running` or `false` stops the walk. Both settings require daemon restart and apply to single-target dependency graphs too. Running builds retain normal recovery, but unstarted background nodes are not persisted across daemon restart. No automatic retries. See the [behavior table](compatibility.md#direct-store-target-boundary).
 
 Nodes count distinct visited derivations, including the target; valid selected outputs prune traversal. Depth counts the active dependency chain. Bytes count unique exported derivation contents, not inputs or outputs. Nodes, depth, and bytes must be positive; each derivation is limited to 16 MiB. Depth defaults to 128 and accepts any positive value representable by the configuration integer and platform size. Keep it conservatively bounded: recursive traversal can exhaust the thread stack and terminate the daemon. Depth above 128 emits a startup warning. Node, depth, cycle, and byte rejections have distinct phases identifying the rejected derivation and bounds. Set these through `services.telchar.settings` on NixOS; SIGHUP does not reload them.
 
