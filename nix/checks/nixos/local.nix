@@ -4,6 +4,7 @@
   system,
   telchar,
   clientPackage ? pkgs.nix,
+  captureRequests ? false,
   ...
 }:
 {
@@ -92,7 +93,7 @@
   nixos-fixed-output-local =
     let
       harness = import ../../../tests/nixos/lib.nix {
-        inherit pkgs telchar clientPackage;
+        inherit pkgs telchar clientPackage captureRequests;
       };
       classic = pkgs.writeText "telchar-classic.nix" ''
         derivation {
@@ -100,6 +101,16 @@
           system = builtins.currentSystem;
           builder = builtins.storePath "${pkgs.runtimeShell}";
           args = [ "-c" "printf telchar-classic > $out" ];
+        }
+      '';
+      consumer = pkgs.writeText "telchar-client-consumer.nix" ''
+        let input = import ${classic};
+        in derivation {
+          name = "telchar-client-consumer";
+          system = builtins.currentSystem;
+          builder = builtins.storePath "${pkgs.runtimeShell}";
+          inherit input;
+          args = [ "-c" "read value < $input; printf '%s-consumer' \"$value\" > $out" ];
         }
       '';
       structured = pkgs.writeText "telchar-structured.nix" ''
@@ -157,7 +168,7 @@
         gateway.succeed("printf 'command=\\\"/etc/telchar/forced-command\\\",restrict %s\\n' '" + public_key + "' > /var/lib/telchar-ingress/.ssh/authorized_keys")
         gateway.succeed("chown -R telchar-ingress:telchar /var/lib/telchar-ingress/.ssh && chmod 700 /var/lib/telchar-ingress/.ssh && chmod 600 /var/lib/telchar-ingress/.ssh/authorized_keys")
         stock_client.succeed("nix --version | grep -Fx 'nix (Nix) ${clientPackage.version}'")
-        for expression, expected in [("${classic}", "telchar-classic"), ("${structured}", "telchar-structured"), ("${flat}", "telchar-fixed-flat"), ("${recursive}", "telchar-fixed-recursive")]:
+        for expression, expected in [("${classic}", "telchar-classic"), ("${structured}", "telchar-structured"), ("${consumer}", "telchar-classic-consumer"), ("${flat}", "telchar-fixed-flat"), ("${recursive}", "telchar-fixed-recursive")]:
             stock_client.succeed("cp " + expression + " /tmp/fixed-output.nix")
             derivation_path = stock_client.succeed("nix-instantiate /tmp/fixed-output.nix").strip()
             reference_path = gateway.succeed("nix-instantiate " + expression).strip()
@@ -169,6 +180,9 @@
             command = "HOME=/root NIX_CONFIG='substituters =' NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' nix --extra-experimental-features nix-command build --no-link --print-out-paths --max-jobs 0 --builders 'ssh-ng://telchar-ingress@gateway ${system}' '" + derivation_path + "^*'"
             output_path = stock_client.succeed(command).strip()
             gateway.succeed("test \"$(cat '" + output_path + "')\" = " + expected)
+            store_command = "HOME=/root NIX_CONFIG='substituters =' NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' nix --extra-experimental-features nix-command build --no-link --print-out-paths --store ssh-ng://telchar-ingress@gateway '" + derivation_path + "^*'"
+            stock_client.succeed(store_command)
+            gateway.succeed("nix-store --verify-path '" + output_path + "'")
         stock_client.succeed("cp ${incorrect} /tmp/fixed-output-incorrect.nix")
         incorrect_derivation = stock_client.succeed("nix-instantiate /tmp/fixed-output-incorrect.nix").strip()
         incorrect_export = stock_client.succeed("nix-store --export '" + incorrect_derivation + "' | ${pkgs.coreutils}/bin/base64 -w0").strip()
@@ -176,6 +190,11 @@
         incorrect_command = "HOME=/root NIX_CONFIG='substituters =' NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' nix --extra-experimental-features nix-command build --no-link --print-out-paths --max-jobs 0 --builders 'ssh-ng://telchar-ingress@gateway ${system}' '" + incorrect_derivation + "^*'"
         stock_client.fail(incorrect_command)
         gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select state from shared_builds where derivation_path = '" + incorrect_derivation + "'\" | grep -qx failed")
+        ${pkgs.lib.optionalString captureRequests ''
+          gateway.succeed("${pkgs.python3}/bin/python3 ${../../../tests/nixos/decode-worker.py} /tmp/telchar-client-requests > /tmp/client-requests.json")
+          gateway.copy_from_machine("/tmp/telchar-client-requests", "requests")
+          gateway.copy_from_machine("/tmp/client-requests.json", "requests")
+        ''}
       '';
     };
 }

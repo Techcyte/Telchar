@@ -3,11 +3,12 @@
   pkgs,
   telchar,
   clientPackage ? pkgs.nix,
+  captureRequests ? false,
 }:
 let
   common = import ./common.nix { inherit pkgs telchar; };
   ingress = import ./ingress.nix {
-    inherit pkgs telchar common clientPackage;
+    inherit pkgs telchar common clientPackage captureRequests;
   };
   staticSsh = import ./static-ssh.nix { inherit pkgs common ingress; };
   cascading = import ./cascading.nix { inherit pkgs ingress; };
