@@ -119,6 +119,122 @@ fn masked_derivation(build: &BuildRequest) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) fn stored_hash(
+    stored: &super::derivation::StoredDerivation,
+    inputs: &BTreeMap<String, BTreeSet<Vec<u8>>>,
+    mask_outputs: bool,
+) -> Vec<u8> {
+    let mut bytes = b"Derive([".to_vec();
+    for (index, (name, path, algorithm, hash)) in stored.outputs.iter().enumerate() {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        bytes.push(b'(');
+        string(&mut bytes, name);
+        bytes.push(b',');
+        string(&mut bytes, if mask_outputs { b"" } else { path });
+        bytes.push(b',');
+        string(&mut bytes, algorithm);
+        bytes.push(b',');
+        string(&mut bytes, hash);
+        bytes.push(b')');
+    }
+    bytes.extend_from_slice(b"],[");
+    for (index, (hash, names)) in inputs.iter().enumerate() {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        bytes.push(b'(');
+        string(&mut bytes, hash.as_bytes());
+        bytes.extend_from_slice(b",[");
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            string(&mut bytes, name);
+        }
+        bytes.extend_from_slice(b"])");
+    }
+    bytes.extend_from_slice(b"],[");
+    for (index, source) in stored
+        .input_sources
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .iter()
+        .enumerate()
+    {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        string(&mut bytes, source);
+    }
+    bytes.extend_from_slice(b"],");
+    string(&mut bytes, &stored.system);
+    bytes.push(b',');
+    string(&mut bytes, &stored.builder);
+    bytes.extend_from_slice(b",[");
+    for (index, argument) in stored.arguments.iter().enumerate() {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        string(&mut bytes, argument);
+    }
+    bytes.extend_from_slice(b"],[");
+    for (index, (key, value)) in stored
+        .environment
+        .iter()
+        .map(|(key, value)| (key, value))
+        .collect::<BTreeMap<_, _>>()
+        .iter()
+        .enumerate()
+    {
+        if index > 0 {
+            bytes.push(b',');
+        }
+        bytes.push(b'(');
+        string(&mut bytes, key);
+        bytes.push(b',');
+        string(
+            &mut bytes,
+            if mask_outputs && stored.outputs.iter().any(|(name, _, _, _)| name == *key) {
+                b""
+            } else {
+                value
+            },
+        );
+        bytes.push(b')');
+    }
+    bytes.extend_from_slice(b"])");
+    Sha256::digest(&bytes).to_vec()
+}
+
+pub(super) fn stored_fixed_hashes(
+    stored: &super::derivation::StoredDerivation,
+) -> io::Result<BTreeMap<Vec<u8>, String>> {
+    stored
+        .outputs
+        .iter()
+        .map(|(name, path, algorithm, hash)| {
+            let mut identity = b"fixed:out:".to_vec();
+            identity.extend_from_slice(algorithm);
+            identity.push(b':');
+            identity.extend_from_slice(
+                hex(&super::decode_hex(hash).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid output hash")
+                })?)
+                .as_bytes(),
+            );
+            identity.push(b':');
+            identity.extend_from_slice(path);
+            Ok((name.clone(), hex(&Sha256::digest(identity))))
+        })
+        .collect()
+}
+
+pub(super) fn hash_hex(bytes: &[u8]) -> String {
+    hex(bytes)
+}
+
 fn json(output: &mut String, value: &serde_json::Value) -> io::Result<()> {
     match value {
         serde_json::Value::Array(values) => {
