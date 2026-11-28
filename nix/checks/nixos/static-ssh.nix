@@ -2,6 +2,7 @@
 {
   pkgs,
   telchar,
+  clientPackage ? pkgs.nix,
   ...
 }:
 {
@@ -66,7 +67,7 @@
   nixos-direct-store-dependencies =
     let
       harness = import ../../../tests/nixos/lib.nix {
-        inherit pkgs telchar;
+        inherit pkgs telchar clientPackage;
       };
       derivations = pkgs.writeText "telchar-direct-store-dependencies.nix" ''
         { name ? "direct", fail ? false }:
@@ -88,6 +89,7 @@
       builderSystem = "aarch64-linux";
       testScript = ''
         import shlex
+        stock_client.succeed("nix --version | grep -Fx 'nix (Nix) ${clientPackage.version}'")
         ssh = "HOME=/root NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR' "
         store = "ssh-ng://telchar-ingress@gateway"
         nix = ssh + "timeout 90 nix --extra-experimental-features nix-command --option substituters \"\" "

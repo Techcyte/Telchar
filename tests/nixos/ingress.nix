@@ -3,6 +3,7 @@
   pkgs,
   telchar,
   common,
+  clientPackage ? pkgs.nix,
 }:
 let
   inherit (common)
@@ -130,8 +131,9 @@ let
   restrictedIngressClientModule = machineModule {
     role = "stock-client";
     extraConfig = {
+      nix.package = clientPackage;
       environment.systemPackages = [
-        pkgs.nix
+        clientPackage
         pkgs.openssh
       ];
     };

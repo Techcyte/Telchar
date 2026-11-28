@@ -4,6 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     crane.url = "github:ipetkov/crane";
+    nix-2-36.url = "github:NixOS/nix/2.36.0";
   };
 
   outputs =
@@ -11,6 +12,7 @@
       self,
       nixpkgs,
       crane,
+      nix-2-36,
       ...
     }:
     let
@@ -92,6 +94,7 @@
         }
         // import ./nix/checks/nixos.nix {
           inherit pkgs system;
+          nix236 = nix-2-36.packages.${system}.nix;
           nixosSystem = nixpkgs.lib.nixosSystem;
           telchar = self.packages.${system}.telchar;
           nomadWorker = self.packages.${system}.telchar-nomad-worker;
