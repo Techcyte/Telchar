@@ -12,6 +12,7 @@ struct Instruments {
     service_session_limit: Gauge<u64>,
     service_session_rejections: Counter<u64>,
     build_requests: Counter<u64>,
+    direct_store_failure_responses: Counter<u64>,
     build_request_duration: Histogram<f64>,
     build_executions: Counter<u64>,
     build_execution_duration: Histogram<f64>,
@@ -134,6 +135,10 @@ fn instruments() -> &'static Instruments {
                 .build(),
             build_requests: meter
                 .u64_counter("telchar.build.requests")
+                .with_unit("{request}")
+                .build(),
+            direct_store_failure_responses: meter
+                .u64_counter("telchar.direct_store.failure_responses")
                 .with_unit("{request}")
                 .build(),
             build_request_duration: meter
@@ -453,6 +458,16 @@ pub fn build_admitted(build_mode: &str, fixed_output: bool, output_count: usize)
     instruments()
         .build_output_count
         .record(output_count as u64, &attributes);
+}
+
+pub fn direct_store_failure_response(continued: bool) {
+    instruments().direct_store_failure_responses.add(
+        1,
+        &[KeyValue::new(
+            "continuation",
+            if continued { "continued" } else { "stopped" },
+        )],
+    );
 }
 
 pub fn build_request_finished(duration: Duration, outcome: &str, failure_class: Option<&str>) {
