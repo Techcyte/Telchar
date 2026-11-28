@@ -1,21 +1,33 @@
 # Native packaged runtime exchange
 
 > Historical evidence for retired MicroVM support. Commands and source paths
-> below describe that qualification revision, not current executable interfaces.
+> describe the pre-removal implementation (`71a98ad61fa9`), not current APIs.
+> Support and the harness were removed in `d526a1d4464a`.
 
-`runtime-exchange.py` exercises a prepared ARM64 AWS root with its packaged Nix and dedicated worker. The gateway fixture uses real PostgreSQL, authenticated Unix IPC, TLS/WebSocket transport and isolated canonical stores; provider HTTP responses are simulated. This is not OpenSSH ingress, live AWS, OCI-builder equivalence or restored-snapshot qualification.
+`runtime-exchange.py` exercised a prepared ARM64 AWS root with packaged Nix/worker.
+The gateway used real PostgreSQL, authenticated Unix IPC, TLS/WebSocket and isolated
+canonical stores; provider HTTP was simulated. This was not OpenSSH ingress, live
+AWS, OCI-builder equivalence or restored-snapshot qualification.
 
 ## Prerequisites
 
-- Native ARM64 Linux, subordinate user/group mappings covering image build users, private mount/PID namespaces and overlayfs.
-- Prepared root matching `deploy/microvm/Dockerfile`, including standard device mount points and `/dev/ptmx -> pts/ptmx`.
-- Built `microvm-aws-context` with the repository test certificate, available unchanged worker/Nix closure and packaged Bash.
-- Compiled `microvm_build` integration test and check-only daemon with the loopback provider seam. Never install that daemon into the image.
-- Gateway command with the realized development environment, working directory matching the compiled test source, and `TELCHAR_TEST_DAEMON_BIN` set. The command runs as namespace UID1000/GID100 and must preserve the harness's `MICROVM_*` environment variables.
+- Native ARM64 Linux, subordinate mappings covering image build users, private
+  mount/PID namespaces and overlayfs.
+- Prepared root matching `deploy/microvm/Dockerfile`, standard device mount points
+  and `/dev/ptmx -> pts/ptmx`.
+- Built `microvm-aws-context` with repository test certificate, unchanged worker/Nix
+  closure and packaged Bash.
+- Compiled `microvm_build` test and check-only daemon with loopback provider seam.
+  The daemon was never to be installed into the image.
+- Gateway command using the realized development environment, with working directory
+  matching compiled source and `TELCHAR_TEST_DAEMON_BIN` set. It ran as namespace
+  UID 1000/GID 100, preserving harness `MICROVM_*` variables.
 
-Run only inside a disposable private mount/PID namespace with mapped build users. The harness mounts filesystems at paths inside the supplied root. It preserves its evidence directory and overlay writes; it does not delete the prepared root. Worker store, database, temporary files and binding state are isolated per invocation. Gateway fixture separately isolates its store.
-
-Within the recorded, verified resource envelope (8GiB memory, no swap,256tasks,200%CPU, `CARGO_BUILD_JOBS=1`, `PYTHONDONTWRITEBYTECODE=1`):
+The harness required a disposable private mount/PID namespace with mapped build users.
+It mounted inside the supplied root, preserved evidence/overlay writes and did not
+remove that root. Worker store/database/temp/binding and gateway store were isolated.
+The recorded resource envelope was 8 GiB memory, no swap, 256 tasks, 200% CPU,
+`CARGO_BUILD_JOBS=1`, `PYTHONDONTWRITEBYTECODE=1`:
 
 ```sh
 python3 tests/microvm/runtime-exchange.py \
@@ -26,10 +38,30 @@ python3 tests/microvm/runtime-exchange.py \
   bash "$GATEWAY_COMMAND"
 ```
 
-The script must be executable: the Rust fixture invokes it with a binding-file argument to bridge the generated provider payload into the runtime run hook. Port8080 must be free within the test network namespace.
+The script needed executable permission: the Rust fixture invoked it with a binding
+file to bridge provider payload into `/run`. Port 8080 had to be free in the test
+network namespace.
 
-Success requires the worker to request the fixture input and emit its sandbox-builder execution marker, then return the exact expected content through gateway validation/registration. The builder asserts nonroot execution and absence of protected binding/runtime paths. Existing daemon assertions require durable successful MicroVM identity, consumed callback session, detached request, retained provider reservation, replay rejection and clean shutdown. The harness additionally requires successful runtime status and empty captured gateway/runtime error streams.
+Success required an input request, sandbox-builder marker and exact content through
+gateway validation/registration. The builder asserted nonroot execution and absence
+of protected binding/runtime paths. Daemon assertions covered durable successful
+MicroVM identity, consumed session, detached request, retained reservation, replay
+rejection and clean shutdown. The harness required successful runtime status and
+empty captured gateway/runtime error streams.
 
-Use `--compiler "$PACKAGED_GCC/bin/gcc"` to compile and link a generated C program with512functions, execute it, validate its arithmetic result and return the expected text through stock Nix. The compiler package is an explicit derivation dependency; its closure must be available in the gateway prerequisite store. This is a bounded compiler workload, not a general project build benchmark. Nonroot and protected-path assertions remain enabled. Compiler-mode fixture limits are320MiB per NAR,512MiB total,64paths and64KiB metadata, provisioned for the retained GCC15.2 closure (27paths,387914600NARbytes, largest259200608bytes). These are transfer budgets, not observed resource measurements. Execution/readiness deadlines remain unchanged; an over-budget workload fails rather than relaxing production policy.
+`--compiler "$PACKAGED_GCC/bin/gcc"` added a generated 512-function C program,
+compile/link/execute, arithmetic validation and expected text returned through stock
+Nix. GCC was an explicit derivation dependency with closure available in the gateway
+prerequisite store. This was a bounded workload, not a general project benchmark;
+nonroot/protected-path checks remained enabled.
 
-Runtime-mode fixture limits without a compiler are64MiB per NAR and128MiB total for the packaged Bash closure; default shell-fixture limits remain1MiB/2MiB. Missing prerequisites or policy failures must not be addressed by disabling production sandboxing.
+| Mode | Per-NAR budget | Total budget | Other bounds |
+| --- | ---: | ---: | --- |
+| Compiler | 320 MiB | 512 MiB | 64 paths, 64 KiB metadata |
+| Runtime without compiler (Bash) | 64 MiB | 128 MiB | |
+| Default shell fixture | 1 MiB | 2 MiB | |
+
+Compiler budgets accommodated the retained GCC 15.2 closure: 27 paths, 387,914,600
+NAR bytes, largest 259,200,608 bytes. These were transfer budgets, not resource
+measurements. Readiness/execution deadlines were unchanged. Missing prerequisites
+or excess budgets failed the test; disabling production sandboxing was not a remedy.

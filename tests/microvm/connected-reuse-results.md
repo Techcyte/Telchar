@@ -3,10 +3,10 @@
 > Historical evidence for retired MicroVM support. Commands and source paths
 > below describe that qualification revision, not current executable interfaces.
 
-Command and measurement definitions: [connected-reuse.md](connected-reuse.md).
-Default workload: 32 MiB kernel-random shared input, three fresh-worker cold jobs,
-one excluded seed followed by three persistent-worker warm jobs. Each job hashes
-all input bytes and returns a different verified output identity/content.
+Command and definitions: [connected-reuse.md](connected-reuse.md). Workload: 32 MiB
+kernel-random shared input, three fresh-worker cold jobs, one excluded seed, then
+three persistent-worker warm jobs. Each hashed all bytes and returned a distinct
+verified output. The harness was later removed in `d526a1d4464a`.
 
 Recorded invocation:
 
@@ -33,12 +33,11 @@ Logs remain outside the repository at
 | Input NAR payload | 46,884,656 bytes each | 0 bytes each |
 | Output NAR payload | 192 bytes each | 192 bytes each |
 
-Median local cold/warm ratio: **20.444x**. Shared-input transfer is the dominant
-measured cold cost (~90% of job/reset wall time), and reuse removes it. The coarse
-remaining phases do not identify capacity scans or daemon startup as dominant.
-No additional production optimization is justified by this evidence; none was made.
-Further transfer profiling could distinguish export/framing/TLS/backpressure costs,
-but these measurements alone do not authorize a transport or isolation redesign.
+Median local cold/warm ratio: **20.444x**. Input transfer dominated cold cost
+(~90% of job/reset wall time); reuse removed it. Coarse phases did not identify
+scans or daemon startup as dominant. No production optimization was made in this
+measurement run. [Later profiling](cold-transfer-profile.md) separated transfer costs
+and records a subsequent bounded optimization; it is a different experiment.
 
 Three samples cannot establish p95/p99 or production performance. The provider and
 TLS-termination relay are local simulations, host caches were not flushed, and cold

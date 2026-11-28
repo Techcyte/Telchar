@@ -1,8 +1,6 @@
 # OTLP metrics
 
-Telchar exports metrics only through OTLP. Both OTLP/gRPC and OTLP/HTTP with protobuf encoding are supported. Telchar does not expose a Prometheus endpoint or implement a non-OTLP metrics transport.
-
-Select transport with standard OpenTelemetry environment variables:
+Telchar exports metrics through OTLP/gRPC or OTLP/HTTP protobuf, not a Prometheus endpoint. Select transport with OpenTelemetry environment variables:
 
 ```bash
 # Default
@@ -14,15 +12,13 @@ OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
 ```
 
-For OTLP/HTTP, Telchar appends the standard `/v1/traces`, `/v1/logs`, and `/v1/metrics` paths to the configured base endpoint. If no endpoint is configured, the transport defaults are `http://127.0.0.1:4317` for gRPC and `http://127.0.0.1:4318` for HTTP. Unsupported protocol values fail startup.
+HTTP appends `/v1/traces`, `/v1/logs`, and `/v1/metrics` to the base endpoint. Without an endpoint, gRPC uses `http://127.0.0.1:4317` and HTTP uses `http://127.0.0.1:4318`. Unsupported protocols fail startup.
 
-Duration histograms with unit `s` use explicit boundaries from 10 microseconds
-through two hours, including submillisecond and subsecond buckets. Values above
-two hours fall in the overflow bucket. Percentiles remain bucket estimates;
-individual traces provide timing detail. Byte/count histograms keep their own
-SDK aggregation defaults.
+Duration histograms (`s`) have explicit buckets from 10 microseconds to two hours,
+including submillisecond/subsecond boundaries, then overflow. Percentiles are bucket
+estimates; use traces for individual timings. Byte/count histograms use SDK defaults.
 
-Metric attributes must have bounded cardinality. Allowed dimensions describe configured or enumerated behavior, such as backend name and kind, operation, outcome, failure class, transfer direction, cache result, build mode, and fixed-output presence. Metrics must never contain requester identity, quota subject, request ID, trace ID, derivation or store path, shared-build key, execution ID, allocation ID, credential identity, endpoint, namespace, or arbitrary error text.
+Attributes are bounded: configured backend name/kind, operation, outcome, failure class, direction, cache result, build mode, and fixed-output presence. Never label requester/quota identity, request/trace IDs, derivation/store paths, shared-build keys, execution/allocation IDs, credentials, endpoints, namespaces, or arbitrary errors.
 
 ## Terminology
 
@@ -34,7 +30,7 @@ Metric attributes must have bounded cardinality. Allowed dimensions describe con
 - **In flight**: a process-local shared build whose leader has not yet published a terminal result.
 - **Queue admission**: permission for a durable leader to proceed under its quota subject's active-build limit.
 - **Backend**: one independently named local, static SSH, or Nomad execution target.
-- **Permit**: one configured unit of concurrent execution capacity on a backend. A backend with `maximum_concurrent_builds = 4` exposes four permits. Waiting for a permit means the build is admitted but backend execution capacity is saturated.
+- **Permit**: one backend execution slot. `maximum_concurrent_builds = 4` gives four permits. Permit wait means admitted work lacks backend capacity.
 - **Selection**: choosing the exact compatible backend identity that is then persisted and used for permit acquisition and execution.
 - **Transfer**: one bounded NAR movement between gateway store and execution environment.
 - **Recovery monitor**: process-local observation of durable work adopted after startup.
@@ -72,7 +68,7 @@ Metric attributes must have bounded cardinality. Allowed dimensions describe con
 | `telchar.shared_build.live_log.truncations` | counter | `{truncation}` | Attached-session log queues that dropped one or more oldest chunks while accepting a callback chunk. |
 | `telchar.shared_build.live_log.dropped_bytes` | counter | `By` | Log bytes dropped from or rejected by bounded attached-session queues. |
 
-Queue depth and wait duration are primary subject-admission autoscaling and overload signals. `in_flight` and `waiting_followers` are authoritative process-local coalescing gauges. Live-log truncation counters expose slow attached clients without labeling their identity or build. Shared-build metrics have no requester, quota subject, derivation, path, request, or trace attributes.
+Use queue depth/wait for subject-admission pressure and `in_flight`/`waiting_followers` for process-local coalescing. Truncation counters show slow readers without client/build labels. Shared-build metrics carry no requester, quota subject, derivation, path, request, or trace attributes.
 
 ## Backends
 
@@ -90,7 +86,7 @@ Queue depth and wait duration are primary subject-admission autoscaling and over
 | `telchar.static_ssh.health.checks` | counter | `{check}` | SSH and Nix readiness checks by ready or unavailable outcome. |
 | `telchar.static_ssh.health.check.duration` | histogram | `s` | Complete readiness-check duration by outcome. |
 
-Backend attributes are `backend.name`, `backend.kind`, and bounded `outcome` or `failure_class`. Configured backend names are operator-bounded. Permit utilization and wait duration are primary backend autoscaling signals. A selection failure with `failure_class=no_compatible_backend` distinguishes missing compatible capacity from saturation; `backend_unavailable` means compatible static SSH capacity exists in configuration but is not currently ready. Static SSH health gauges intentionally have no host labels and therefore retain bounded cardinality.
+Attributes are operator-bounded `backend.name`, `backend.kind`, and bounded `outcome`/`failure_class`. Use permit utilization/wait for capacity pressure. `failure_class=no_compatible_backend` means missing compatible capacity, not saturation; `backend_unavailable` means configured compatible SSH capacity is not ready. SSH health gauges have no host labels.
 
 ## Allocation worker
 
@@ -98,11 +94,11 @@ Backend attributes are `backend.name`, `backend.kind`, and bounded `outcome` or 
 | --- | --- | --- | --- |
 | `telchar.worker.phase.duration` | histogram | `s` | Completed worker phase duration, including failed phases. |
 
-The `telchar-nomad-worker` service records `phase` (`configuration`, `manifest`,
+`telchar-nomad-worker` records `phase` (`configuration`, `manifest`,
 `resolve-inputs`, `import-inputs`, `build`, `return-outputs`, `report-failure`) and
-`outcome` (`success`, `failure`). Worker phases are local operation boundaries;
-a successful build phase means its daemon call completed, not that the derivation
-necessarily built successfully. No metric attributes identify individual builds.
+`outcome` (`success`, `failure`). Phase success means the operation returned normally;
+a successful daemon call need not mean a successful derivation. No attributes
+identify individual builds.
 
 ## Configuration reload
 
@@ -144,23 +140,21 @@ Cache policy, substituter names, URLs, keys, and credentials are never attribute
 | `telchar.build.phase.duration` | histogram | `s` | Gateway phase duration by bounded `phase` and outcome. |
 | `telchar.build.cached_output.phase.duration` | histogram | `s` | Cached-output lookup, validity, retention, integrity, request and lease work by phase/outcome. |
 
-Store operations include `connect` (Unix socket connection), `handshake` (Nix
-protocol negotiation), `is_valid_path`, `query_valid_paths`, `query_path_info`,
-`query_missing`, `ensure_path`, `set_options`, `build_derivation`, and
-`build_paths_with_results`. `nar_from_path` and `add_to_store_nar` include streaming
-I/O and downstream/upstream backpressure. `stage_nar` includes reading, parsing,
-hashing and writing the staging file; `promote_nar` is the promotion backend call;
-`verify_registration` queries authoritative metadata. These boundaries can nest.
-A successful daemon call does not imply a successful derivation result.
+Operations include `connect` (Unix socket), `handshake` (protocol negotiation),
+`is_valid_path`, `query_valid_paths`, `query_path_info`, `query_missing`, `ensure_path`,
+`set_options`, `build_derivation`, and `build_paths_with_results`. `nar_from_path`
+and `add_to_store_nar` include streaming I/O and backpressure. `stage_nar` covers
+reading, parsing, hashing, and staging writes; `promote_nar` calls the promotion
+backend; `verify_registration` queries authoritative metadata. Boundaries can nest.
+Daemon-call success does not imply derivation success.
 
-Database `checkout` measures each pool acquisition attempt, including waiting for
-a new connection. Request-scoped acquisition may retry in bounded slices; sum
-attempt durations to investigate contention, not just individual percentiles.
-`validation` measures connection validation separately. Query methods are bounded
-names (`query`, `query_one`, `query_opt`, `execute`, `batch_execute`, `simple_query`),
-never SQL, query parameters or connection strings. Validation uses `simple_query`,
-so those durations nest. Lifecycle timing includes pool and query costs and has
-no outcome label: scope exit alone does not establish transaction success.
+Database `checkout` measures each pool acquisition attempt, including connection
+establishment waits. Request acquisition can retry in bounded slices; inspect summed
+attempt durations as well as percentiles. `validation` separately measures connection
+validation and nests `simple_query`. Query labels are only `query`, `query_one`,
+`query_opt`, `execute`, `batch_execute`, and `simple_query`, never SQL, parameters,
+or connection strings. Lifecycle timing includes pool/query costs without an
+outcome label: scope exit does not prove transaction success.
 
 Store operation spans are available at `info`; database query spans require
 `debug` to avoid default per-query trace volume. Metrics do not require verbose
@@ -190,44 +184,37 @@ logging. Gateway `server.phase` spans accompany phase duration metrics.
 | `telchar.nomad.callback.connections` | gauge | `{connection}` | Active callback connections. |
 | `telchar.nomad.callback.outcomes` | counter | `{connection}` | Callback connection terminal outcomes. |
 
-Transfer attributes are bounded enums: `direction`, `purpose`, `transport`, and optional `failure_class`. Instrumented transports are gateway-store worker protocol, static SSH worker protocol, and Nomad callback transfer. Object bytes are recorded only when the exact NAR size is known and transfer succeeds.
+Transfer labels are bounded `direction`, `purpose`, `transport`, and optional `failure_class`. Transports cover gateway-store protocol, SSH protocol, and Nomad callbacks. Object bytes count only successful transfers with known exact NAR sizes.
 
-Recovery attributes are bounded `operation`, `outcome`, and optional `failure_class`. Startup outcomes count durable builds reconciled as succeeded, failed, or still monitoring. Monitor demand is balanced across terminal completion, monitor failure, and daemon shutdown.
+Recovery labels are bounded `operation`, `outcome`, and optional `failure_class`. Startup counts durable builds reconciled as succeeded, failed, or monitoring. Monitor demand balances terminal completion, monitor failure, and shutdown.
 
 Nomad submission attributes are `backend.name`, `resource.profile`, bounded integer `nomad.priority`, and `outcome`. Pending and placement instruments carry `backend.name`; execution instruments carry `backend.name` and `outcome`.
 
-Nomad pending demand, placement duration, backend permit utilization, and backend permit wait are intended for external autoscalers. Telchar exports demand and observed service behavior; it does not choose scaling policy.
+External autoscalers can use pending demand, placement duration, permit utilization, and permit wait. Telchar supplies signals, not scaling policy.
 
-`telchar.worker.input.validated_bytes` is a byte counter with only
-`outcome=validated`. Shared worker input transfer records each requested NAR size
-after Nix accepts the import and the transfer reader confirms completion.
-Already-present inputs and failed or incomplete imports do not contribute.
+`telchar.worker.input.validated_bytes` counts requested NAR bytes with only
+`outcome=validated`, after Nix accepts import and the reader confirms completion.
+It excludes already-present inputs and failed/incomplete imports.
 
-`telchar.worker.output.accepted_bytes` is a byte counter with only
-`outcome=accepted`. Shared worker output transfer records each NAR size only
-after receiving a matching accepted gateway receipt. Rejected, incomplete, or
-unacknowledged transfers do not contribute. Receipt acceptance is not itself the
-durable terminal build result.
+`telchar.worker.output.accepted_bytes` counts NAR bytes with only `outcome=accepted`,
+after a matching gateway receipt. It excludes rejected, incomplete, and unacknowledged
+transfers. Receipt acceptance is not the durable terminal build result.
 
 ## Streaming I/O attribution
 
-`telchar.transfer.io.duration` is a histogram in seconds;
-`telchar.transfer.io.calls` and `telchar.transfer.io.bytes` are counters. All use
-only `side` (`source` or `destination`) and `outcome` (`success` or `failure`). Each stream emits one
-summary at scope exit, not one span or metric update per buffer. Bytes include
-successfully processed partial data even if a later I/O call fails; these are
-**not** the completed-object byte counters above. Outcome describes observed I/O
-errors, not validated transfer or build success. Flush time and calls are included
-in destination measurements.
+`telchar.transfer.io.duration` is a seconds histogram; `telchar.transfer.io.calls`
+and `telchar.transfer.io.bytes` are counters. Labels are only `side` (`source`,
+`destination`) and `outcome` (`success`, `failure`). Each stream emits one scope-exit
+summary, not per-buffer updates. Bytes include partial data preceding failure,
+**not** just completed objects. Outcome describes I/O errors, not validated transfer
+or build success. Destination measurements include flush time/calls.
 
-Gateway/worker store import measures time inside its source reader; store export
-measures time inside its destination writer. Static SSH staging uses the same
-boundaries, and frontend NAR responses measure client writes. Source time may
-include network receive, decoding or file reads. Destination time may include
-network send, file writes or slow-consumer backpressure. Neither is pure network
-latency or CPU time. Stream summaries overlap enclosing RPC and transfer duration;
-do not add them to build wall time or subtract concurrent percentiles. Trace debug
-summaries retain local correlation without labels identifying individual builds.
+Gateway/worker import measures source-reader time; export measures destination-writer
+time. SSH staging uses the same boundaries; frontend NAR responses measure client
+writes. Source time includes receive, decoding, or file reads; destination time
+includes send, file writes, or backpressure. Neither is pure network/CPU time.
+Summaries overlap RPC/transfer duration: do not add them to build time or subtract
+concurrent percentiles. Debug summaries retain local correlation without build labels.
 
 ## Interpretation
 
@@ -243,35 +230,30 @@ Useful service-level views include:
 - Nomad pending demand and placement latency;
 - fixed-output versus input-addressed validation outcomes.
 
-Counters and histograms are monotonic within a process lifetime. Gauges generally report current process state. Shared-build queue depth, running builds, and collecting builds are initialized from PostgreSQL after startup recovery and follow committed durable state transitions. Backend limits and session limits are established during composition; active session, permit, Nomad, and callback gauges change as the running process performs those operations.
+Counter totals and histogram counts accumulate within a process lifetime; gauges generally show current process state. Queue/running/collecting gauges start from PostgreSQL after recovery and follow committed transitions. Backend/session limits are set at composition; active session, permit, Nomad, and callback gauges track runtime operations.
 
 ## Stress-test workflow
 
-Configure a reachable OTLP collector for gateway and allocation workers before
-sending load. Nomad task rendering propagates gateway OTLP endpoint/protocol;
-`127.0.0.1` therefore means each allocation's own network namespace, not the
-gateway. Use operator-owned collectors/routes reachable from both, or configure
-the worker launcher appropriately. Gateway metrics alone do not prove workers
-successfully exported. Verify both `service.name=telchar` and
-`service.name=telchar-nomad-worker` and inspect one connected trace first.
+Before sending load, configure a collector reachable from gateway and workers.
+Generated Nomad tasks inherit the gateway's OTLP endpoint/protocol unless worker
+environment overrides them; `127.0.0.1` means the allocation, not the gateway.
+Verify exports from both `service.name=telchar` and
+`service.name=telchar-nomad-worker` and inspect a connected trace.
 
-Start with `RUST_LOG=info`; enable database `debug` selectively for short diagnostic
-windows, such as `RUST_LOG=info,telchar::persistence=debug`. For application trace
-logging use `RUST_LOG=info,telchar=trace`, not global `trace`: HTTP/2 and OTLP
-transport diagnostics can themselves flood the bounded export queues and displace
-application events. Store RPC and worker operation spans are available at info. Export
-queues are bounded and best-effort: unavailable or overloaded collectors can lose
-telemetry. An incomplete trace is not evidence that a phase did not execute.
-Monitor collector receive/export/drop counts and host CPU, memory, disk latency,
-network bandwidth and PostgreSQL activity alongside Telchar. Telchar cannot
-attribute kernel, compiler or remote Nix internals that it does not instrument.
+Start with `RUST_LOG=info`. Briefly enable database debug with
+`RUST_LOG=info,telchar::persistence=debug` or application trace with
+`RUST_LOG=info,telchar=trace`. Avoid global `trace`: HTTP/2/OTLP diagnostics can
+flood export queues. Store RPC and worker operation spans are available at info.
+Queues are bounded and best-effort; collector failures can lose events. Missing
+spans do not prove a phase never ran. Monitor collector receive/export/drop counts,
+host CPU, memory, disk latency, bandwidth, and PostgreSQL alongside Telchar, which
+does not instrument kernel, compiler, or remote Nix internals.
 
-Increase CI concurrency in steps and retain offered load, completed builds/sec,
-error rate and request p50/p95/p99 for each interval. Separate unique builds from
-coalescing/reuse workloads; distinguish cold inputs/outputs from warm stores.
-Change one dimension at a time (concurrency, input size, output size, backend
-capacity), allowing intervals long enough for long builds to complete. Compare
-observations with identical telemetry settings; tracing itself has overhead.
+Increase CI concurrency in steps; record offered load, builds/sec, errors, and
+request p50/p95/p99 per interval. Separate unique builds from coalescing/reuse and
+cold inputs/outputs from warm stores. Change one dimension at a time (concurrency,
+input/output size, backend capacity), allowing long builds to finish. Keep telemetry
+settings identical: tracing adds overhead.
 
 | Symptom | Corroborating signal / next boundary |
 | --- | --- |
@@ -285,23 +267,18 @@ observations with identical telemetry settings; tracing itself has overhead.
 | Staging grows while network throughput stays low | Parsing/hash/local staging I/O candidate; confirm host CPU/disk rather than calling it network time. |
 | Backend execution stable, request latency grows | Input/load/admission, result validation/retention, durable completion or response path. |
 
-Compute throughput from completed byte-counter rates and use object sizes and
-concurrency as context. Stream partial-byte counters answer a different question;
-never combine them with completed bytes. Do not subtract p99 values from different
-histograms or sum nested phase durations to invent an unexplained residual.
-For one build, inspect actual parent/child span intervals and concurrent overlap.
-SSH spans measure gateway-visible boundaries only, not a distributed trace inside
-the remote Nix daemon. Stock client work before Telchar ingress is outside this
-trace and must be measured in CI if total job latency matters.
+Compute throughput from completed-byte rates with size/concurrency context, never
+mixed with partial-byte counters. Do not subtract unrelated p99s or sum nested
+phases. Inspect one build's parent/child intervals and overlap. SSH spans show only
+gateway-visible boundaries, not remote Nix internals. Measure stock-client work
+before ingress separately in CI for total job latency.
 
 ## Connected build traces
 
-The gateway's `backend.execution` context parents the real Nomad
-`worker.execution`. Each worker exports real child
-phase spans (`worker.phase`, bounded `phase` and
-`outcome` attributes) as well as the duration histograms above. Configuration
-before the Nomad carrier is parsed remains a local startup trace. Nomad's
-manifest phase parents the authenticated gateway `nomad.callback.execution`
-round trip; gateway input export, build-and-collect and output collection have
-separate spans. Do not infer cross-host ordering from wall-clock timestamps.
+Gateway `backend.execution` parents Nomad `worker.execution`, with child
+`worker.phase` spans (`phase`, `outcome`) and duration histograms. Configuration
+before carrier parsing stays in a local startup trace. The manifest phase parents
+the authenticated gateway `nomad.callback.execution` round trip; input export,
+build-and-collect, and output collection have separate spans. Wall-clock timestamps
+do not establish cross-host ordering.
 
