@@ -553,6 +553,107 @@ fn failed_direct_store_request_answers_before_background_completion() {
 }
 
 #[test]
+fn disconnected_failed_graph_obeys_continuation_policy() {
+    for continuation in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let started = root.path().join("started");
+        let release = root.path().join("release");
+        let expression = format!(
+            r#"let
+          failed = derivation {{ name = "disconnected-failure-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; exit 7" ]; }};
+          unrelated = derivation {{ name = "disconnected-unrelated-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
+        in [ failed unrelated ]"#,
+            started.display(),
+            release.display()
+        );
+        let instantiated = Command::new("nix-instantiate")
+            .args(["--store", "local", "--expr", &expression])
+            .output()
+            .unwrap();
+        assert!(instantiated.status.success(), "{instantiated:?}");
+        let targets = String::from_utf8(instantiated.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let config = root.path().join("config.toml");
+        fs::write(&config, format!("direct_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
+        let mut fixture = FrontendFixture::spawn_multi_with_store(
+            "unix:///nix/var/nix/daemon-socket/socket",
+            [("TELCHAR_CONFIG", config.display().to_string())],
+        );
+        let mut input = fixture.frontend.stdin.take().unwrap();
+        let mut output = fixture.frontend.stdout.take().unwrap();
+        complete_handshake(&mut input, &mut output);
+        write_integer(&mut input, 46);
+        write_integer(&mut input, 2);
+        for target in &targets {
+            write_string(&mut input, format!("{target}!out").as_bytes());
+        }
+        write_integer(&mut input, 0);
+        input.flush().unwrap();
+        wait_for_file_for(
+            &started,
+            Duration::from_secs(10),
+            "failed build did not start",
+        );
+        fixture.frontend.kill().unwrap();
+        fixture.frontend.wait().unwrap();
+        drop(input);
+        drop(output);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = fs::read_to_string(fixture.root.join("daemon.stderr")).unwrap();
+            if log.contains("worker.build_derivation.requester_detached") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{log}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::write(&release, b"release").unwrap();
+        wait_for_path_state_for(
+            fixture.database.url(),
+            &targets[0],
+            telchar::persistence::SharedBuildState::Failed,
+            Duration::from_secs(10),
+        );
+        if continuation {
+            wait_for_path_state_for(
+                fixture.database.url(),
+                &targets[1],
+                telchar::persistence::SharedBuildState::Succeeded,
+                Duration::from_secs(10),
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let open: i64 = fixture
+                .database
+                .connect()
+                .query_one(
+                    "SELECT count(*) FROM protocol_sessions WHERE state = 'open'",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            if open == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "detached session did not close");
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !continuation {
+            assert!(
+                telchar::persistence::read_shared_build(fixture.database.url(), &targets[1])
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        fixture.finish();
+    }
+}
+
+#[test]
 fn combined_graph_limit_rejects_before_admission() {
     let expression = r#"let make = name: derivation { inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf done > $out" ]; }; in [ (make "request-limit-first") (make "request-limit-second") ]"#;
     let instantiated = Command::new("nix-instantiate")
