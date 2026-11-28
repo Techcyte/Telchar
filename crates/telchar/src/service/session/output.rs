@@ -18,6 +18,11 @@ impl SessionOutput {
         }
     }
 
+    pub(super) fn close(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
+
     pub(super) fn log(&mut self, chunk: &[u8]) -> io::Result<()> {
         self.drain_available()?;
         if self.offset != self.pending.len() {
