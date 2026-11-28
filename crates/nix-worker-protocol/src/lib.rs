@@ -50,6 +50,7 @@ pub use requests::*;
 pub struct WorkerReader<R> {
     input: R,
     budget: SessionAllocationBudget,
+    keep_going: bool,
 }
 
 impl<R: WorkerInput> WorkerReader<R> {
@@ -57,7 +58,12 @@ impl<R: WorkerInput> WorkerReader<R> {
         Self {
             input,
             budget: SessionAllocationBudget::new(limits),
+            keep_going: false,
         }
+    }
+
+    pub fn keep_going(&self) -> bool {
+        self.keep_going
     }
 
     pub fn retained_metadata_bytes(&self) -> usize {
@@ -322,7 +328,7 @@ impl<R: WorkerInput> WorkerReader<R> {
     }
 
     pub fn complete_query_missing(&mut self) -> io::Result<QueryMissingRequest> {
-        let request = self.read_derived_paths()?;
+        let request = self.read_derived_paths(true)?;
         if self.input.has_unread_message_data() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -333,7 +339,7 @@ impl<R: WorkerInput> WorkerReader<R> {
         Ok(request)
     }
 
-    fn read_derived_paths(&mut self) -> io::Result<QueryMissingRequest> {
+    fn read_derived_paths(&mut self, unique: bool) -> io::Result<QueryMissingRequest> {
         let count_value = self.read_integer()?;
         let count = usize::try_from(count_value).map_err(|_| {
             io::Error::new(
@@ -367,7 +373,7 @@ impl<R: WorkerInput> WorkerReader<R> {
             targets.push(target);
             value_charges.push(charge);
         }
-        {
+        if unique {
             let _membership_charge = self
                 .budget
                 .charge(count * std::mem::size_of::<&[u8]>())
@@ -391,7 +397,7 @@ impl<R: WorkerInput> WorkerReader<R> {
     pub fn complete_build_paths_with_results(
         &mut self,
     ) -> io::Result<BuildPathsWithResultsRequest> {
-        let missing = self.read_derived_paths()?;
+        let missing = self.read_derived_paths(false)?;
         let build_mode = self.read_integer()?;
         if build_mode > 2 {
             return Err(io::Error::new(
@@ -617,7 +623,9 @@ impl<R: WorkerInput> WorkerReader<R> {
     pub fn complete_set_options(&mut self) -> io::Result<()> {
         let span = tracing::info_span!("worker.set_options");
         let _entered = span.enter();
-        for _ in 0..12 {
+        self.read_integer()?;
+        let keep_going = self.read_integer()? != 0;
+        for _ in 0..10 {
             self.read_integer()?;
         }
 
@@ -637,6 +645,7 @@ impl<R: WorkerInput> WorkerReader<R> {
             self.discard_byte_string(16_384)?;
         }
         self.input.complete_message();
+        self.keep_going = keep_going;
         Ok(())
     }
 
@@ -1237,6 +1246,52 @@ pub fn write_build_failure_response(
         write_worker_byte_string_to(output, target)?;
     }
     write_build_result(output, version, status, message.as_bytes(), &[])?;
+    output.flush()
+}
+
+pub struct BuildPathResult<'a> {
+    pub target: &'a [u8],
+    pub status: u64,
+    pub message: &'a str,
+}
+
+pub fn write_build_paths_with_results_response<'a>(
+    output: &mut impl Write,
+    version: WorkerVersion,
+    results: impl IntoIterator<Item = BuildPathResult<'a>>,
+) -> io::Result<()> {
+    let results = results
+        .into_iter()
+        .take(MAXIMUM_QUERY_VALID_PATHS + 1)
+        .collect::<Vec<_>>();
+    if results.len() > MAXIMUM_QUERY_VALID_PATHS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many BuildPathsWithResults results",
+        ));
+    }
+    for result in &results {
+        validate_derived_path(result.target)?;
+        if matches!(result.status, 0..=2) {
+            if !result.message.is_empty() {
+                return Err(protocol_output_error());
+            }
+        } else {
+            validate_build_failure(result.status, result.message)?;
+        }
+    }
+    write_worker_integer_to(output, STDERR_LAST)?;
+    write_worker_integer_to(output, results.len() as u64)?;
+    for result in results {
+        write_worker_byte_string_to(output, result.target)?;
+        write_build_result(
+            output,
+            version,
+            result.status,
+            result.message.as_bytes(),
+            &[],
+        )?;
+    }
     output.flush()
 }
 
