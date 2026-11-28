@@ -107,8 +107,15 @@ fn several_stored_targets_share_one_execution() {
 
 #[test]
 fn multiple_target_failures_obey_connection_keep_going() {
-    for (operation, keep_going) in [(46, false), (46, true), (9, false), (9, true)] {
-        let name = format!("{operation}-{keep_going}");
+    for (operation, keep_going, dependency_failure) in [
+        (46, false, false),
+        (46, true, false),
+        (9, false, false),
+        (9, true, false),
+        (46, false, true),
+        (46, true, true),
+    ] {
+        let name = format!("{operation}-{keep_going}-{dependency_failure}");
         let expression = format!(
             r#"let
           failed = derivation {{ name = "multiple-failed-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
@@ -116,6 +123,14 @@ fn multiple_target_failures_obey_connection_keep_going() {
           unrelated = derivation {{ name = "multiple-unrelated-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
         in [ failed dependent unrelated ]"#
         );
+        let expression = if dependency_failure {
+            expression.replace(
+                "in [ failed dependent unrelated ]",
+                "in [ dependent unrelated ]",
+            )
+        } else {
+            expression
+        };
         let instantiated = Command::new("nix-instantiate")
             .args(["--store", "local", "--expr", &expression])
             .output()
@@ -140,7 +155,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
         input.flush().unwrap();
         assert_eq!(read_integer(&mut output), STDERR_LAST);
         write_integer(&mut input, operation);
-        write_integer(&mut input, 3);
+        write_integer(&mut input, targets.len() as u64);
         for target in &targets {
             write_string(&mut input, target.as_bytes());
         }
@@ -186,7 +201,14 @@ fn multiple_target_failures_obey_connection_keep_going() {
             assert_eq!(read_integer(&mut output), 0);
             assert_eq!(read_integer(&mut output), 0);
         } else {
-            let statuses = if keep_going { vec![3, 10, 0] } else { vec![3] };
+            // Serial execution cannot finish an independent goal ahead of a failed prerequisite.
+            let statuses = if dependency_failure {
+                if keep_going { vec![10, 0] } else { vec![10] }
+            } else if keep_going {
+                vec![3, 10, 0]
+            } else {
+                vec![3]
+            };
             assert_eq!(read_integer(&mut output), statuses.len() as u64);
             for (target, status) in targets.iter().zip(statuses) {
                 assert_eq!(read_string(&mut output), *target);
@@ -219,6 +241,57 @@ fn multiple_target_failures_obey_connection_keep_going() {
         assert_eq!(count, if keep_going { 2 } else { 1 });
         fixture.finish();
     }
+}
+
+#[test]
+fn combined_graph_limit_rejects_before_admission() {
+    let expression = r#"let make = name: derivation { inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf done > $out" ]; }; in [ (make "request-limit-first") (make "request-limit-second") ]"#;
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let targets = String::from_utf8(instantiated.stdout).unwrap();
+    let config = tempfile::NamedTempFile::new().unwrap();
+    fs::write(config.path(), "maximum_stored_build_nodes = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [("TELCHAR_CONFIG", config.path().display().to_string())],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 46);
+    write_integer(&mut input, 2);
+    for target in targets.lines() {
+        write_string(&mut input, format!("{target}!out").as_bytes());
+    }
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    assert_eq!(read_integer(&mut output), STDERR_ERROR);
+    assert_eq!(read_string(&mut output), "Error");
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_string(&mut output), "Error");
+    assert_eq!(
+        read_string(&mut output),
+        "invalid BuildPathsWithResults request"
+    );
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_integer(&mut output), 0);
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    assert_eq!(
+        fixture
+            .database
+            .connect()
+            .query_one("SELECT count(*) FROM build_requests", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    let stderr = fixture.finish();
+    assert!(stderr.contains("dependency-node-limit"), "{stderr}");
 }
 
 #[test]

@@ -1683,6 +1683,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 }
                 let target = request.targets()[0].clone();
                 let mut failed_outputs = std::collections::BTreeSet::new();
+                let mut stopped = false;
                 let mut builds = admitted.into_iter().peekable();
                 while let Some(admitted) = builds.next() {
                     let terminal = builds.peek().is_none();
@@ -1714,6 +1715,16 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         if let Some(audit) = dependency_audit.as_ref() {
                             audit.completed("failed", Vec::new());
                         }
+                        if stopped
+                            && request.targets().iter().any(|target| {
+                                target.split(|byte| *byte == b'!').next() == Some(path.as_slice())
+                            })
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if stopped {
                         continue;
                     }
                     let mut already_valid = false;
@@ -1759,10 +1770,19 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                 .insert(path, (if already_valid { 2 } else { 0 }, String::new()));
                         }
                         Err(failure) => {
-                            outcomes.insert(path, (failure.status, failure.message));
+                            outcomes.insert(path.clone(), (failure.status, failure.message));
                             failed_outputs.extend(output_paths);
-                            if !multiple || !reader.keep_going() {
+                            if !multiple {
                                 break;
+                            }
+                            if !reader.keep_going() {
+                                stopped = true;
+                                if request.targets().iter().any(|target| {
+                                    target.split(|byte| *byte == b'!').next()
+                                        == Some(path.as_slice())
+                                }) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1790,7 +1810,11 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     if let Some(audit) = build_audit.as_ref() {
                         audit.completed(
                             if failed { "failed" } else { "succeeded" },
-                            outcomes.iter().filter(|(_, (status, _))| *status < 3).map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect(),
+                            outcomes
+                                .iter()
+                                .filter(|(_, (status, _))| *status < 3)
+                                .map(|(path, _)| String::from_utf8_lossy(path).into_owned())
+                                .collect(),
                         );
                     }
                     if with_results {
