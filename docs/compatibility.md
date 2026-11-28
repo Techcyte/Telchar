@@ -37,7 +37,7 @@ Direct `ssh-ng` requests accept one `BuildPaths` or `BuildPathsWithResults` targ
 
 `operation_dispatch::validation::multiple_direct_store_targets_explain_daemon_offload_mode` checks that rejection and guidance, not multi-target support, macOS clients, or Lix 2.96.
 
-For a single target, Telchar loads dependencies first and runs missing prerequisites through normal admission, coalescing, routing, and recovery. It holds no parent execution slot while prerequisites run and does not ask the gateway daemon to execute the whole graph. Default loading limits are **4,096 distinct derivations visited**, depth 128, and 64 MiB of exported derivation text. Operators can configure all three; see [operations](operations.md). Only classic input-addressed and fixed-output derivations are supported.
+For a single target, Telchar loads dependencies first and runs missing prerequisites through normal admission, coalescing, routing, and recovery. It holds no parent execution slot while prerequisites run and does not ask the gateway daemon to execute the whole graph. Default loading limits are **4,096 distinct derivations visited**, depth 128, and 64 MiB of exported derivation text. Operators can configure all three; keep depth conservatively bounded to avoid recursive stack exhaustion. See [operations](operations.md#stores-and-retention). Only classic input-addressed and fixed-output derivations are supported.
 
 `nixos-direct-store-dependencies` uses separate x86 gateway/builder stores and ARM platform labels with x86 executables. It proves routing, not native ARM execution.
 

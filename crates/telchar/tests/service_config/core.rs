@@ -49,8 +49,17 @@ fn stored_build_limits_are_validated_and_require_restart() {
         fs::write(&path, format!("{field} = 0\n")).unwrap();
         assert!(load(&environment).is_err());
     }
-    fs::write(&path, "maximum_stored_build_depth = 129\n").unwrap();
-    assert!(load(&environment).is_err());
+    assert_eq!(default.stored_build_limits().maximum_depth(), 128);
+    for depth in [129, 4096, 1_000_000] {
+        fs::write(&path, format!("maximum_stored_build_depth = {depth}\n")).unwrap();
+        assert_eq!(
+            load(&environment)
+                .unwrap()
+                .stored_build_limits()
+                .maximum_depth(),
+            depth
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

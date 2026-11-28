@@ -22,10 +22,10 @@ pub struct StoredBuildLimits {
 
 impl StoredBuildLimits {
     pub fn new(maximum_nodes: usize, maximum_depth: usize, maximum_bytes: u64) -> io::Result<Self> {
-        if maximum_nodes == 0 || maximum_depth == 0 || maximum_depth > 128 || maximum_bytes == 0 {
+        if maximum_nodes == 0 || maximum_depth == 0 || maximum_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "stored build limits require positive nodes and bytes and depth between 1 and 128",
+                "stored build limits require positive nodes, depth, and bytes",
             ));
         }
         Ok(Self {
