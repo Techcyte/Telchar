@@ -1720,16 +1720,9 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 while let Some(admitted) = builds.next() {
                     let terminal = builds.peek().is_none();
                     let requested_system = admitted.system().as_bytes().to_vec();
-                    let dependency_audit = (multiple || !terminal)
-                        .then(|| {
-                            audit.map(|audit| {
-                                audit.build(vec![
-                                    String::from_utf8_lossy(admitted.derivation_path())
-                                        .into_owned(),
-                                ])
-                            })
-                        })
-                        .flatten();
+                    let dependency_audit = audit.map(|audit| {
+                        audit.build(vec![String::from_utf8_lossy(admitted.derivation_path()).into_owned()])
+                    });
                     let path = admitted.derivation_path().to_vec();
                     let output_paths = admitted
                         .expected_outputs()
@@ -1754,11 +1747,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         request_started,
                         request.build_mode(),
                         requested_system.as_slice(),
-                        if terminal && !multiple {
-                            build_audit.as_ref()
-                        } else {
-                            dependency_audit.as_ref()
-                        },
+                        dependency_audit.as_ref(),
                         Some(target.as_slice()),
                         with_results,
                         true,
@@ -1867,18 +1856,17 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                     }
                                     output.close()
                                 })();
-                                if let Err(error) = response {
-                                    if !continue_after_failure
+                                if let Err(error) = response
+                                    && (!continue_after_failure
                                         || !matches!(
                                             error.kind(),
                                             io::ErrorKind::BrokenPipe
                                                 | io::ErrorKind::ConnectionReset
                                                 | io::ErrorKind::ConnectionAborted
                                                 | io::ErrorKind::NotConnected
-                                        )
-                                    {
-                                        return Err(error);
-                                    }
+                                        ))
+                                {
+                                    return Err(error);
                                 }
                                 answered_early = true;
                                 request_detached.set(true);
@@ -1901,7 +1889,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     }
                 }
                 let failed = outcomes.values().any(|(status, _)| *status >= 3);
-                if multiple && let Some(audit) = build_audit.as_ref() {
+                if let Some(audit) = build_audit.as_ref() {
                     audit.completed(
                         if failed { "failed" } else { "succeeded" },
                         completed_outputs.into_iter().collect(),
