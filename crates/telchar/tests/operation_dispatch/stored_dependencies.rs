@@ -107,19 +107,35 @@ fn several_stored_targets_share_one_execution() {
 
 #[test]
 fn multiple_target_failures_obey_connection_keep_going() {
-    for (operation, options, dependency_failure) in [
-        (46, Some(false), false),
-        (46, Some(true), false),
-        (9, Some(false), false),
-        (9, Some(true), false),
-        (46, Some(false), true),
-        (46, Some(true), true),
-        (46, None, false),
-        (9, None, false),
+    for (
+        operation,
+        options,
+        dependency_failure,
+        default_keep_going,
+        continuation,
+        cancel_running,
+    ) in [
+        (46, Some(false), false, false, true, false),
+        (46, Some(true), false, false, true, false),
+        (9, Some(false), false, false, true, false),
+        (9, Some(true), false, false, true, false),
+        (46, Some(false), true, false, true, false),
+        (46, Some(true), true, false, true, false),
+        (46, None, false, false, true, false),
+        (9, None, false, false, true, false),
+        (46, None, false, false, false, false),
+        (46, None, false, false, true, true),
+        (46, None, false, true, false, false),
+        (46, Some(false), false, true, false, false),
+        (46, Some(true), false, false, false, false),
     ] {
-        let keep_going = options.unwrap_or(true);
+        let keep_going = options.unwrap_or(default_keep_going);
+        let continues = keep_going || (continuation && !cancel_running);
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        fs::write(&config, format!("direct_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
         let name = format!(
-            "{operation}-{}-{dependency_failure}",
+            "{operation}-{}-{dependency_failure}-{default_keep_going}-{continuation}-{cancel_running}",
             options
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "default".to_owned())
@@ -151,7 +167,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
             .collect::<Vec<_>>();
         let mut fixture = FrontendFixture::spawn_multi_with_store(
             "unix:///nix/var/nix/daemon-socket/socket",
-            [] as [(&str, String); 0],
+            [("TELCHAR_CONFIG", config.display().to_string())],
         );
         let mut input = fixture.frontend.stdin.take().unwrap();
         let mut output = fixture.frontend.stdout.take().unwrap();
@@ -233,12 +249,31 @@ fn multiple_target_failures_obey_connection_keep_going() {
                 }
             }
         }
-        write_integer(&mut input, 31);
-        write_integer(&mut input, 0);
-        write_integer(&mut input, 0);
-        input.flush().unwrap();
-        assert_eq!(read_integer(&mut output), STDERR_LAST);
-        assert_eq!(read_integer(&mut output), 0);
+        if keep_going {
+            write_integer(&mut input, 31);
+            write_integer(&mut input, 0);
+            write_integer(&mut input, 0);
+            input.flush().unwrap();
+            assert_eq!(read_integer(&mut output), STDERR_LAST);
+            assert_eq!(read_integer(&mut output), 0);
+        } else {
+            assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        }
+        let unrelated = targets.last().unwrap().split('!').next().unwrap();
+        if continues {
+            wait_for_path_state_for(
+                fixture.database.url(),
+                unrelated,
+                telchar::persistence::SharedBuildState::Succeeded,
+                Duration::from_secs(10),
+            );
+        } else {
+            assert!(
+                telchar::persistence::read_shared_build(fixture.database.url(), unrelated)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         drop(input);
         drop(output);
         assert!(fixture.frontend.wait().unwrap().success());
@@ -248,7 +283,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
             .query_one("SELECT count(*) FROM shared_build_attempts", &[])
             .unwrap()
             .get::<_, i64>(0);
-        assert_eq!(count, if keep_going { 2 } else { 1 });
+        assert_eq!(count, if continues { 2 } else { 1 });
         fixture.finish();
     }
 }
@@ -393,7 +428,7 @@ fn failed_direct_store_request_answers_before_background_completion() {
     let expression = format!(
         r#"let
       failed = derivation {{ name = "fail-fast-failed"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
-      unrelated = derivation {{ name = "fail-fast-unrelated"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "touch {}; while [ ! -e {} ]; do :; done; printf unrelated > $out" ]; }};
+      unrelated = derivation {{ name = "fail-fast-unrelated"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; printf unrelated > $out" ]; }};
     in [ failed unrelated ]"#,
         started.display(),
         release.display()
