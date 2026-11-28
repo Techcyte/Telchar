@@ -1713,6 +1713,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     }
                 }
                 let target = request.targets()[0].clone();
+                let mut first_failure = None;
+                let mut answered_early = false;
                 let mut failed_outputs = std::collections::BTreeSet::new();
                 let mut builds = admitted.into_iter().peekable();
                 while let Some(admitted) = builds.next() {
@@ -1795,71 +1797,96 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                 .insert(path, (if already_valid { 2 } else { 0 }, String::new()));
                         }
                         Err(failure) => {
+                            first_failure.get_or_insert_with(|| failure.clone());
                             outcomes.insert(path.clone(), (failure.status, failure.message));
                             failed_outputs.extend(output_paths);
-                            if !keep_going && !request_detached.get() {
-                                if !multiple {
-                                    let (status, message) = outcomes.get(&path).unwrap();
-                                    if with_results {
-                                        nix_worker_protocol::write_build_failure_response(
-                                            &mut output,
-                                            negotiated.version,
-                                            Some(target.as_slice()),
-                                            *status,
-                                            message,
-                                        )?;
-                                    } else {
-                                        nix_worker_protocol::write_worker_error(
-                                            &mut output,
-                                            message,
-                                        )?;
+                            if !keep_going && !answered_early {
+                                let response = (|| -> io::Result<()> {
+                                    if request_detached.get() {
+                                        return Ok(());
                                     }
-                                } else {
-                                    let mut response_outcomes = outcomes.clone();
-                                    let mut response_failed_outputs = failed_outputs.clone();
-                                    for pending in builds.clone().take(
-                                        if request.targets().iter().any(|target| {
-                                            target.split(|byte| *byte == b'!').next()
-                                                == Some(path.as_slice())
-                                        }) {
-                                            0
+                                    if !multiple {
+                                        let (status, message) = outcomes.get(&path).unwrap();
+                                        if with_results {
+                                            nix_worker_protocol::write_build_failure_response(
+                                                &mut output,
+                                                negotiated.version,
+                                                Some(target.as_slice()),
+                                                *status,
+                                                message,
+                                            )?;
                                         } else {
-                                            usize::MAX
-                                        },
-                                    ) {
-                                        if pending
-                                            .input_sources()
-                                            .iter()
-                                            .any(|path| response_failed_outputs.contains(path))
-                                        {
-                                            response_outcomes.insert(
-                                                pending.derivation_path().to_vec(),
-                                                (10, dependency_failure_message(&pending)),
-                                            );
-                                            response_failed_outputs.extend(
-                                                pending
-                                                    .expected_outputs()
-                                                    .iter()
-                                                    .map(|(_, path)| path.clone()),
-                                            );
+                                            nix_worker_protocol::write_worker_error(
+                                                &mut output,
+                                                message,
+                                            )?;
+                                        }
+                                    } else {
+                                        let mut response_outcomes = outcomes.clone();
+                                        let mut response_failed_outputs = failed_outputs.clone();
+                                        for pending in builds.clone().take(
                                             if request.targets().iter().any(|target| {
                                                 target.split(|byte| *byte == b'!').next()
-                                                    == Some(pending.derivation_path())
+                                                    == Some(path.as_slice())
                                             }) {
-                                                break;
+                                                0
+                                            } else {
+                                                usize::MAX
+                                            },
+                                        ) {
+                                            if pending
+                                                .input_sources()
+                                                .iter()
+                                                .any(|path| response_failed_outputs.contains(path))
+                                            {
+                                                response_outcomes.insert(
+                                                    pending.derivation_path().to_vec(),
+                                                    (10, dependency_failure_message(&pending)),
+                                                );
+                                                response_failed_outputs.extend(
+                                                    pending
+                                                        .expected_outputs()
+                                                        .iter()
+                                                        .map(|(_, path)| path.clone()),
+                                                );
+                                                if request.targets().iter().any(|target| {
+                                                    target.split(|byte| *byte == b'!').next()
+                                                        == Some(pending.derivation_path())
+                                                }) {
+                                                    break;
+                                                }
                                             }
                                         }
+                                        write_direct_store_response(
+                                            &mut output,
+                                            negotiated.version,
+                                            with_results,
+                                            request.targets(),
+                                            &response_outcomes,
+                                        )?;
                                     }
-                                    write_direct_store_response(
-                                        &mut output,
-                                        negotiated.version,
-                                        with_results,
-                                        request.targets(),
-                                        &response_outcomes,
-                                    )?;
+                                    output.close()
+                                })();
+                                if let Err(error) = response {
+                                    if !continue_after_failure
+                                        || !matches!(
+                                            error.kind(),
+                                            io::ErrorKind::BrokenPipe
+                                                | io::ErrorKind::ConnectionReset
+                                                | io::ErrorKind::ConnectionAborted
+                                                | io::ErrorKind::NotConnected
+                                        )
+                                    {
+                                        return Err(error);
+                                    }
                                 }
-                                output.close()?;
+                                answered_early = true;
                                 request_detached.set(true);
+                                crate::service::metrics::build_request_finished(
+                                    request_started.elapsed(),
+                                    "failed",
+                                    Some("nix-build"),
+                                );
                                 crate::service::metrics::direct_store_failure_response(
                                     continue_after_failure,
                                 );
@@ -1881,11 +1908,13 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     );
                 }
                 if request_detached.get() {
-                    crate::service::metrics::build_request_finished(
-                        request_started.elapsed(),
-                        if failed { "failed" } else { "succeeded" },
-                        failed.then_some("nix-build"),
-                    );
+                    if !answered_early {
+                        crate::service::metrics::build_request_finished(
+                            request_started.elapsed(),
+                            if failed { "failed" } else { "succeeded" },
+                            failed.then_some("nix-build"),
+                        );
+                    }
                     return Ok(());
                 }
                 if multiple {
@@ -1897,8 +1926,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         &outcomes,
                     )?;
                 } else if failed {
-                    let (status, message) =
-                        outcomes.values().find(|(status, _)| *status >= 3).unwrap();
+                    let failure = first_failure.as_ref().unwrap();
+                    let (status, message) = (&failure.status, &failure.message);
                     if with_results {
                         nix_worker_protocol::write_build_failure_response(
                             &mut output,
