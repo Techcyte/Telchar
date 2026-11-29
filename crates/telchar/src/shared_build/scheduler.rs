@@ -28,6 +28,36 @@ struct SchedulerState {
     next_registration: u64,
     registrations: BTreeMap<u64, RequestNode>,
     request_fifo: BTreeMap<String, i64>,
+    next_preparation: u64,
+    preparing: BTreeMap<u64, ReadyCohort>,
+}
+
+struct ReadyCohort {
+    paths: BTreeSet<String>,
+    remaining: usize,
+}
+
+/// Holds admission for an exact ready cohort until every worker has prepared.
+/// Drop after enqueue, before following another execution, or on any early exit.
+/// This guard must enter the worker before fallible resource setup.
+#[must_use = "keep the guard until the node is queued, following, cached, or failed"]
+pub struct ReadyNodePreparation<'a> {
+    scheduler: &'a SharedBuildScheduler,
+    cohort: u64,
+}
+
+impl Drop for ReadyNodePreparation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.scheduler.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cohort) = state.preparing.get_mut(&self.cohort) {
+            cohort.remaining -= 1;
+            if cohort.remaining == 0 {
+                state.preparing.remove(&self.cohort);
+                state.next_examination = Instant::now();
+                self.scheduler.changed.notify_all();
+            }
+        }
+    }
 }
 
 struct RequestNode {
@@ -82,6 +112,8 @@ impl SharedBuildScheduler {
                 next_registration: 0,
                 registrations: BTreeMap::new(),
                 request_fifo: BTreeMap::new(),
+                next_preparation: 0,
+                preparing: BTreeMap::new(),
             }),
             changed: Condvar::new(),
         })
@@ -126,7 +158,38 @@ impl SharedBuildScheduler {
         })
     }
 
+    /// Stage only the nodes being launched now, never unready dependencies.
+    /// Guards are returned in input order; dropping all of them releases the cohort.
+    pub fn stage_ready_nodes(
+        &self,
+        derivation_paths: &[&str],
+    ) -> io::Result<Vec<ReadyNodePreparation<'_>>> {
+        let paths = derivation_paths.iter().map(|path| (*path).to_owned()).collect::<BTreeSet<_>>();
+        if paths.len() != derivation_paths.len()
+            || paths.iter().any(|path| path.is_empty() || path.len() > 4096 || path.contains('\0'))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "ready cohort is invalid"));
+        }
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let cohort = state.next_preparation;
+        state.next_preparation = cohort.checked_add(1)
+            .ok_or_else(|| io::Error::other("ready cohort overflow"))?;
+        state.preparing.insert(cohort, ReadyCohort { paths, remaining: derivation_paths.len() });
+        Ok(derivation_paths.iter().map(|_| ReadyNodePreparation { scheduler: self, cohort }).collect())
+    }
+
     pub fn wait_for_admission(&self, derivation_path: &str) -> io::Result<SharedBuild> {
+        self.wait_for_admission_with_cancellation(derivation_path, &mut || Ok(false))
+    }
+
+    pub fn wait_for_admission_with_cancellation(
+        &self,
+        derivation_path: &str,
+        cancelled: &mut dyn FnMut() -> io::Result<bool>,
+    ) -> io::Result<SharedBuild> {
         let started = Instant::now();
         tracing::trace!(
             event = "shared_build.scheduler.wait.started",
@@ -137,6 +200,9 @@ impl SharedBuildScheduler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
+            if cancelled()? {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "queued build cancelled"));
+            }
             self.database.wait_for_ownership()?;
             if Instant::now() >= state.next_examination {
                 self.admit_eligible_builds(&mut state)?;
@@ -181,9 +247,9 @@ impl SharedBuildScheduler {
         &self,
         state: &mut SchedulerState,
         first: persistence::SharedBuildQueueEntry,
-    ) -> io::Result<persistence::SharedBuildQueueEntry> {
-        if state.registrations.is_empty() {
-            return Ok(first);
+    ) -> io::Result<Option<persistence::SharedBuildQueueEntry>> {
+        if state.registrations.is_empty() && state.preparing.is_empty() {
+            return Ok(Some(first));
         }
         let queued = persistence::read_subject_queued_shared_builds(
             &self.database,
@@ -242,9 +308,10 @@ impl SharedBuildScheduler {
                 .or_default()
                 .push((&node.request_id, *id));
         }
+        let blocked = state.preparing.values().flat_map(|cohort| cohort.paths.iter()).collect::<BTreeSet<_>>();
         // Per-run slot sharing and longest-chain priority follow Mic92's
         // nix-grpc-store farm design (MIT); subject fairness remains the outer gate.
-        let selected = queued.into_iter().min_by_key(|entry| {
+        let selected = queued.into_iter().filter(|entry| !blocked.contains(&entry.derivation_path)).min_by_key(|entry| {
             let priority = priorities
                 .get(entry.derivation_path.as_str())
                 .copied()
@@ -276,7 +343,7 @@ impl SharedBuildScheduler {
                 entry.derivation_path.clone(),
             )
         });
-        Ok(selected.unwrap_or(first))
+        Ok(selected)
     }
 
     fn admit_eligible_builds(&self, state: &mut SchedulerState) -> io::Result<()> {
@@ -326,7 +393,11 @@ impl SharedBuildScheduler {
             state.last_examined_subject = cursor.clone();
             examined_subjects += 1;
             let limits = (self.limits_for_subject)(&entry.quota_subject);
-            let entry = self.select_subject_node(state, entry)?;
+            let subject = entry.quota_subject.clone();
+            let Some(entry) = self.select_subject_node(state, entry)? else {
+                saturated_subjects.insert(subject);
+                continue;
+            };
             match persistence::start_queued_shared_build(
                 &self.database,
                 &entry.derivation_path,

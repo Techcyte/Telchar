@@ -668,3 +668,86 @@ fn request_fifo_remains_stable_after_its_first_node_finishes() {
         telchar::persistence::SharedBuildState::Claimed
     );
 }
+
+#[test]
+fn ready_cohort_priority_survives_inverted_preparation_order() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let low = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-low.drv";
+    let high = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-high.drv";
+    let trigger = "/nix/store/cccccccccccccccccccccccccccccccc-trigger.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _low = scheduler.register_request_node("graph", low, 1).unwrap();
+    let _high = scheduler.register_request_node("graph", high, 5).unwrap();
+    claim(&fixture, low, 1);
+    claim(&fixture, high, 2);
+    claim(&fixture, trigger, 3);
+    // The lower-priority worker finishes preparing while the higher-priority
+    // worker is still retaining inputs. An independent subject drives admission.
+    telchar::persistence::enqueue_shared_build(fixture.url(), low, "alice", 8).unwrap();
+    telchar::persistence::enqueue_shared_build(fixture.url(), trigger, "bob", 8).unwrap();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), low)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed,
+        "a partially prepared ready cohort must not consume its sole slot"
+    );
+    telchar::persistence::enqueue_shared_build(fixture.url(), high, "alice", 8).unwrap();
+    scheduler.capacity_changed();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), high)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), low)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn saturated_admission_observes_request_cancellation() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let active = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-active.drv";
+    let queued = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-queued.drv";
+    for (index, path) in [active, queued].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 8).unwrap();
+    }
+    telchar::persistence::start_queued_shared_build(fixture.url(), active, 1).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let (cancel, cancellation) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| scheduler.wait_for_admission(queued));
+        cancel.send(()).unwrap();
+        // Drive the same bounded observation the cancellation callback will use.
+        cancellation.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let stopped = waiter.is_finished();
+        // Always terminate a broken waiter so this regression fails, not hangs.
+        telchar::persistence::complete_shared_build_failure(
+            fixture.url(), queued, "fixture-stop", &serde_json::json!({}), Duration::from_secs(60),
+        ).unwrap();
+        scheduler.capacity_changed();
+        assert!(waiter.join().unwrap().is_err());
+        assert!(stopped, "cancelled saturated admission must stop without capacity release");
+    });
+}
