@@ -74,8 +74,8 @@ in both directions, including handshake/control/retransmission traffic. Captures
 retain only 54 bytes per IPv4 frame: no SSH payloads or NAR bodies. Each client
 link is filtered by both endpoint IPv4 addresses to exclude mirrored traffic
 from the other client. Each client link, Telchar executor link and cache link is
-captured at one endpoint only, so
-summing recorded links does not count the same link twice. Cache traffic is
+captured at one endpoint only, so summing recorded links does not count the same
+link twice. Cache traffic is
 reported separately. Zero kernel packet drops are required. These counts are not
 logical NAR sizes and should not be compared directly with product NAR-byte
 metrics. Host virtual networking/offload and VM scheduling limit precision.
@@ -98,7 +98,54 @@ not product version authorities.
 
 ## Results
 
-Qualification in progress. No completed four-mode measurement is published yet.
-Do not infer speedups, fairness guarantees or production capacity from this draft
-methodology. Populate results only from completed runs, with exact source
-revision, Nix version, sample count, time/byte tables and measurement limitations.
+Run 09 completed all 12 scenarios on 2026-11-29, source `ad062a88`
+(parent `774043fd`, product base `dcabfe03`), unchanged `flake.lock`, pinned Nix
+2.34.9. Benchmark/workload SHA-256:
+`5871c544c1dfecd6c4ea1af9bb4f7832a87ca97a55eab67608083b8eff8f7ea2`.
+Host: AMD Ryzen AI MAX+ 395, 32 logical CPUs; five KVM VMs, each 2 GiB RAM and
+8 GiB writable disk, executor Nix capacity two, Telchar graph cap eight. One
+sample per mode/scenario, sequential mode order, no confidence intervals or
+production-throughput claim. Other host activity was not controlled.
+
+| Mode | Single wall seconds | Overlap client A / B seconds | Single SSH bytes | Overlap SSH bytes | Single / overlap cache bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain daemon `--store` | 4.620 | 11.389 / 9.664 | 2,386,418 | 4,554,038 | 192,113 / 295,493 |
+| Plain daemon `--builders` | 29.286 | 35.932 / 36.040 | 2,740,012 | 5,304,638 | 370,784 / 655,992 |
+| Telchar `--builders` | 346.565 | 257.799 / 257.662 | 3,803,906 | 7,026,938 | 553,746 / 932,730 |
+| Telchar `--store` | 40.572 | 65.906 / 65.979 | 3,122,854 | 5,734,340 | 374,708 / 576,768 |
+
+Bytes are original Ethernet frame bytes summed over non-overlapping SSH links;
+Telchar totals include ingress and executor links. Cache bytes are separate.
+Per-client wall time comes from the subprocess running staging/build, not driver
+polling or output verification. Clients launch sequentially through the driver,
+so these are per-client durations, not synchronized pair makespan measurements.
+Gated witness timings are excluded.
+
+Telchar was slower than plain Nix for these tiny synthetic builds, especially in
+client-scheduled remote-builder mode. Direct-store Telchar reduced overhead
+relative to Telchar remote-builder mode but did not beat plain-daemon direct
+store. This run does not isolate causes: SSH connection setup, PostgreSQL
+coordination, validation, substitution misses and logging all participate. It
+provides a baseline, not justification to change any one product policy.
+
+Both Telchar witnesses persisted two requests for the blocked common derivation,
+with exactly one builder entry per leaf and one attempt per uncached node. Their
+pre-release database snapshots show private A and B nodes `succeeded` while the
+shared node is `running`. Large overlap has 194 uncached executions for the
+195-node union, not two independent 129-node executions. Direct-store additionally
+records its cached-node substitution attempt. Both clients complete; no
+cross-subject round-robin or statistical fairness guarantee is established.
+
+Raw JSON, header captures, client diagnostics and cache logs are in Nix output
+`/nix/store/37d9ag2s62j5vaw0xa0965hhcbbx05xr-vm-test-run-telchar-daemon-benchmark`.
+Retain that output externally before garbage collection. All 38 captures reported
+zero kernel drops and nonzero TCP payload bytes. VM boot emitted regulatory.db
+firmware diagnostics, PostgreSQL fixture trust-auth warning, and tshark's root-user
+warning; command success is not a pristine-log qualification claim.
+
+Validation: three packet-accounting tests, Python Ruff formatting/lint, Nixfmt,
+Rust formatting, strict workspace/all-targets/all-features Clippy, and full
+`workspace-tests` VM passed. The benchmark VM passed after correcting fixture
+transport/placement/accounting defects; preliminary runs are excluded. No Rust
+product behavior, migrations, release versions or deployment settings changed.
+Other product VM checks and live production qualification were not run.
