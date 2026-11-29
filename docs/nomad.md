@@ -294,7 +294,9 @@ groups:
 `or vector(0)` makes a disappeared label set an empty queue. Protect the controller
 with a separate gateway/collector freshness alert and pause scaling on telemetry
 outage; otherwise that same fallback hides an outage. Size evaluation/cooldown for
-the 30-second release refresh, collector export and infrastructure startup time.
+the 60-second release maintenance interval plus maintenance work, collector
+export and infrastructure startup time. Polling more often does not refresh the
+gateway snapshot more often.
 
 A **Nomad Autoscaler** policy for an operator-managed AWS ASG of Nomad clients
 (using its Prometheus APM, threshold strategy and aws-asg target plugins):
