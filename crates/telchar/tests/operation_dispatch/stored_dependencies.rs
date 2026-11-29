@@ -87,14 +87,22 @@ fn direct_store_results_select_requested_outputs() {
 
 #[test]
 fn independent_stored_nodes_run_before_either_is_released() {
+    stored_node_concurrency(2, 2);
+}
+
+#[test]
+fn ready_stored_nodes_respect_session_cap() {
+    stored_node_concurrency(3, 2);
+}
+
+fn stored_node_concurrency(leaves: usize, cap: usize) {
     let root = tempfile::tempdir().unwrap();
     let release = root.path().join("release");
     let expression = format!(
         r#"let
           make = name: derivation {{ inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}/$name; while [ ! -e {} ]; do :; done; printf ready > $out" ]; }};
-          first = make "parallel-first";
-          second = make "parallel-second";
-        in derivation {{ name = "parallel-root"; inherit first second; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "read a < $first; read b < $second; printf '%s%s' $a $b > $out" ]; }}"#,
+          leaves = builtins.genList (index: make "parallel-leaf-${{toString index}}") {leaves};
+        in derivation {{ name = "parallel-root"; inherit leaves; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "for leaf in $leaves; do read value < $leaf; done; printf complete > $out" ]; }}"#,
         root.path().display(),
         release.display()
     );
@@ -108,7 +116,7 @@ fn independent_stored_nodes_run_before_either_is_released() {
         .trim()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 3\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 3\n").unwrap();
+    fs::write(&config, format!("direct_store_max_concurrent_nodes = {cap}\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 4\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 4\n")).unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],
@@ -123,15 +131,27 @@ fn independent_stored_nodes_run_before_either_is_released() {
     input.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut observed_parallel = false;
+    let mut exceeded_cap = false;
     while Instant::now() < deadline {
         let mut database = fixture.database.connect();
         let running = database.query_one(
-            "SELECT count(*) FROM shared_builds WHERE state = 'running' AND (derivation_path LIKE '%-parallel-first.drv' OR derivation_path LIKE '%-parallel-second.drv')", &[]
+            "SELECT count(*) FROM shared_builds WHERE state = 'running' AND derivation_path LIKE '%-parallel-leaf-%.drv'", &[]
         ).unwrap().get::<_, i64>(0);
-        if running == 2
-            && root.path().join("parallel-first").exists()
-            && root.path().join("parallel-second").exists()
-        {
+        let started = fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("parallel-leaf-")
+            })
+            .count();
+        if running > cap as i64 || started > cap {
+            exceeded_cap = true;
+            break;
+        }
+        if running == cap as i64 && started == cap {
             assert_eq!(
                 database
                     .query_one(
@@ -168,6 +188,7 @@ fn independent_stored_nodes_run_before_either_is_released() {
     drop(output);
     assert!(fixture.frontend.wait().unwrap().success());
     fixture.finish();
+    assert!(!exceeded_cap, "session node cap exceeded before release");
     assert!(
         observed_parallel,
         "independent graph nodes did not run concurrently before release"

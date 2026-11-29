@@ -88,7 +88,10 @@ let
   };
 
   staticSshGatewayModule =
-    { builderSystem ? pkgs.stdenv.hostPlatform.system }:
+    {
+      builderSystem ? pkgs.stdenv.hostPlatform.system,
+      backendCapacity ? 1,
+    }:
     { ... }:
     {
       imports = [ restrictedIngressGatewayModule ];
@@ -109,7 +112,7 @@ let
 
         [[backends.ssh]]
         system = "${builderSystem}"
-        maximum_concurrent_builds = 1
+        maximum_concurrent_builds = ${toString backendCapacity}
         ssh_user = "telchar-builder"
         identity_file = "/var/lib/telchar-static-ssh/identity"
         known_hosts_file = "/var/lib/telchar-static-ssh/known-hosts"
@@ -171,15 +174,25 @@ in
       name,
       testScript ? "",
       builderSystem ? pkgs.stdenv.hostPlatform.system,
+      backendCapacity ? 1,
       builderConfig ? { },
+      gatewayConfig ? { },
     }:
     pkgs.testers.nixosTest {
       inherit name;
       nodes = {
         stock-client = restrictedIngressClientModule;
-        gateway = staticSshGatewayModule { inherit builderSystem; };
+        gateway = {
+          imports = [
+            (staticSshGatewayModule { inherit builderSystem backendCapacity; })
+            gatewayConfig
+          ];
+        };
         builder = { ... }: {
-          imports = [ (staticSshBuilderModule { }) builderConfig ];
+          imports = [
+            (staticSshBuilderModule { })
+            builderConfig
+          ];
           nix.settings.extra-platforms = [ builderSystem ];
         };
       };

@@ -23,6 +23,7 @@ mod graph;
 mod input;
 mod logs;
 mod output;
+mod parallel;
 
 pub use builder::SessionBuilder;
 use builder::SessionContext;

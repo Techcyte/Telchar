@@ -35,6 +35,8 @@ pub(super) struct GraphContext<'a> {
     pub version: nix_worker_protocol::WorkerVersion,
     pub with_results: bool,
     pub targets: &'a [Vec<u8>],
+    pub prefix_logs: bool,
+    pub request_started: std::time::Instant,
 }
 
 pub(super) struct GraphResult {
@@ -45,12 +47,46 @@ pub(super) struct GraphResult {
     pub answered_early: bool,
 }
 
+fn relay_log(
+    context: &GraphContext<'_>,
+    output: &mut SessionOutput,
+    path: &[u8],
+    chunk: &[u8],
+    detached: &AtomicBool,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    if detached.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let message = if context.prefix_logs { prefix(path, chunk) } else { chunk.to_vec() };
+    match output.log(&message) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            tracing::info!(
+                event = "worker.build_derivation.requester_detached",
+                phase = "response-write",
+                error_kind = ?error.kind(),
+                running_disconnect_policy = context.disconnect_policy.as_str(),
+                "running graph detached from requester"
+            );
+            detached.store(true, Ordering::Release);
+            if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
+                cancelled.store(true, Ordering::Release);
+                Err(error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 struct Completion {
     build: BuildRequest,
     outcome: NodeOutcome,
     truncated: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_graph(
     context: GraphContext<'_>,
     audit: Option<&crate::service::audit::SessionAudit<'_>>,
@@ -71,7 +107,7 @@ pub(super) fn execute_graph(
     let mut backend_counts = BTreeMap::<String, usize>::new();
     let mut logs = BTreeMap::<Vec<u8>, Receiver<Vec<u8>>>::new();
     let mut audits = BTreeMap::new();
-    let (sender, receiver) = mpsc::channel::<Completion>();
+    let (sender, receiver) = mpsc::sync_channel::<Completion>(context.maximum_nodes);
     let mut stopped = false;
     let mut fatal = None;
     std::thread::scope(|scope| {
@@ -151,6 +187,12 @@ pub(super) fn execute_graph(
             if !detached.load(Ordering::Acquire) {
                 match requester_disconnected(cancellation_input) {
                     Ok(true) => {
+                        tracing::info!(
+                            event = "worker.build_derivation.requester_detached",
+                            phase = "request-read",
+                            running_disconnect_policy = context.disconnect_policy.as_str(),
+                            "running graph detached from requester"
+                        );
                         detached.store(true, Ordering::Release);
                         if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
                             cancelled.store(true, Ordering::Release);
@@ -167,15 +209,9 @@ pub(super) fn execute_graph(
             }
             for (path, receiver) in &logs {
                 for chunk in receiver.try_iter().take(8) {
-                    if !detached.load(Ordering::Acquire)
-                        && let Err(error) = output.log(&prefix(path, &chunk))
-                    {
-                        detached.store(true, Ordering::Release);
-                        if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
-                            cancelled.store(true, Ordering::Release);
-                            stopped = true;
-                            fatal.get_or_insert(NodeSessionFatal::Io(error));
-                        }
+                    if let Err(error) = relay_log(&context, output, path, &chunk, &detached, &cancelled) {
+                        stopped = true;
+                        fatal.get_or_insert(NodeSessionFatal::Io(error));
                     }
                 }
             }
@@ -190,13 +226,17 @@ pub(super) fn execute_graph(
             let path = completion.build.derivation_path().to_vec();
             if let Some(receiver) = logs.remove(&path) {
                 for chunk in receiver.try_iter() {
-                    if !detached.load(Ordering::Acquire) {
-                        let _ = output.log(&prefix(&path, &chunk));
+                    if let Err(error) = relay_log(&context, output, &path, &chunk, &detached, &cancelled) {
+                        stopped = true;
+                        fatal.get_or_insert(NodeSessionFatal::Io(error));
                     }
                 }
             }
-            if completion.truncated && !detached.load(Ordering::Acquire) {
-                let _ = output.log(&prefix(&path, crate::shared_build::LIVE_LOG_TRUNCATION_MARKER));
+            if completion.truncated
+                && let Err(error) = relay_log(&context, output, &path, crate::shared_build::LIVE_LOG_TRUNCATION_MARKER, &detached, &cancelled)
+            {
+                stopped = true;
+                fatal.get_or_insert(NodeSessionFatal::Io(error));
             }
             graph.complete(path.clone());
             let audit = audits.remove(&path);
@@ -211,8 +251,13 @@ pub(super) fn execute_graph(
                     }
                     result.completed_outputs.extend(output_paths.iter().map(|path| String::from_utf8_lossy(path).into_owned()));
                     result.outcomes.insert(path.clone(), (if cached { 2 } else { 0 }, String::new()));
-                    if let Ok(Some(build)) = crate::persistence::read_shared_build(context.database, std::str::from_utf8(&path).unwrap()) {
-                        *backend_counts.entry(build.backend_name).or_default() += 1;
+                    match crate::persistence::read_shared_build(context.database, std::str::from_utf8(&path).unwrap()) {
+                        Ok(Some(build)) => *backend_counts.entry(build.backend_name).or_default() += 1,
+                        Ok(None) => {}
+                        Err(error) => {
+                            fatal.get_or_insert(NodeSessionFatal::Io(io::Error::other(error.to_string())));
+                            stopped = true;
+                        }
                     }
                 }
                 NodeOutcome::Failed(failure) => {
@@ -238,6 +283,7 @@ pub(super) fn execute_graph(
                             { fatal.get_or_insert(NodeSessionFatal::Io(error)); }
                         }
                         result.answered_early = true;
+                        crate::service::metrics::build_request_finished(context.request_started.elapsed(), "failed", Some("nix-build"));
                         detached.store(true, Ordering::Release);
                         crate::service::metrics::direct_store_failure_response(context.continue_after_failure);
                         if !context.continue_after_failure {

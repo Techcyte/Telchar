@@ -77,10 +77,6 @@ impl BuildGraph {
         self.running.len()
     }
 
-    pub(super) fn pending(&self) -> impl Iterator<Item = &BuildRequest> {
-        self.pending.values()
-    }
-
     pub(super) fn dependency_failures(
         &mut self,
         failed_outputs: &mut BTreeSet<Vec<u8>>,

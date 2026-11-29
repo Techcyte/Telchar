@@ -97,6 +97,24 @@
           unrelated = make "unrelated" { inherit leaf; } (if fail then "while [ ! -e /var/lib/telchar-gates/''${name}-release ]; do :; done; printf unrelated > $out" else "printf unrelated > $out");
         in [ first second unrelated ]
       '';
+      # Three ready leaves exceed the session cap of two. Builder-written gates
+      # distinguish actual Nix execution from database admission alone.
+      wideGraph = pkgs.writeText "telchar-direct-store-wide.nix" ''
+        let
+          make = suffix: inputs: command: derivation ({
+            name = "telchar-wide-''${suffix}";
+            system = "aarch64-linux";
+            builder = builtins.storePath "${pkgs.runtimeShell}";
+            args = [ "-c" command ];
+          } // inputs);
+          leaf = index: make "leaf-''${toString index}" {} "set -eu; printf started > /var/lib/telchar-gates/wide/leaf-''${toString index}.started; while [ ! -e /var/lib/telchar-gates/wide/leaves-release ]; do :; done; printf 'leaf-''${toString index}\\n' > $out";
+          leaves = builtins.genList leaf 3;
+        in make "root" {
+          first = builtins.elemAt leaves 0;
+          second = builtins.elemAt leaves 1;
+          third = builtins.elemAt leaves 2;
+        } "set -eu; read a < $first; read b < $second; read c < $third; test \"$a $b $c\" = 'leaf-0 leaf-1 leaf-2'; printf started > /var/lib/telchar-gates/wide/root.started; while [ ! -e /var/lib/telchar-gates/wide/root-release ]; do :; done; printf wide-complete > $out"
+      '';
       multipleFlake = pkgs.writeTextDir "flake.nix" ''
         {
           outputs = { self }: let
@@ -112,7 +130,14 @@
       name = "telchar-nixos-direct-store-dependencies";
       # The builder accepts an ARM platform label using x86 executables.
       builderSystem = "aarch64-linux";
+      # Spare backend capacity ensures the graph cap, not the executor, limits
+      # the first wave. Each assigned BuildDerivation uses its own connection.
+      backendCapacity = 3;
+      gatewayConfig.environment.etc."telchar/telchar.toml".text = pkgs.lib.mkBefore ''
+        direct_store_max_concurrent_nodes = 2
+      '';
       builderConfig = {
+        nix.settings.max-jobs = 3;
         nix.settings.extra-sandbox-paths = [ "/var/lib/telchar-gates" ];
         systemd.tmpfiles.rules = [ "d /var/lib/telchar-gates 0755 root root -" ];
       };
@@ -122,6 +147,41 @@
         ssh = "HOME=/root NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR' "
         store = "ssh-ng://telchar-ingress@gateway"
         nix = ssh + "timeout 90 nix --extra-experimental-features nix-command --option substituters \"\" "
+        builder.succeed("install -d -m 1777 /var/lib/telchar-gates/wide")
+        wide_drv = stock_client.succeed("nix-instantiate ${wideGraph}").strip()
+        wide_drvs = [path for path in stock_client.succeed("nix-store -qR " + shlex.quote(wide_drv)).splitlines() if path.endswith(".drv")]
+        assert len(wide_drvs) == 4, wide_drvs
+        wide_outputs = {path: stock_client.succeed("nix-store -q --outputs " + shlex.quote(path)).strip() for path in wide_drvs}
+        for output in wide_outputs.values():
+            gateway.fail("nix-store --check-validity " + shlex.quote(output))
+            builder.fail("nix-store --check-validity " + shlex.quote(output))
+        stock_client.succeed(nix + "copy --to " + store + " " + shlex.quote(wide_drv))
+        wide_command = ssh + "timeout 180 nix --extra-experimental-features nix-command --option substituters \"\" build --store " + store + " --no-link --print-out-paths " + shlex.quote(wide_drv + "^*")
+        stock_client.succeed("(" + wide_command + " >/tmp/wide.out 2>/tmp/wide.err; echo $? >/tmp/wide.status) >/tmp/wide-launch.out 2>&1 &")
+        wide_query = "sudo -u postgres psql -d telchar-ingress -Atc "
+        running_leaves = wide_query + shlex.quote("select count(*) from shared_builds where derivation_path like '%telchar-wide-leaf-%.drv' and state = 'running'") + " | grep -qx 2"
+        # Both Nix builders must be inside their gates while the third ready
+        # leaf and the dependent root remain unstarted, before any release.
+        gateway.wait_until_succeeds(running_leaves)
+        builder.wait_until_succeeds("test $(find /var/lib/telchar-gates/wide -name 'leaf-*.started' | wc -l) -eq 2")
+        gateway.succeed(running_leaves)
+        gateway.succeed(wide_query + shlex.quote("select count(*) from shared_builds where derivation_path like '%telchar-wide-leaf-%.drv'") + " | grep -qx 2")
+        gateway.succeed(wide_query + shlex.quote("select count(*) from shared_builds where derivation_path like '%telchar-wide-root.drv'") + " | grep -qx 0")
+        builder.succeed("test ! -e /var/lib/telchar-gates/wide/root.started; test $(find /var/lib/telchar-gates/wide -name 'leaf-*.started' | wc -l) -eq 2")
+        stock_client.fail("test -e /tmp/wide.status")
+        builder.succeed("touch /var/lib/telchar-gates/wide/leaves-release")
+        builder.wait_until_succeeds("test -e /var/lib/telchar-gates/wide/root.started")
+        builder.succeed("test $(find /var/lib/telchar-gates/wide -name 'leaf-*.started' | wc -l) -eq 3")
+        gateway.succeed(wide_query + shlex.quote("select count(*) from shared_builds where derivation_path like '%telchar-wide-leaf-%.drv' and state = 'succeeded'") + " | grep -qx 3")
+        gateway.succeed(wide_query + shlex.quote("select count(*) from shared_builds where derivation_path like '%telchar-wide-root.drv' and state = 'running'") + " | grep -qx 1")
+        stock_client.fail("test -e /tmp/wide.status")
+        builder.succeed("touch /var/lib/telchar-gates/wide/root-release")
+        stock_client.wait_until_succeeds("test -e /tmp/wide.status")
+        stock_client.succeed("test $(cat /tmp/wide.status) -eq 0 || { cat /tmp/wide.err >&2; exit 1; }")
+        gateway.succeed("test $(cat " + shlex.quote(wide_outputs[wide_drv]) + ") = wide-complete")
+        for output in wide_outputs.values():
+            gateway.succeed("nix-store --verify-path " + shlex.quote(output))
+        gateway.succeed(wide_query + shlex.quote("select count(*) from shared_build_attempts where derivation_path like '%telchar-wide-%.drv'") + " | grep -qx 4")
         roots = {}
         for mode in ["direct", "build-paths", "builders", "failed", "build-paths-failed"]:
             drv = stock_client.succeed("nix-instantiate ${derivations} --argstr name " + mode + " --arg fail " + ("true" if mode.endswith("failed") else "false")).strip()
