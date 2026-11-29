@@ -326,8 +326,10 @@ impl FrontendFixture {
         }
         daemon_command.envs(environment);
         let mut daemon = daemon_command.spawn().expect("daemon starts");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !socket.exists() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fs::metadata(&socket)
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o777 == 0o600)
+        {
             let status = daemon.try_wait().expect("daemon status");
             if Instant::now() >= deadline || status.is_some() {
                 if status.is_none() {
