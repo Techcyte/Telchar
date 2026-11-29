@@ -34,6 +34,7 @@ def run_benchmark(
     revision,
     width=64,
     samples=1,
+    matrix=False,
 ):
     quote = shlex.quote
     nix = "nix --extra-experimental-features nix-command --option builders '' "
@@ -150,18 +151,39 @@ def run_benchmark(
         ).strip()
         return machine.succeed("readlink -f " + quote(root)).strip()
 
+    cells = (
+        [("telchar-builders", slots, 8) for slots in [2, 8]]
+        + [("telchar-store", 2, nodes) for nodes in [2, 8, 16]]
+        if matrix
+        else [
+            (mode, 2, 8)
+            for mode in [
+                "daemon-store",
+                "daemon-builders",
+                "telchar-builders",
+                "telchar-store",
+            ]
+        ]
+    )
     for sample_index in range(samples):
-        for mode in [
-            "daemon-store",
-            "daemon-builders",
-            "telchar-builders",
-            "telchar-store",
-        ]:
-            for scenario in ["single", "overlap", "witness"]:
+        for mode, client_slots, graph_nodes in cells:
+            if matrix:
+                gateway.succeed(
+                    "printf '%s\\n' "
+                    + quote("direct_store_max_concurrent_nodes = " + str(graph_nodes))
+                    + " > /run/matrix-telchar.toml; cat /run/benchmark-telchar.toml >> /run/matrix-telchar.toml; "
+                    + "printf '%s\\n' '[Service]' 'Environment=TELCHAR_CONFIG=/run/matrix-telchar.toml' "
+                    + "> /run/systemd/system/telchar-daemon.service.d/address.conf; "
+                    + "systemctl daemon-reload; systemctl restart telchar-daemon.service"
+                )
+                gateway.wait_until_succeeds("test -S /run/telchar/daemon.sock")
+            for scenario in ["single"] if matrix else ["single", "overlap", "witness"]:
                 concurrent = scenario != "single"
                 gated = scenario == "witness"
                 graph_width = 1 if gated else width
                 sample = mode + "-" + str(sample_index) + "-" + scenario
+                if matrix:
+                    sample += "-slots" + str(client_slots) + "-nodes" + str(graph_nodes)
                 prefix = "/var/lib/daemon-benchmark/" + sample
                 active_clients = clients if concurrent else clients[:1]
                 drvs = [
@@ -285,7 +307,14 @@ def run_benchmark(
                     else:
                         command += (
                             "--max-jobs 0 --builders "
-                            + quote(endpoint + " " + system + " - 2 1")
+                            + quote(
+                                endpoint
+                                + " "
+                                + system
+                                + " - "
+                                + str(client_slots)
+                                + " 1"
+                            )
                             + " "
                         )
                     command += quote(drv + "^*")
@@ -475,6 +504,8 @@ def run_benchmark(
                 record = {
                     "mode": mode,
                     "sample": sample_index,
+                    "client_slots": client_slots,
+                    "graph_concurrency": graph_nodes,
                     "concurrent": concurrent,
                     "scenario": scenario,
                     "width": graph_width,

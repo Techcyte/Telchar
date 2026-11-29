@@ -19,6 +19,43 @@ const TRANSFER_OPERATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const BUILD_OPERATION_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const CONNECTION_ERROR: &str = "gateway Nix daemon connection failed";
 
+type IdleQueryConnection = (PathBuf, std::time::Instant, GatewayStoreConnection);
+static QUERY_CONNECTIONS: std::sync::Mutex<Vec<IdleQueryConnection>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn with_query_connection<T>(
+    endpoint: &GatewayStoreEndpoint,
+    operation: impl FnOnce(&mut GatewayStoreConnection) -> io::Result<T>,
+) -> io::Result<T> {
+    let cached = {
+        let mut idle = QUERY_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        idle.retain(|(_, used, _)| used.elapsed() < OPERATION_TIMEOUT);
+        idle.iter()
+            .position(|(path, _, _)| path == &endpoint.socket_path)
+            .map(|index| idle.swap_remove(index).2)
+    };
+    let mut connection = match cached {
+        Some(connection) => connection,
+        None => GatewayStoreConnection::connect(endpoint)?,
+    };
+    let result = operation(&mut connection);
+    if result.is_ok() {
+        let mut idle = QUERY_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if idle.len() < 16 {
+            idle.push((
+                endpoint.socket_path.clone(),
+                std::time::Instant::now(),
+                connection,
+            ));
+        }
+    }
+    result
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct GatewayStoreEndpoint {
     socket_path: PathBuf,

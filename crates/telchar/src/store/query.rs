@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::store::daemon::{GatewayStoreConnection, GatewayStoreEndpoint};
+use crate::store::daemon::{GatewayStoreEndpoint, with_query_connection};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MissingPaths {
@@ -55,13 +55,15 @@ impl QueryValidPathsStore for GatewayStoreQuery {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut connection = GatewayStoreConnection::connect(self.endpoint()?)?;
-        connection.query_valid_paths(paths, substitute)
+        with_query_connection(self.endpoint()?, |connection| {
+            connection.query_valid_paths(paths, substitute)
+        })
     }
 
     fn query_missing(&mut self, targets: &[Vec<u8>]) -> io::Result<MissingPaths> {
-        let mut connection = GatewayStoreConnection::connect(self.endpoint()?)?;
-        let missing = connection.query_missing(targets)?;
+        let missing = with_query_connection(self.endpoint()?, |connection| {
+            connection.query_missing(targets)
+        })?;
         Ok(MissingPaths {
             will_build: missing.will_build,
             will_substitute: missing.will_substitute,
