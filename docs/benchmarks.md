@@ -48,7 +48,10 @@ Each mode has three scenarios:
 - `witness`: small graph with one common and one private leaf per client. Common
   leaf blocks on a sandbox-visible release file. Both private leaves must start
   before release. Telchar must also persist both requests for the blocked common
-  derivation, and exactly one successful SSH execution attempt per uncached node.
+  derivation, and exactly one successful SSH attempt per uncached node. Direct-store
+  admission also creates an attempt for the cached node: gateway substitution can
+  complete it without executor dispatch. Attempt rows are not alone proof of a
+  Nix builder invocation.
   Builder entry markers independently check single execution. Witness times
   include controller/gate delays and **must not be used as performance results**.
 
@@ -69,7 +72,9 @@ header-only packet captures accompany it.
 Packet accounting reports original Ethernet frame lengths and TCP payload lengths
 in both directions, including handshake/control/retransmission traffic. Captures
 retain only 54 bytes per IPv4 frame: no SSH payloads or NAR bodies. Each client
-link, Telchar executor link and cache link is captured at one endpoint only, so
+link is filtered by both endpoint IPv4 addresses to exclude mirrored traffic
+from the other client. Each client link, Telchar executor link and cache link is
+captured at one endpoint only, so
 summing recorded links does not count the same link twice. Cache traffic is
 reported separately. Zero kernel packet drops are required. These counts are not
 logical NAR sizes and should not be compared directly with product NAR-byte
