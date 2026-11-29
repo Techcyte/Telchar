@@ -149,3 +149,69 @@ Rust formatting, strict workspace/all-targets/all-features Clippy, and full
 transport/placement/accounting defects; preliminary runs are excluded. No Rust
 product behavior, migrations, release versions or deployment settings changed.
 Other product VM checks and live production qualification were not run.
+
+### Remote-builder slot sensitivity
+
+Follow-up isolated VM experiments kept the 130-node single-client graph,
+executor Nix `max-jobs = 2`, and Telchar backend capacity two. Only client
+remote-builder settings varied; these are diagnostic samples, not replacement
+baseline measurements:
+
+| Client advertised slots | Client `build-poll-interval` | Plain daemon seconds | Telchar seconds |
+| ---: | ---: | ---: | ---: |
+| 2 | 5 (default, Run 09) | 29.286 | 346.565 |
+| 2 | 1 | 32.286 | 106.674 |
+| 8 | 5 (default) | 29.500 | 47.143 |
+
+The first variation adds `--option build-poll-interval 1` to `build_nix` in the
+harness. The second leaves polling unchanged and changes the builder entry
+`- 2 1` to `- 8 1`, running only the two remote-builder modes' single scenario.
+Neither changes executor capacity. Fixture stores were fresh on each run.
+
+Run 09's Telchar attempt timestamps span 344.523 seconds: no attempt active for
+318.681 seconds, one active for 25.315 seconds, two for 0.527 seconds. Median
+attempt duration is 197ms; median durable queue wait is 12ms, maximum 39ms.
+Gateway logs show requests arriving in pairs separated by approximately 5.5s.
+Header captures show the corresponding SSH sessions closing after roughly
+0.6s, before the next pair connects. Thus these gaps are not executor work or
+Telchar backend/subject queue saturation. With one-second client polling,
+no-attempt time falls to 77.224s; eight client slots reduces it to 10.431s.
+Attempt intervals include substitution and collection, so their concurrency is
+not a count of simultaneous executor Nix builds.
+
+Pinned Nix 2.34.9's `src/nix/build-remote/build-remote.cc` holds its advertised
+slot lock through input transfer, build and output copy. If no slot is free,
+it replies `postpone`. `src/libstore/build/derivation-building-goal.cc` sends
+postponed goals through `waitForAWhile`; `src/libstore/build/worker.cc` retries
+those on `build-poll-interval`, default five seconds. The two controlled
+variations establish that client slot availability/polling amplifies Telchar's
+per-request turnaround. Advertising only two in-flight client requests does not
+keep a two-slot executor occupied through gateway coordination and transfers.
+The precise client event/lock-release ordering would require client debug or
+syscall tracing; these measurements do not identify that ordering.
+
+There is also real per-node overhead after avoiding most starvation. In Run 09,
+Telchar direct-store mode has only 0.978s with no attempt active across a 35.783s
+attempt span, unlike remote-builder mode. Summed phase times across its concurrent
+nodes include retain-derivation 16.256s, input-closure 15.860s, retain-inputs
+16.936s, substitution 16.543s, execution/collection 53.893s, and retain-outputs
+13.666s. These overlap and **must not be added as wall time**. Gateway logs record
+1,428 local Nix connections during this scenario. This locates remaining work
+in repeated per-node coordination/store/validation plus the extra transport hop;
+it does not isolate database, connection setup, logging or validation costs.
+Increasing executor jobs alone is not an evidence-backed fix for the idle gaps.
+
+Both diagnostic checks passed their selected scenarios. The polling variation
+passed all 12 contracts; the slots variation passed the two selected single-client
+contracts. One mistaken `poll-interval` option was rejected as unknown and that
+run was interrupted/excluded. No product changes or benchmark-default changes
+were retained. Diagnostic outputs:
+
+- Polling one second, digest `d04f4664a267d40b53050127df8ba3d30b29d4bb2010196f741390271b1d73ad`:
+  `/nix/store/9mnk1p3877mkswn79kz5l5s1nxrfvvx6-vm-test-run-telchar-daemon-benchmark`.
+- Eight client slots, digest `068e59b91eff0604f4bc1ed8fb4bd4f3b77a4092feda3b56d3f82e2ba932f016`:
+  `/nix/store/6azliawqmjiyfzcv3whbl4q7xh2bz688-vm-test-run-telchar-daemon-benchmark`.
+
+Single samples, uncontrolled host scheduling, and synthetic tiny jobs remain
+limitations. These are workload-specific tuning evidence, not a universal slot
+recommendation or permission to bypass gateway validation/durability.
