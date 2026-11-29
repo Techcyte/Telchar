@@ -23,11 +23,6 @@ The [direct-store example](../examples/direct-store/README.md) keeps evaluation 
 
 Telchar owns requester identity, quotas, fair queues, coalescing, backend execution, transfers, output validation, durable results, recovery, and bounded live logs. OpenSSH authenticates connections; PostgreSQL stores coordination state; Nix stores hold content. Infrastructure placement and autoscaling remain external. The daemon periodically snapshots durable shared-execution demand and current backend permits/readiness into [system/features gauges](metrics.md#autoscaling-signals); instrumentation does not change queueing, placement, or recovery policy.
 
-The [daemon transport benchmark](benchmarks.md) compares these scheduling
-boundaries with plain Nix. It accounts for the additional gateway/executor hop
-and distinguishes independent-client overlap evidence from gated performance
-timing. Benchmark fixtures do not change scheduling or substitution policy.
-
 ## Process model
 
 OpenSSH starts `telchar serve-stdio` for each connection. The frontend sends authenticated identity and relays worker-protocol bytes over a private Unix socket. It has no database or scheduling authority.

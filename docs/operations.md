@@ -484,12 +484,9 @@ gains: TRACE adds work. Events omit payloads, paths, argv, environment values, a
 subprocess stderr, retaining counts/bounded status. Relay events mark first bytes
 and completion, not each buffer.
 
-`checks.x86_64-linux.nixos-query-trace` captures fresh one-path and 100-derivation
-uploads plus independent missing-path CLI comparisons in an isolated NixOS VM.
-Its diagnostic output includes intentionally captured and checked Nix DNS/cache
-failure messages, and its output directory retains `query-syscalls`. Missing-path
-`nix path-info` can probe configured substituters even though Telchar only needs
-local validity; cache failures can therefore dominate the subprocess wait phase.
+Missing-path `nix path-info` can probe configured substituters even when only
+local validity is needed; cache failures can dominate subprocess wait time.
+Use the isolated `nixos-query-trace` check to reproduce upload/query traces.
 
 See [OTLP metrics](metrics.md) for instrument names, dimensions, autoscaling signals, and interpretation. External autoscalers should use queued minus unplaceable demand with an explicit required-to-offered feature mapping; see [Nomad examples](nomad.md#autoscaling). Keep minimum capacity and use operator-controlled drain before removing workers. Missing/stale metrics must not trigger destructive scale-down.
 
@@ -509,11 +506,9 @@ TLS keys belong to the proxy. Workload identity or HMAC authentication is still 
 
 ## Isolated performance comparisons
 
-Use the [daemon transport benchmark](benchmarks.md) for a reproducible four-mode
-comparison with separate VM stores and a reachable local cache. Its outer Nix
-build must use `--builders ''` so qualification cannot reach configured production
-builders. The benchmark does not modify deployment settings or add a release
-gate; synthetic graph timings are not production sizing evidence.
+Use the [benchmark runner](benchmarks.md) for isolated revision comparisons.
+Outer Nix builds must use `--builders ''` to avoid production builders. Synthetic
+tiny-build timings are not production sizing evidence.
 
 ## Upgrades and release checks
 
