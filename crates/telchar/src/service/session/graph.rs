@@ -15,15 +15,18 @@ impl BuildGraph {
         let producers = builds
             .iter()
             .flat_map(|build| {
-                build.expected_outputs().iter().map(|(_, output)| {
-                    (output.clone(), build.derivation_path().to_vec())
-                })
+                build
+                    .expected_outputs()
+                    .iter()
+                    .map(|(_, output)| (output.clone(), build.derivation_path().to_vec()))
             })
             .collect::<BTreeMap<_, _>>();
         let dependencies = builds
             .iter()
             .map(|build| {
-                let dependencies = build.input_sources().iter()
+                let dependencies = build
+                    .input_sources()
+                    .iter()
                     .filter_map(|input| producers.get(input).cloned())
                     .collect();
                 (build.derivation_path().to_vec(), dependencies)
@@ -35,7 +38,10 @@ impl BuildGraph {
             valid,
         );
         Self {
-            pending: builds.into_iter().map(|build| (build.derivation_path().to_vec(), build)).collect(),
+            pending: builds
+                .into_iter()
+                .map(|build| (build.derivation_path().to_vec(), build))
+                .collect(),
             dependencies,
             priorities,
             running: BTreeSet::new(),
@@ -48,9 +54,15 @@ impl BuildGraph {
     }
 
     pub(super) fn next_ready(&mut self) -> Option<BuildRequest> {
-        let path = self.pending.keys()
+        let path = self
+            .pending
+            .keys()
             .filter(|path| self.dependencies[*path].is_subset(&self.completed))
-            .min_by(|left, right| self.priorities[*right].cmp(&self.priorities[*left]).then_with(|| left.cmp(right)))?
+            .min_by(|left, right| {
+                self.priorities[*right]
+                    .cmp(&self.priorities[*left])
+                    .then_with(|| left.cmp(right))
+            })?
             .clone();
         self.running.insert(path.clone());
         self.pending.remove(&path)
@@ -75,8 +87,15 @@ impl BuildGraph {
     ) -> Vec<BuildRequest> {
         let mut failed = Vec::new();
         loop {
-            let paths = self.pending.iter()
-                .filter(|(_, build)| build.input_sources().iter().any(|input| failed_outputs.contains(input)))
+            let paths = self
+                .pending
+                .iter()
+                .filter(|(_, build)| {
+                    build
+                        .input_sources()
+                        .iter()
+                        .any(|input| failed_outputs.contains(input))
+                })
                 .map(|(path, _)| path.clone())
                 .collect::<Vec<_>>();
             if paths.is_empty() {
@@ -84,7 +103,12 @@ impl BuildGraph {
             }
             for path in paths {
                 let build = self.pending.remove(&path).unwrap();
-                failed_outputs.extend(build.expected_outputs().iter().map(|(_, path)| path.clone()));
+                failed_outputs.extend(
+                    build
+                        .expected_outputs()
+                        .iter()
+                        .map(|(_, path)| path.clone()),
+                );
                 self.completed.insert(path);
                 failed.push(build);
             }
@@ -105,7 +129,9 @@ fn chain_priorities(
 ) -> BTreeMap<Vec<u8>, usize> {
     let mut priorities = BTreeMap::new();
     for path in topological.rev() {
-        let length = *priorities.entry(path.clone()).or_insert(usize::from(!valid.contains(&path)));
+        let length = *priorities
+            .entry(path.clone())
+            .or_insert(usize::from(!valid.contains(&path)));
         for dependency in &dependencies[&path] {
             let candidate = length + usize::from(!valid.contains(dependency));
             let priority = priorities.entry(dependency.clone()).or_default();
@@ -121,19 +147,29 @@ mod tests {
 
     #[test]
     fn shared_dependencies_take_longest_unbuilt_chain() {
-        let paths = [b"leaf".to_vec(), b"middle".to_vec(), b"root".to_vec(), b"other".to_vec()];
+        let paths = [
+            b"leaf".to_vec(),
+            b"middle".to_vec(),
+            b"root".to_vec(),
+            b"other".to_vec(),
+        ];
         let dependencies = BTreeMap::from([
             (paths[0].clone(), BTreeSet::new()),
             (paths[1].clone(), BTreeSet::from([paths[0].clone()])),
             (paths[2].clone(), BTreeSet::from([paths[1].clone()])),
             (paths[3].clone(), BTreeSet::from([paths[0].clone()])),
         ]);
-        let priorities = chain_priorities(paths.clone().into_iter(), &dependencies, &BTreeSet::new());
+        let priorities =
+            chain_priorities(paths.clone().into_iter(), &dependencies, &BTreeSet::new());
         assert_eq!(priorities[&paths[0]], 3);
         assert_eq!(priorities[&paths[1]], 2);
         assert_eq!(priorities[&paths[2]], 1);
         assert_eq!(priorities[&paths[3]], 1);
-        let priorities = chain_priorities(paths.clone().into_iter(), &dependencies, &BTreeSet::from([paths[1].clone()]));
+        let priorities = chain_priorities(
+            paths.clone().into_iter(),
+            &dependencies,
+            &BTreeSet::from([paths[1].clone()]),
+        );
         assert_eq!(priorities[&paths[0]], 2);
         assert_eq!(priorities[&paths[1]], 1);
     }

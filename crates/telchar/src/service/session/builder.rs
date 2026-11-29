@@ -241,6 +241,12 @@ impl<'a> SessionBuilder<'a> {
     }
 
     fn build(self) -> io::Result<SessionContext<'a>> {
+        if self.direct_store_max_concurrent_nodes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct store concurrency limit is invalid",
+            ));
+        }
         let missing = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -77,7 +77,11 @@ fn direct_store_node_limit_is_positive_and_requires_restart() {
     assert_eq!(configured.direct_store_max_concurrent_nodes(), 3);
     assert!(defaults.validate_static_ssh_reload(&configured).is_err());
     for value in ["0", "-1", "true"] {
-        fs::write(&path, format!("direct_store_max_concurrent_nodes = {value}\n")).unwrap();
+        fs::write(
+            &path,
+            format!("direct_store_max_concurrent_nodes = {value}\n"),
+        )
+        .unwrap();
         assert!(load(&environment).is_err());
     }
     fs::remove_dir_all(root).unwrap();

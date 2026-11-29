@@ -103,7 +103,10 @@ fn independent_stored_nodes_run_before_either_is_released() {
         .output()
         .unwrap();
     assert!(instantiated.status.success(), "{instantiated:?}");
-    let target = String::from_utf8(instantiated.stdout).unwrap().trim().to_owned();
+    let target = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
     let config = root.path().join("config.toml");
     fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 3\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 3\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
@@ -129,7 +132,16 @@ fn independent_stored_nodes_run_before_either_is_released() {
             && root.path().join("parallel-first").exists()
             && root.path().join("parallel-second").exists()
         {
-            assert_eq!(database.query_one("SELECT count(*) FROM shared_builds WHERE derivation_path = $1", &[&target]).unwrap().get::<_, i64>(0), 0);
+            assert_eq!(
+                database
+                    .query_one(
+                        "SELECT count(*) FROM shared_builds WHERE derivation_path = $1",
+                        &[&target]
+                    )
+                    .unwrap()
+                    .get::<_, i64>(0),
+                0
+            );
             observed_parallel = true;
             break;
         }
@@ -156,7 +168,10 @@ fn independent_stored_nodes_run_before_either_is_released() {
     drop(output);
     assert!(fixture.frontend.wait().unwrap().success());
     fixture.finish();
-    assert!(observed_parallel, "independent graph nodes did not run concurrently before release");
+    assert!(
+        observed_parallel,
+        "independent graph nodes did not run concurrently before release"
+    );
 }
 
 #[test]

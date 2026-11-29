@@ -9,7 +9,10 @@ pub(super) struct NodeLogs {
 
 impl NodeLogs {
     pub(super) fn new(sender: SyncSender<Vec<u8>>) -> Self {
-        Self { sender, truncated: false }
+        Self {
+            sender,
+            truncated: false,
+        }
     }
 
     pub(super) fn send(&mut self, chunk: &[u8], cancelled: &AtomicBool) -> io::Result<()> {
@@ -17,7 +20,10 @@ impl NodeLogs {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         if self.truncated {
-            match self.sender.try_send(crate::shared_build::LIVE_LOG_TRUNCATION_MARKER.to_vec()) {
+            match self
+                .sender
+                .try_send(crate::shared_build::LIVE_LOG_TRUNCATION_MARKER.to_vec())
+            {
                 Ok(()) => self.truncated = false,
                 Err(TrySendError::Full(_)) => return Ok(()),
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
@@ -40,7 +46,10 @@ impl NodeLogs {
 
 pub(super) fn prefix(path: &[u8], chunk: &[u8]) -> Vec<u8> {
     let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or(path);
-    let name = name.iter().position(|byte| *byte == b'-').map_or(name, |index| &name[index + 1..]);
+    let name = name
+        .iter()
+        .position(|byte| *byte == b'-')
+        .map_or(name, |index| &name[index + 1..]);
     let name = name.strip_suffix(b".drv").unwrap_or(name);
     let maximum = nix_worker_protocol::MAXIMUM_STRUCTURED_FRAME_MESSAGE_BYTES;
     let mut message = Vec::with_capacity((name.len() + chunk.len() + 3).min(maximum));
@@ -64,12 +73,18 @@ mod tests {
         logs.send(b"discarded", &cancelled).unwrap();
         assert_eq!(receiver.recv().unwrap(), b"first");
         logs.send(b"later", &cancelled).unwrap();
-        assert_eq!(receiver.recv().unwrap(), crate::shared_build::LIVE_LOG_TRUNCATION_MARKER);
+        assert_eq!(
+            receiver.recv().unwrap(),
+            crate::shared_build::LIVE_LOG_TRUNCATION_MARKER
+        );
         assert!(logs.finish());
     }
 
     #[test]
     fn concurrent_log_prefix_identifies_derivation() {
-        assert_eq!(prefix(b"/nix/store/hash-some-package.drv", b"building\n"), b"[some-package] building\n");
+        assert_eq!(
+            prefix(b"/nix/store/hash-some-package.drv", b"building\n"),
+            b"[some-package] building\n"
+        );
     }
 }
