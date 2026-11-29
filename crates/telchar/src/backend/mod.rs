@@ -317,6 +317,21 @@ impl BackendPool {
         self.inner.targets.iter()
     }
 
+    /// Current configured targets and their shared permit occupancy, under one lock.
+    pub(crate) fn capacity_snapshot(&self) -> Vec<(BackendTarget, usize, usize)> {
+        let permits = self.inner.permits.lock().unwrap_or_else(|p| p.into_inner());
+        self.inner
+            .targets
+            .iter()
+            .map(|target| {
+                let capacity = permits
+                    .get(target.name())
+                    .expect("configured backend has permits");
+                (target.clone(), capacity.maximum, capacity.active)
+            })
+            .collect()
+    }
+
     pub fn acquire(
         &self,
         system: &str,

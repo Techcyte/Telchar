@@ -779,6 +779,55 @@ pub fn read_shared_build_operational_counts(
     })
 }
 
+/// Reads a coherent demand snapshot without loading NARs, request bodies, or followers.
+pub fn read_shared_build_demand(
+    database: &(impl DatabaseSource + ?Sized),
+) -> Result<Vec<SharedBuildDemand>, SharedBuildError> {
+    let _database_operation =
+        telemetry::DatabaseOperation::start(stringify!(read_shared_build_demand));
+    if !database.is_configured() {
+        return Err(SharedBuildError(SharedBuildFailure::Configuration));
+    }
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    client
+        .query(
+            "SELECT build_request->>'system', (build_request->'required_system_features')::text,
+                count(*) FILTER (WHERE state = 'claimed'),
+                count(*) FILTER (WHERE state = 'running')
+         FROM shared_builds
+         WHERE build_request IS NOT NULL
+           AND ((state = 'claimed' AND queue_position IS NOT NULL) OR state = 'running')
+         GROUP BY build_request->>'system', build_request->'required_system_features'
+         ORDER BY 1, 2",
+            &[],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .into_iter()
+        .map(|row| {
+            let decode = || -> Result<SharedBuildDemand, SharedBuildFailure> {
+                let features: String = row.try_get(1).map_err(|_| SharedBuildFailure::Query)?;
+                Ok(SharedBuildDemand {
+                    system: row.try_get(0).map_err(|_| SharedBuildFailure::Query)?,
+                    features: serde_json::from_str(&features)
+                        .map_err(|_| SharedBuildFailure::Query)?,
+                    queued: u64::try_from(
+                        row.try_get::<_, i64>(2)
+                            .map_err(|_| SharedBuildFailure::Query)?,
+                    )
+                    .map_err(|_| SharedBuildFailure::Query)?,
+                    running: u64::try_from(
+                        row.try_get::<_, i64>(3)
+                            .map_err(|_| SharedBuildFailure::Query)?,
+                    )
+                    .map_err(|_| SharedBuildFailure::Query)?,
+                })
+            };
+            decode().map_err(SharedBuildError)
+        })
+        .collect()
+}
+
 pub fn read_active_shared_builds(
     database: &(impl DatabaseSource + ?Sized),
     limit: usize,

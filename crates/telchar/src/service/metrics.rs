@@ -1,4 +1,4 @@
-//! Defines bounded-cardinality OpenTelemetry instruments for gateway operations.
+//! Defines gateway OpenTelemetry instruments, including exact autoscaling labels.
 
 mod autoscaling;
 
@@ -1163,4 +1163,12 @@ pub fn emit_smoke_metrics() {
     nomad_execution_finished("smoke", Duration::from_millis(9), "succeeded");
     nomad_callback_started();
     nomad_callback_finished("succeeded");
+}
+
+/// Replaces sampled autoscaling demand/capacity after a successful complete read.
+pub fn refresh_autoscaling(
+    database: &(impl crate::persistence::DatabaseSource + ?Sized),
+    backends: &crate::backend::routing::ConfiguredBackends,
+) -> std::io::Result<()> {
+    autoscaling::refresh(database, backends)
 }

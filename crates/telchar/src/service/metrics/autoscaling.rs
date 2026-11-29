@@ -1,4 +1,6 @@
 //! Autoscaling snapshots: required labels for demand, offered labels for capacity.
+//! Label/signal design adapted from Mic92/nix-grpc-store (MIT), docs/farm.md
+//! "Autoscale builders": https://github.com/Mic92/nix-grpc-store.
 
 use std::collections::BTreeMap;
 
@@ -34,10 +36,96 @@ pub(super) struct Counts {
 }
 
 pub(super) fn snapshot(
-    _demand: &[SharedBuildDemand],
-    _capacity: impl IntoIterator<Item = (BackendTarget, usize, usize, bool)>,
+    demand: &[SharedBuildDemand],
+    capacity: impl IntoIterator<Item = (BackendTarget, usize, usize, bool)>,
 ) -> BTreeMap<Labels, Counts> {
-    BTreeMap::new()
+    let capacity = capacity.into_iter().collect::<Vec<_>>();
+    let mut counts = BTreeMap::<Labels, Counts>::new();
+    for (target, maximum, active, healthy) in &capacity {
+        let count = counts
+            .entry(Labels::new(target.system(), target.features()))
+            .or_default();
+        count.slots += *maximum as u64;
+        if *healthy {
+            count.free_slots += maximum.saturating_sub(*active) as u64;
+            count.healthy += 1;
+        }
+    }
+    for demand in demand {
+        let count = counts
+            .entry(Labels::new(&demand.system, &demand.features))
+            .or_default();
+        count.queued += demand.queued;
+        count.running += demand.running;
+        let features = demand
+            .features
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !capacity
+            .iter()
+            .any(|(target, _, _, _)| target.supports(&demand.system, &features))
+        {
+            count.unplaceable += demand.queued;
+        }
+    }
+    counts
+}
+
+// Observable gauges read the latest complete snapshot. Replacing the map removes
+// retired labels at collection time without retaining every historical label set.
+fn state() -> &'static std::sync::Mutex<BTreeMap<Labels, Counts>> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<Labels, Counts>>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(Default::default)
+}
+
+pub(super) fn refresh(
+    database: &(impl crate::persistence::DatabaseSource + ?Sized),
+    backends: &crate::backend::routing::ConfiguredBackends,
+) -> std::io::Result<()> {
+    let demand = crate::persistence::read_shared_build_demand(database)
+        .map_err(|_| std::io::Error::other("autoscaling demand snapshot failed"))?;
+    let counts = snapshot(&demand, backends.capacity_snapshot());
+    *state().lock().unwrap_or_else(|p| p.into_inner()) = counts;
+    static INSTRUMENTS: std::sync::OnceLock<Vec<opentelemetry::metrics::ObservableGauge<u64>>> =
+        std::sync::OnceLock::new();
+    INSTRUMENTS.get_or_init(|| {
+        let meter = opentelemetry::global::meter("telchar");
+        type Instrument = (&'static str, fn(&Counts) -> u64);
+        let instruments: [Instrument; 6] = [
+            ("telchar_sched_queued", |c| c.queued),
+            ("telchar_sched_unplaceable", |c| c.unplaceable),
+            ("telchar_sched_running", |c| c.running),
+            ("telchar_backend_slots", |c| c.slots),
+            ("telchar_backend_free_slots", |c| c.free_slots),
+            ("telchar_backends_healthy", |c| c.healthy),
+        ];
+        instruments
+            .into_iter()
+            .map(|(name, value)| {
+                meter
+                    .u64_observable_gauge(name)
+                    .with_callback(move |observer| {
+                        let counts = state().lock().unwrap_or_else(|p| p.into_inner());
+                        for (labels, counts) in counts.iter() {
+                            observer.observe(
+                                value(counts),
+                                &[
+                                    opentelemetry::KeyValue::new("system", labels.system.clone()),
+                                    opentelemetry::KeyValue::new(
+                                        "features",
+                                        labels.features.clone(),
+                                    ),
+                                ],
+                            );
+                        }
+                    })
+                    .build()
+            })
+            .collect()
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -163,6 +251,29 @@ mod tests {
             };
             assert_eq!(counts[&label].queued, 1);
             assert_eq!(counts[&label].unplaceable, 1);
+        }
+        let capacity = (0..130).map(|index| {
+            (
+                target(
+                    &format!("backend-{index}"),
+                    &format!("system-{index}"),
+                    &[&format!("feature-{index}"), "aaa"],
+                ),
+                2,
+                1,
+                true,
+            )
+        });
+        let counts = snapshot(&demand, capacity);
+        assert_eq!(counts.len(), 130);
+        for index in 0..130 {
+            let label = Labels {
+                system: format!("system-{index}"),
+                features: format!("aaa,feature-{index}"),
+            };
+            assert_eq!(counts[&label].unplaceable, 0);
+            assert_eq!(counts[&label].slots, 2);
+            assert_eq!(counts[&label].free_slots, 1);
         }
         assert!(snapshot(&[], []).is_empty());
     }

@@ -68,7 +68,7 @@ Public API domains:
 | Config model, TOML, validation | `service/config/` |
 | Transactional SSH inventory and Nomad token reload | `service/config_reload.rs` |
 | Backend/resource-profile selection | `backend/routing.rs` |
-| Metrics and phase boundaries | `service/metrics.rs`, `service/activity.rs` |
+| Metrics and phase boundaries | `service/metrics.rs`, `service/metrics/autoscaling.rs` (required-demand/offered-capacity snapshots), `service/activity.rs`; startup/maintenance wiring in `runtime.rs` |
 | Tracing/exporters | `crates/telchar-telemetry/src/lib.rs` |
 | Post-success hooks and durable delivery | `service/post_build_hook.rs`, `service/hook_delivery.rs` |
 
