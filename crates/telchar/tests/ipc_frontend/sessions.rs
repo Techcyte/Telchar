@@ -153,7 +153,19 @@ fn daemon_closes_authenticated_session_after_worker_timeout() {
 fn daemon_closes_authenticated_session_after_requester_disconnect() {
     let fixture = Fixture::start();
     let session_id = "disconnected-session";
-    let mut stream = UnixStream::connect(&fixture.socket).expect("raw frontend connects");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match UnixStream::connect(&fixture.socket) {
+            Ok(stream) => break stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("raw frontend connects: {error}"),
+        }
+    };
     IpcListener::send_envelope(
         &mut stream,
         &IpcEnvelope {
