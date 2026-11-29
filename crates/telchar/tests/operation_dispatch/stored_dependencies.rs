@@ -86,6 +86,80 @@ fn direct_store_results_select_requested_outputs() {
 }
 
 #[test]
+fn independent_stored_nodes_run_before_either_is_released() {
+    let root = tempfile::tempdir().unwrap();
+    let release = root.path().join("release");
+    let expression = format!(
+        r#"let
+          make = name: derivation {{ inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}/$name; while [ ! -e {} ]; do :; done; printf ready > $out" ]; }};
+          first = make "parallel-first";
+          second = make "parallel-second";
+        in derivation {{ name = "parallel-root"; inherit first second; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "read a < $first; read b < $second; printf '%s%s' $a $b > $out" ]; }}"#,
+        root.path().display(),
+        release.display()
+    );
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", &expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let target = String::from_utf8(instantiated.stdout).unwrap().trim().to_owned();
+    let config = root.path().join("config.toml");
+    fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 3\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 3\n").unwrap();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [("TELCHAR_CONFIG", config.display().to_string())],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 46);
+    write_integer(&mut input, 1);
+    write_string(&mut input, format!("{target}!out").as_bytes());
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut observed_parallel = false;
+    while Instant::now() < deadline {
+        let mut database = fixture.database.connect();
+        let running = database.query_one(
+            "SELECT count(*) FROM shared_builds WHERE state = 'running' AND (derivation_path LIKE '%-parallel-first.drv' OR derivation_path LIKE '%-parallel-second.drv')", &[]
+        ).unwrap().get::<_, i64>(0);
+        if running == 2
+            && root.path().join("parallel-first").exists()
+            && root.path().join("parallel-second").exists()
+        {
+            assert_eq!(database.query_one("SELECT count(*) FROM shared_builds WHERE derivation_path = $1", &[&target]).unwrap().get::<_, i64>(0), 0);
+            observed_parallel = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&release, b"release").unwrap();
+    loop {
+        let frame = read_integer(&mut output);
+        if frame == nix_worker_protocol::STDERR_NEXT {
+            read_string(&mut output);
+        } else {
+            assert_eq!(frame, STDERR_LAST);
+            break;
+        }
+    }
+    assert_eq!(read_integer(&mut output), 1);
+    assert_eq!(read_string(&mut output), format!("{target}!out"));
+    let status = read_integer(&mut output);
+    let message = read_string(&mut output);
+    assert_eq!(status, 0, "{message}");
+    assert!(message.is_empty());
+    read_result_tail(&mut output, 1);
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    fixture.finish();
+    assert!(observed_parallel, "independent graph nodes did not run concurrently before release");
+}
+
+#[test]
 fn several_stored_targets_share_one_execution() {
     let expression = r#"let
       leaf = derivation { name = "telchar-multiple-leaf"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf leaf > $out" ]; };

@@ -19,7 +19,9 @@ static DERIVATION_LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static OUTPUT_LEASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 mod builder;
+mod graph;
 mod input;
+mod logs;
 mod output;
 
 pub use builder::SessionBuilder;
@@ -58,6 +60,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
         shared_builds,
         shared_build_scheduler,
         scheduling_limits,
+        direct_store_max_concurrent_nodes: _,
+        node_resources: _,
     } = context;
     let mut output = output::SessionOutput::new(output);
     let store_directory = crate::service::disk_reserve::gateway_store_directory()?;

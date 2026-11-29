@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) struct NodeResources {
+    pub gateway_store: crate::store::runtime::GatewayStoreRuntime,
+    pub backends: crate::backend::routing::ConfiguredBackends,
+    pub shared_builds: std::sync::Arc<crate::shared_build::SharedBuildRegistry>,
+}
+
 pub struct SessionBuilder<'a> {
     input: std::os::unix::net::UnixStream,
     output: std::os::unix::net::UnixStream,
@@ -11,6 +17,8 @@ pub struct SessionBuilder<'a> {
     stored_build_limits: Option<crate::build::StoredBuildLimits>,
     direct_store_keep_going: bool,
     direct_store_continue_after_failure: bool,
+    direct_store_max_concurrent_nodes: usize,
+    node_resources: Option<NodeResources>,
     store_query: Option<&'a mut dyn QueryValidPathsStore>,
     build_executor: Option<&'a mut dyn BuildBackend>,
     store_export: Option<&'a mut dyn crate::store::export::StoreExportBackend>,
@@ -44,6 +52,8 @@ pub(super) struct SessionContext<'a> {
     pub stored_build_limits: crate::build::StoredBuildLimits,
     pub direct_store_keep_going: bool,
     pub direct_store_continue_after_failure: bool,
+    pub direct_store_max_concurrent_nodes: usize,
+    pub node_resources: NodeResources,
     pub store_query: &'a mut dyn QueryValidPathsStore,
     pub build_executor: &'a mut dyn BuildBackend,
     pub store_export: &'a mut dyn crate::store::export::StoreExportBackend,
@@ -83,6 +93,8 @@ impl<'a> SessionBuilder<'a> {
             stored_build_limits: None,
             direct_store_keep_going: false,
             direct_store_continue_after_failure: true,
+            direct_store_max_concurrent_nodes: 8,
+            node_resources: None,
             store_query: None,
             build_executor: None,
             store_export: None,
@@ -104,6 +116,22 @@ impl<'a> SessionBuilder<'a> {
             shared_build_scheduler: None,
             scheduling_limits: None,
         }
+    }
+
+    pub fn direct_store_execution(
+        mut self,
+        maximum_nodes: usize,
+        gateway_store: crate::store::runtime::GatewayStoreRuntime,
+        backends: crate::backend::routing::ConfiguredBackends,
+        shared_builds: std::sync::Arc<crate::shared_build::SharedBuildRegistry>,
+    ) -> Self {
+        self.direct_store_max_concurrent_nodes = maximum_nodes;
+        self.node_resources = Some(NodeResources {
+            gateway_store,
+            backends,
+            shared_builds,
+        });
+        self
     }
 
     pub fn stored_build_limits(mut self, value: crate::build::StoredBuildLimits) -> Self {
@@ -230,6 +258,8 @@ impl<'a> SessionBuilder<'a> {
             stored_build_limits: self.stored_build_limits.ok_or_else(missing)?,
             direct_store_keep_going: self.direct_store_keep_going,
             direct_store_continue_after_failure: self.direct_store_continue_after_failure,
+            direct_store_max_concurrent_nodes: self.direct_store_max_concurrent_nodes,
+            node_resources: self.node_resources.ok_or_else(missing)?,
             store_query: self.store_query.ok_or_else(missing)?,
             build_executor: self.build_executor.ok_or_else(missing)?,
             store_export: self.store_export.ok_or_else(missing)?,

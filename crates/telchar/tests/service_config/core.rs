@@ -64,6 +64,26 @@ fn stored_build_limits_are_validated_and_require_restart() {
 }
 
 #[test]
+fn direct_store_node_limit_is_positive_and_requires_restart() {
+    let mut environment = Environment::default();
+    let root = fixture_root("direct-store-node-limit");
+    let path = root.join("telchar.toml");
+    environment.set("TELCHAR_CONFIG", &path);
+    fs::write(&path, "").unwrap();
+    let defaults = load(&environment).unwrap();
+    assert_eq!(defaults.direct_store_max_concurrent_nodes(), 8);
+    fs::write(&path, "direct_store_max_concurrent_nodes = 3\n").unwrap();
+    let configured = load(&environment).unwrap();
+    assert_eq!(configured.direct_store_max_concurrent_nodes(), 3);
+    assert!(defaults.validate_static_ssh_reload(&configured).is_err());
+    for value in ["0", "-1", "true"] {
+        fs::write(&path, format!("direct_store_max_concurrent_nodes = {value}\n")).unwrap();
+        assert!(load(&environment).is_err());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn direct_store_failure_policy_defaults_and_requires_restart() {
     let mut environment = Environment::default();
     let root = fixture_root("direct-store-policy");

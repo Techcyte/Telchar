@@ -1,0 +1,140 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::build::BuildRequest;
+
+pub(super) struct BuildGraph {
+    pending: BTreeMap<Vec<u8>, BuildRequest>,
+    dependencies: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+    priorities: BTreeMap<Vec<u8>, usize>,
+    running: BTreeSet<Vec<u8>>,
+    completed: BTreeSet<Vec<u8>>,
+}
+
+impl BuildGraph {
+    pub(super) fn new(builds: Vec<BuildRequest>, valid: &BTreeSet<Vec<u8>>) -> Self {
+        let producers = builds
+            .iter()
+            .flat_map(|build| {
+                build.expected_outputs().iter().map(|(_, output)| {
+                    (output.clone(), build.derivation_path().to_vec())
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
+        let dependencies = builds
+            .iter()
+            .map(|build| {
+                let dependencies = build.input_sources().iter()
+                    .filter_map(|input| producers.get(input).cloned())
+                    .collect();
+                (build.derivation_path().to_vec(), dependencies)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let priorities = chain_priorities(
+            builds.iter().map(|build| build.derivation_path().to_vec()),
+            &dependencies,
+            valid,
+        );
+        Self {
+            pending: builds.into_iter().map(|build| (build.derivation_path().to_vec(), build)).collect(),
+            dependencies,
+            priorities,
+            running: BTreeSet::new(),
+            completed: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn priorities(&self) -> &BTreeMap<Vec<u8>, usize> {
+        &self.priorities
+    }
+
+    pub(super) fn next_ready(&mut self) -> Option<BuildRequest> {
+        let path = self.pending.keys()
+            .filter(|path| self.dependencies[*path].is_subset(&self.completed))
+            .min_by(|left, right| self.priorities[*right].cmp(&self.priorities[*left]).then_with(|| left.cmp(right)))?
+            .clone();
+        self.running.insert(path.clone());
+        self.pending.remove(&path)
+    }
+
+    pub(super) fn complete(&mut self, path: Vec<u8>) {
+        self.running.remove(&path);
+        self.completed.insert(path);
+    }
+
+    pub(super) fn running(&self) -> usize {
+        self.running.len()
+    }
+
+    pub(super) fn pending(&self) -> impl Iterator<Item = &BuildRequest> {
+        self.pending.values()
+    }
+
+    pub(super) fn dependency_failures(
+        &mut self,
+        failed_outputs: &mut BTreeSet<Vec<u8>>,
+    ) -> Vec<BuildRequest> {
+        let mut failed = Vec::new();
+        loop {
+            let paths = self.pending.iter()
+                .filter(|(_, build)| build.input_sources().iter().any(|input| failed_outputs.contains(input)))
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
+            if paths.is_empty() {
+                break;
+            }
+            for path in paths {
+                let build = self.pending.remove(&path).unwrap();
+                failed_outputs.extend(build.expected_outputs().iter().map(|(_, path)| path.clone()));
+                self.completed.insert(path);
+                failed.push(build);
+            }
+        }
+        failed
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.running.is_empty()
+    }
+}
+
+// Mic92's nix-grpc-store (MIT), docs/farm.md, describes longest-chain priority.
+fn chain_priorities(
+    topological: impl DoubleEndedIterator<Item = Vec<u8>>,
+    dependencies: &BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+    valid: &BTreeSet<Vec<u8>>,
+) -> BTreeMap<Vec<u8>, usize> {
+    let mut priorities = BTreeMap::new();
+    for path in topological.rev() {
+        let length = *priorities.entry(path.clone()).or_insert(usize::from(!valid.contains(&path)));
+        for dependency in &dependencies[&path] {
+            let candidate = length + usize::from(!valid.contains(dependency));
+            let priority = priorities.entry(dependency.clone()).or_default();
+            *priority = (*priority).max(candidate);
+        }
+    }
+    priorities
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_dependencies_take_longest_unbuilt_chain() {
+        let paths = [b"leaf".to_vec(), b"middle".to_vec(), b"root".to_vec(), b"other".to_vec()];
+        let dependencies = BTreeMap::from([
+            (paths[0].clone(), BTreeSet::new()),
+            (paths[1].clone(), BTreeSet::from([paths[0].clone()])),
+            (paths[2].clone(), BTreeSet::from([paths[1].clone()])),
+            (paths[3].clone(), BTreeSet::from([paths[0].clone()])),
+        ]);
+        let priorities = chain_priorities(paths.clone().into_iter(), &dependencies, &BTreeSet::new());
+        assert_eq!(priorities[&paths[0]], 3);
+        assert_eq!(priorities[&paths[1]], 2);
+        assert_eq!(priorities[&paths[2]], 1);
+        assert_eq!(priorities[&paths[3]], 1);
+        let priorities = chain_priorities(paths.clone().into_iter(), &dependencies, &BTreeSet::from([paths[1].clone()]));
+        assert_eq!(priorities[&paths[0]], 2);
+        assert_eq!(priorities[&paths[1]], 1);
+    }
+}
