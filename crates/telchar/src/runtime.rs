@@ -627,6 +627,7 @@ fn run_daemon() -> io::Result<()> {
     let operational_counts = telchar::persistence::read_shared_build_operational_counts(&database)
         .map_err(|_| invalid("shared build metric reconciliation failed"))?;
     telchar::service::metrics::record_shared_build_operational_counts(operational_counts);
+    telchar::service::metrics::refresh_autoscaling(&database, &configured_backends)?;
     let monitoring_derivations = reconciliation.monitoring_derivations;
     let backends = telchar::backend::routing::ReloadableBackends::new(configured_backends);
     let mut registry = telchar::shared_build::SharedBuildRegistry::new();
@@ -789,9 +790,9 @@ fn run_daemon() -> io::Result<()> {
             maintenance_interval,
             Arc::clone(&singleton_ownership),
             move || {
-                maintenance_backends
-                    .snapshot()
-                    .reconcile_nomad_capacity(&maintenance_database)?;
+                let backends = maintenance_backends.snapshot();
+                backends.reconcile_nomad_capacity(&maintenance_database)?;
+                telchar::service::metrics::refresh_autoscaling(&maintenance_database, &backends)?;
                 let mut backend = maintenance_gateway_store.retention()?;
                 telchar::service::hook_delivery::reconcile_released_roots(
                     &maintenance_database,

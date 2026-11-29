@@ -1452,31 +1452,56 @@ fn autoscaling_demand_counts_shared_executions_and_restores_after_restart() {
     telchar::persistence::migrate(fixture.url()).unwrap();
     let request = durable_build_request();
     let derivation = std::str::from_utf8(request.derivation_path()).unwrap();
-    let read = |fixture: &PostgresFixture| telchar::persistence::read_shared_build_demand(fixture.url()).unwrap();
+    let read = |fixture: &PostgresFixture| {
+        telchar::persistence::read_shared_build_demand(fixture.url()).unwrap()
+    };
     assert!(read(&fixture).is_empty());
-    let claim = || telchar::persistence::claim_shared_build_with_request(
-        fixture.url(), derivation, &request.shared_build_digest(), "local", BackendKind::Local,
-        BackendKind::Local.capabilities(), None,
-        &["/nix/store/22222222222222222222222222222222-shared"], &request,
-    ).unwrap();
+    let claim = || {
+        telchar::persistence::claim_shared_build_with_request(
+            fixture.url(),
+            derivation,
+            &request.shared_build_digest(),
+            "local",
+            BackendKind::Local,
+            BackendKind::Local.capabilities(),
+            None,
+            &["/nix/store/22222222222222222222222222222222-shared"],
+            &request,
+        )
+        .unwrap()
+    };
     claim();
     assert!(read(&fixture).is_empty(), "claim is not queue admission");
     claim(); // Equivalent follower does not add a shared execution.
     telchar::persistence::enqueue_shared_build(fixture.url(), derivation, "quota", 4).unwrap();
     let queued = vec![telchar::persistence::SharedBuildDemand {
-        system: "x86_64-linux".into(), features: vec![], queued: 1, running: 0,
+        system: "x86_64-linux".into(),
+        features: vec![],
+        queued: 1,
+        running: 0,
     }];
     assert_eq!(read(&fixture), queued);
     fixture.restart();
     assert_eq!(read(&fixture), queued);
     telchar::persistence::start_shared_build(fixture.url(), derivation).unwrap();
-    assert_eq!(read(&fixture), [telchar::persistence::SharedBuildDemand {
-        system: "x86_64-linux".into(), features: vec![], queued: 0, running: 1,
-    }]);
+    assert_eq!(
+        read(&fixture),
+        [telchar::persistence::SharedBuildDemand {
+            system: "x86_64-linux".into(),
+            features: vec![],
+            queued: 0,
+            running: 1,
+        }]
+    );
     telchar::persistence::collect_shared_build(fixture.url(), derivation).unwrap();
     assert!(read(&fixture).is_empty(), "collecting is not running");
     telchar::persistence::complete_shared_build_failure(
-        fixture.url(), derivation, "fixture", &serde_json::json!({}), Duration::from_secs(60),
-    ).unwrap();
+        fixture.url(),
+        derivation,
+        "fixture",
+        &serde_json::json!({}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     assert!(read(&fixture).is_empty());
 }

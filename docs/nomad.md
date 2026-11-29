@@ -263,3 +263,116 @@ Profiles do not infer CPU, memory, priority, or placement from derivation/closur
 Limits bound profile and constraint counts and field sizes, manifest count and bytes, individual and aggregate NAR sizes, metadata, buffers, per-frame log bytes, per-attached-session live-log queues, idle time, total runtime, connection lifetime, authentication, replay retention, and diagnostics. The callback enforces setup and output-collection phase deadlines in addition to the total connection lifetime. Reconnect limits remain strict configuration input but are not yet enforced because the current worker does not reconnect. Unknown fields or unsafe credential files fail startup.
 
 Consult `crates/telchar/tests/service_config.rs` for complete exercised TOML examples until a generated configuration reference exists.
+
+## Autoscaling
+
+Telchar emits [required-demand and offered-capacity gauges](metrics.md#autoscaling-signals),
+not scaling actions. Export OTLP through your collector to Prometheus/Mimir first;
+there is no Telchar scrape endpoint. The following templates assume a single
+active gateway selected with `service_name="telchar"` in the collector's Prometheus
+translation (adjust that resource selector to your collector configuration).
+They adapt the queued-minus-unplaceable pattern from Mic92's MIT-licensed
+[nix-grpc-store, Autoscale builders](https://github.com/Mic92/nix-grpc-store/blob/master/docs/farm.md).
+
+For a plain x86 pool, define this recording rule in your Prometheus-compatible
+backend. All selected required label sets must actually be serviceable by the
+pool you scale. `features=""` is an explicit no-feature requirement, not a wildcard.
+
+```yaml
+groups:
+  - name: telchar-autoscaling
+    rules:
+      - record: telchar:placeable_queued:x86_plain
+        expr: |
+          sum(clamp_min(
+            telchar_sched_queued{service_name="telchar",system="x86_64-linux",features=""}
+            - telchar_sched_unplaceable{service_name="telchar",system="x86_64-linux",features=""},
+            0
+          )) or vector(0)
+```
+
+`or vector(0)` makes a disappeared label set an empty queue. Protect the controller
+with a separate gateway/collector freshness alert and pause scaling on telemetry
+outage; otherwise that same fallback hides an outage. Size evaluation/cooldown for
+the 30-second release refresh, collector export and infrastructure startup time.
+
+A **Nomad Autoscaler** policy for an operator-managed AWS ASG of Nomad clients
+(using its Prometheus APM, threshold strategy and aws-asg target plugins):
+
+```hcl
+scaling "telchar-x86-clients" {
+  enabled = true
+  min     = 1
+  max     = 10
+  policy {
+    evaluation_interval = "30s"
+    cooldown            = "5m"
+    check "placeable-queue" {
+      source = "prometheus"
+      query  = "telchar:placeable_queued:x86_plain"
+      strategy "threshold" {
+        lower_bound = 1
+        upper_bound = 4
+        delta       = 1
+      }
+    }
+    target "aws-asg" {
+      aws_asg_name        = "telchar-x86-clients"
+      node_class          = "telchar-x86"
+      node_drain_deadline  = "1h"
+      node_purge          = "false"
+      node_selector_strategy = "empty_ignore_system"
+    }
+  }
+}
+```
+
+This adds/removes one client outside the queue bounds; configure plugin credentials,
+region, node class, drain behavior and permissions in your Autoscaler deployment.
+It scales infrastructure, **not** Telchar's deterministic per-build batch jobs or
+`maximum_concurrent_builds`. Do not autoscale those generated jobs' group counts.
+A configured Nomad backend can remain healthy and have logical slots even when
+its cluster lacks physical capacity; also watch `telchar.nomad.pending` and
+placement latency. Fixed backend slot limits may still bound throughput after
+adding clients. A pool at zero can still be placeable if its Nomad backend remains
+configured; removing the last compatible configured backend makes demand
+unplaceable and suppresses this signal.
+
+A **KEDA** `ScaledObject` can use the same rule for a deployment-owned Kubernetes
+builder Deployment (not a Telchar Nomad job). The Prometheus trigger is:
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: telchar-x86-builders
+spec:
+  scaleTargetRef:
+    name: telchar-x86-builders
+  pollingInterval: 30
+  cooldownPeriod: 300
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        metricName: telchar_placeable_queue_x86_plain
+        query: telchar:placeable_queued:x86_plain
+        threshold: "4"
+        activationThreshold: "0"
+```
+
+Builder discovery/inventory refresh, authorization and termination/drain integration
+must be supplied by that deployment. KEDA does not manage Nomad nodes. These are
+integration templates, not a deployment qualified against live AWS/Nomad/Kubernetes.
+
+**Do not join capacity and demand blindly on feature equality.** A builder offering
+`big-parallel,kvm` may serve no-feature or `kvm` demand, unless its mandatory features
+exclude those requests. Multiple pools can serve the same demand; select ownership
+explicitly to avoid scaling each pool for the same queue. `builtin` requirements
+are architecture-independent, not native x86/ARM capacity. Running is labelled by
+requirements, unlike capacity. Queue emptiness is never proof workers are idle:
+wait for running/collecting work and drain before destroying clients. Preserve
+exact backend identities for in-flight recovery; autoscaling must not redirect or
+resubmit active work.

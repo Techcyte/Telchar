@@ -22,7 +22,7 @@ Event `worker.direct_store.continued` records early response followed by detache
 
 For direct-store graph sizing, INFO `gateway.stored_graph.admitted` records distinct `nodes`, peak `depth`, unique loaded `derivation_bytes`, and `node_limit`/`depth_limit`/`byte_limit`. Compare admission fields with startup event `gateway.stored_graph.configured`; WARN `gateway.stored_graph.failed` carries the rejection phase. These are structured events, not per-path metric series. The [direct-store example](../examples/direct-store/README.md#inspect-admitted-graph-limits) explains pruning and the depth-128 example cap.
 
-Attributes are bounded: configured backend name/kind, operation, outcome, failure class, direction, cache result, build mode, and fixed-output presence. Never label requester/quota identity, request/trace IDs, derivation/store paths, shared-build keys, execution/allocation IDs, credentials, endpoints, namespaces, or arbitrary errors.
+Except for the exact configuration/admission-derived autoscaling dimensions below, attributes are bounded: configured backend name/kind, operation, outcome, failure class, direction, cache result, build mode, and fixed-output presence. Never label requester/quota identity, request/trace IDs, derivation/store paths, shared-build keys, execution/allocation IDs, credentials, endpoints, namespaces, or arbitrary errors.
 
 ## Terminology
 

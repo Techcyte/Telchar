@@ -6,6 +6,31 @@ mod admission_tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn autoscaling_capacity_tracks_shared_permits_across_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("service.toml");
+        std::fs::write(&path, "[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 2\n").unwrap();
+        let config = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
+        let initial = ConfiguredBackends::new(&config, None).unwrap();
+        let permit = initial
+            .inner
+            .pool
+            .acquire_target("local", std::time::Duration::ZERO)
+            .unwrap();
+        let replacement = ConfiguredBackends::new(&config, None)
+            .unwrap()
+            .retain_runtime_state(&config, &initial)
+            .unwrap();
+        for generation in [&initial, &replacement] {
+            let capacity = generation.capacity_snapshot();
+            assert_eq!(capacity.len(), 1);
+            assert_eq!((capacity[0].1, capacity[0].2, capacity[0].3), (2, 1, true));
+        }
+        drop(permit);
+        assert_eq!(replacement.capacity_snapshot()[0].2, 0);
+    }
+
+    #[test]
     fn reload_preserves_occupied_objects_and_consumed_rate_tokens() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("service.toml");
@@ -296,6 +321,26 @@ impl ConfiguredBackends {
 
     pub fn targets(&self) -> impl Iterator<Item = &crate::backend::BackendTarget> {
         self.inner.pool.targets()
+    }
+
+    pub(crate) fn capacity_snapshot(
+        &self,
+    ) -> Vec<(crate::backend::BackendTarget, usize, usize, bool)> {
+        let capacity = self.inner.pool.capacity_snapshot();
+        let schedulable = self
+            .inner
+            .schedulable_static_ssh
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        capacity
+            .into_iter()
+            .map(|(target, maximum, active)| {
+                let healthy = target.kind() != BackendKind::StaticSsh
+                    || (schedulable.contains(target.name())
+                        && self.inner.static_ssh_health.is_ready(target.name()));
+                (target, maximum, active, healthy)
+            })
+            .collect()
     }
 
     pub fn static_ssh_health(&self) -> crate::backend::static_ssh::StaticSshHealth {
