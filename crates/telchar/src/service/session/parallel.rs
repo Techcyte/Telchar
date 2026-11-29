@@ -142,10 +142,28 @@ pub(super) fn execute_graph(
                         .completed("failed", Vec::new());
                 }
             }
+            let mut ready = Vec::new();
             while !stopped && graph.running() < context.maximum_nodes {
-                let Some(mut build) = graph.next_ready() else {
+                let Some(build) = graph.next_ready() else {
                     break;
                 };
+                ready.push(build);
+            }
+            let paths = ready
+                .iter()
+                .map(|build| {
+                    std::str::from_utf8(build.derivation_path()).expect("admitted derivation path")
+                })
+                .collect::<Vec<_>>();
+            let preparations = match context.scheduler.stage_ready_nodes(&paths) {
+                Ok(preparations) => preparations,
+                Err(error) => {
+                    fatal = Some(NodeSessionFatal::Io(error));
+                    cancelled.store(true, Ordering::Release);
+                    break;
+                }
+            };
+            for (mut build, preparation) in ready.into_iter().zip(preparations) {
                 let path = build.derivation_path().to_vec();
                 if let Some(audit) = audit {
                     audits.insert(
@@ -201,6 +219,7 @@ pub(super) fn execute_graph(
                                     requested_system: &system,
                                     request_started: None,
                                     request_backend_counts: backend_counts,
+                                    preparation: Some(preparation),
                                 },
                                 &mut build,
                                 NodeIo {

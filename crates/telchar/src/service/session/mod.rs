@@ -104,6 +104,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     output_retention, maximum_retained_input_bytes, disk_reserve, disk_probe,
                     store_directory: &store_directory, shared_builds, shared_build_scheduler,
                     request_backend_counts: std::collections::BTreeMap::new(),
+                    preparation: None,
                     scheduling_limits, build_mode: $build_mode, requested_system: $requested_system,
                     request_started: (!$collect).then_some(request_started),
                 },

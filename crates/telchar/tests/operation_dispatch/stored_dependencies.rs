@@ -333,8 +333,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
             r#"let
           failed = derivation {{ name = "multiple-failed-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
           dependent = derivation {{ name = "multiple-dependent-{name}"; inherit failed; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf dependent > $out" ]; }};
-          candidates = builtins.genList (index: derivation {{ name = "multiple-unrelated-{name}-${{toString index}}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }}) 64;
-          unrelated = builtins.head (builtins.filter (candidate: builtins.lessThan failed.drvPath candidate.drvPath) candidates);
+          unrelated = derivation {{ name = "multiple-unrelated-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
         in [ failed dependent unrelated ]"#
         );
         let expression = if dependency_failure {
@@ -762,9 +761,9 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
         let expression = format!(
             r#"let
           failed = derivation {{ name = "disconnected-failure-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; exit 7" ]; }};
-          candidates = builtins.genList (index: derivation {{ name = "disconnected-unrelated-{continuation}-${{toString index}}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }}) 64;
-          unrelated = builtins.head (builtins.filter (candidate: builtins.lessThan failed.drvPath candidate.drvPath) candidates);
-        in [ failed unrelated ]"#,
+          dependent = derivation {{ name = "disconnected-dependent-{continuation}"; inherit failed; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf dependent > $out" ]; }};
+          unrelated = derivation {{ name = "disconnected-unrelated-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
+        in [ failed unrelated dependent ]"#,
             started.display(),
             release.display()
         );
@@ -788,7 +787,7 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
         let mut output = fixture.frontend.stdout.take().unwrap();
         complete_handshake(&mut input, &mut output);
         write_integer(&mut input, 46);
-        write_integer(&mut input, 2);
+        write_integer(&mut input, targets.len() as u64);
         for target in &targets {
             write_string(&mut input, format!("{target}!out").as_bytes());
         }
