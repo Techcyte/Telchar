@@ -51,6 +51,7 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub shared_builds: &'a crate::shared_build::SharedBuildRegistry,
     pub shared_build_scheduler: &'a crate::shared_build::scheduler::SharedBuildScheduler,
     pub scheduling_limits: crate::service::config::SchedulingLimits,
+    pub request_backend_counts: std::collections::BTreeMap<String, usize>,
     pub build_mode: u64,
     pub requested_system: &'a [u8],
     /// Only single-node requests record a request-level execution error here.
@@ -71,9 +72,9 @@ pub(super) enum NodeSessionFatal {
         rejection: &'static str,
         message: String,
     },
-    /// Preserve pre-existing unframed I/O propagation at the session boundary.
+    /// Unframed I/O errors propagate at the session boundary.
     Io(io::Error),
-    /// Today's detached execution/validation error terminates without a response.
+    /// Detached execution/validation errors terminate the session without a response.
     Detached,
 }
 
@@ -124,6 +125,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         shared_builds,
         shared_build_scheduler,
         scheduling_limits,
+        request_backend_counts: _,
         build_mode,
         requested_system,
         request_started,
@@ -1407,6 +1409,7 @@ mod tests {
                 shared_builds: &registry,
                 shared_build_scheduler: &scheduler,
                 scheduling_limits: crate::service::config::SchedulingLimits::new(4, 1).unwrap(),
+                request_backend_counts: std::collections::BTreeMap::new(),
                 build_mode: 0,
                 requested_system: b"x86_64-linux",
                 request_started: None,
