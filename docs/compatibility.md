@@ -6,7 +6,7 @@ A matching worker-protocol version is not enough. Support requires executable co
 
 The release suite uses stock Nix and Lix from pinned nixpkgs (`flake.lock`) on `x86_64-linux`. Both exercise `ssh-ng` ingress and local builds: classic input-addressed, flat and recursive SHA-256 fixed-output, and wrong-hash failure. The Nix fixture asserts its package version; the Lix fixture identifies Lix without asserting a version.
 
-Nix **2.36.0** is also verified on `x86_64-linux` against pinned 2.34.9 gateway and worker daemons. Its check-only package leaves product packages and the development shell unchanged. See the [qualification report](nix-2-36-qualification.md).
+Nix **2.36.0** is also verified on `x86_64-linux` against pinned 2.34.9 gateway and worker daemons. Its check-only package leaves product packages and the development shell unchanged. Both clients use protocol 1.38; captured build requests and fixture derivations match, while 2.36 omits empty uploads and advertises additional handshake features Telchar does not offer. Qualification is trusted-client, x86-only; ARM labels in routing fixtures do not prove native ARM execution. This does not qualify 2.36 gateway/worker daemons or untrusted offload.
 
 Supported:
 
@@ -98,14 +98,10 @@ installables evaluated with `--eval-store auto` can return output paths. `direct
 This does not qualify macOS clients or Lix 2.96. Only classic input-addressed and
 fixed-output derivations are supported. The `nixos-direct-store-dependencies` contract uses
 separate x86 gateway/builder stores and ARM platform labels with x86 executables;
-it qualifies routing, not native ARM execution. Its wide-graph contract passes
-with three cold ready leaves exceeding a graph cap of two, with backend and Nix
-capacity of three. It observes two durable running nodes **and two builder-written
-start files before release**, leaves the third leaf and dependent root unstarted,
-then verifies all prerequisites succeeded before the gated root runs. Database
-`running` counts alone do not prove concurrent Nix builds. The named VM check and
-`workspace-tests` pass with local-only builders; scheduler and routing tests cover
-request fairness, coalesced maximum priority and request-local placement.
+it qualifies routing, not native ARM execution. The wide-graph contract verifies
+actual builder concurrency stays within the graph cap and dependents wait for
+prerequisites. Database `running` counts alone do not prove concurrent Nix builds.
+Scheduler/routing tests cover request fairness, coalesced priority and placement.
 
 The [direct-store example](../examples/direct-store/README.md) uses client-side
 evaluation and optional signature-enforced copy-back. Its dedicated
@@ -142,7 +138,7 @@ An approved AMD64 cluster qualification used isolated PostgreSQL, container-priv
 
 ## Cascading gateways
 
-`nixos-cascading` passes. Historical full-workspace qualification hit a timeout in the retired `microvm_ownership_recovery` interruption contract, although its focused run passed. Neither establishes full-workspace qualification for the current revision.
+`nixos-cascading` verifies two gateways; it is not qualification of every backend or recovery topology.
 
 A static SSH backend can target another gateway's restricted `serve-stdio` ingress:
 
@@ -168,14 +164,6 @@ There is no cross-gateway loop detection or hop limit. Nix delegation protection
 ## Autoscaling boundary
 
 [Autoscaling gauges](metrics.md#autoscaling-signals) observe existing scheduling; they add no client protocol, backend, or infrastructure provisioning support. [Nomad Autoscaler and KEDA examples](nomad.md#autoscaling) are operator integration templates, not live deployment qualification. Demand uses admitted requirements (including `builtin`); capacity uses native backend systems/offers. Feature equality is not backend compatibility.
-
-## Performance comparisons
-
-The [daemon transport benchmark](benchmarks.md) uses pinned stock Nix, classic
-input-addressed graphs, independent VM stores and a local HTTP cache across four
-plain-daemon/Telchar transport modes. Qualification status and measurement limits
-live in that report. Benchmark presence is not additional client, platform or
-protocol compatibility evidence.
 
 ## Expanding support
 

@@ -151,7 +151,7 @@ The worker also has native `aarch64-linux` packages. On an ARM host (or with con
 nix build --no-link --builders '' .#packages.aarch64-linux.telchar-nomad-worker-oci
 ```
 
-See [ARM images](docs/arm-nomad-images.md) for publication and deployment details.
+See [ARM64 worker images](docs/nomad.md#arm64-worker-image) for publication and deployment details.
 
 Images are published under `ghcr.io/techcyte/` as `telchar`, `telchar-nomad-worker`, `telchar-nix-daemon`, and `telchar-ssh-ingress`. Use an exact release tag (`YYYY.M.PATCH`) or `main` for an unreleased main build. Gateway and worker images contain application runtimes; the daemon image supplies an isolated store sidecar, and the ingress image supplies restricted SSH access.
 

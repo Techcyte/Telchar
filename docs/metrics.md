@@ -240,14 +240,9 @@ Useful service-level views include:
 
 Counter totals and histogram counts accumulate within a process lifetime; gauges generally show current process state. Queue/running/collecting gauges start from PostgreSQL after recovery and follow committed transitions. Backend/session limits are set at composition; active session, permit, Nomad, and callback gauges track runtime operations.
 
-## Benchmark accounting
-
-The [daemon transport benchmark](benchmarks.md) measures wall time and packet
-bytes across plain Nix and Telchar modes. Its Ethernet/TCP counts include control
-traffic and retransmissions; `telchar.transfer.bytes` measures successful exact
-NAR bodies instead. Do not compare these as the same byte quantity. Independent
-client stores and a file-gated witness separate gateway coalescing from
-originating-daemon locks; gated durations are not performance samples.
+`telchar.transfer.bytes` counts successful NAR bodies, not Ethernet/TCP traffic.
+Packet captures include control traffic and retransmissions; do not compare those
+totals as the same byte quantity.
 
 ## Stress-test workflow
 

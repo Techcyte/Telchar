@@ -157,6 +157,21 @@ An optional bounded post-success executable may invoke operator tooling such as 
 
 Cache credentials and trust policy stay outside client requests and outside generated Nix configuration. Telchar still does not implement a binary-cache protocol.
 
+## ARM64 worker image
+
+Build `packages.aarch64-linux.telchar-nomad-worker-oci` on a native ARM builder:
+
+```sh
+nix build -L --no-link --builders '' .#packages.aarch64-linux.telchar-nomad-worker-oci
+```
+
+Native ARM CI scans/publishes
+`ghcr.io/techcyte/telchar-nomad-worker:<version>-arm64` (`main-arm64` for main).
+Unsuffixed tags are x86; no multiarch manifest is provided. Deploy a verified
+immutable digest. This allocation worker image is not an EC2 boot image:
+`telchar-gateway/nix/images/telchar-nomad-arm-ami.nix` owns the host AMI;
+enrollment, disks, roles, Spot lifecycle and scaling belong to deployment.
+
 ## Configuration shape
 
 All Nomad backends share the required `[backends.nomad_callback]` listener (not a top-level `[nomad_callback]`):
