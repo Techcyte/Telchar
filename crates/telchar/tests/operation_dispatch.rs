@@ -47,6 +47,8 @@ mod hook_delivery_restart;
 mod load;
 #[path = "operation_dispatch/parallel_failure.rs"]
 mod parallel_failure;
+#[path = "operation_dispatch/parallel_queue.rs"]
+mod parallel_queue;
 #[path = "operation_dispatch/protocol.rs"]
 mod protocol;
 #[path = "operation_dispatch/queueing.rs"]
