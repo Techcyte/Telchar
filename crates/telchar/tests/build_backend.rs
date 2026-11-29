@@ -439,3 +439,17 @@ fn write_string(output: &mut Vec<u8>, value: &[u8]) {
 fn output_path() -> Vec<u8> {
     b"/nix/store/33333333333333333333333333333333-backend".to_vec()
 }
+
+#[test]
+fn build_execution_retains_request_completion_counts_when_routed() {
+    let build = admitted_request();
+    let mut execution = BuildExecution::new("graph-node", &build, Duration::from_secs(30)).unwrap();
+    assert!(execution.request_backend_counts().is_empty());
+    let counts = std::collections::BTreeMap::from([
+        ("backend-a".to_owned(), 2),
+        ("backend-b".to_owned(), 1),
+    ]);
+    execution.set_request_backend_counts(counts.clone());
+    execution.set_target_name("backend-a").unwrap();
+    assert_eq!(execution.clone().request_backend_counts(), &counts);
+}

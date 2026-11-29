@@ -322,6 +322,75 @@ pub fn read_queued_shared_builds(
         .collect()
 }
 
+/// Reads one subject's complete bounded ready queue, rather than a global page.
+pub fn read_subject_queued_shared_builds(
+    database: &(impl DatabaseSource + ?Sized),
+    quota_subject: &str,
+    limit: usize,
+) -> Result<Vec<SharedBuildQueueEntry>, SharedBuildError> {
+    let _operation =
+        telemetry::DatabaseOperation::start(stringify!(read_subject_queued_shared_builds));
+    if !database.is_configured() || quota_subject.is_empty() || limit == 0 || limit > 65_536 {
+        return Err(SharedBuildError(SharedBuildFailure::Configuration));
+    }
+    let limit = limit as i64;
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    client
+        .query(
+            "SELECT derivation_path, quota_subject, queue_position, queued_at
+         FROM shared_builds WHERE state = 'claimed' AND quota_subject = $1
+         ORDER BY queue_position LIMIT $2",
+            &[&quota_subject, &limit],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .iter()
+        .map(|row| decode_shared_build_queue_entry(row).map_err(SharedBuildError))
+        .collect()
+}
+
+/// Reads ephemeral graph scheduling inputs in bounded batches. No priorities are persisted.
+pub fn read_shared_build_scheduling_states(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_paths: &[&str],
+) -> Result<Vec<(String, SharedBuildState, i64)>, SharedBuildError> {
+    let _operation =
+        telemetry::DatabaseOperation::start(stringify!(read_shared_build_scheduling_states));
+    if !database.is_configured() || derivation_paths.len() > 256 {
+        return Err(SharedBuildError(SharedBuildFailure::Configuration));
+    }
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    client
+        .query(
+            "SELECT derivation_path, state, queue_position FROM shared_builds
+         WHERE derivation_path = ANY($1) AND quota_subject IS NOT NULL
+           AND state IN ('claimed', 'running', 'collecting')",
+            &[&derivation_paths],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .iter()
+        .map(|row| {
+            let state: &str = row
+                .try_get(1)
+                .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+            let state = match state {
+                "claimed" => SharedBuildState::Claimed,
+                "running" => SharedBuildState::Running,
+                "collecting" => SharedBuildState::Collecting,
+                _ => return Err(SharedBuildError(SharedBuildFailure::Query)),
+            };
+            Ok((
+                row.try_get(0)
+                    .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?,
+                state,
+                row.try_get(2)
+                    .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?,
+            ))
+        })
+        .collect()
+}
+
 pub fn read_shared_build_scheduler_subject(
     database: &(impl DatabaseSource + ?Sized),
 ) -> Result<Option<String>, SharedBuildError> {
