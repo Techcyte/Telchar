@@ -74,15 +74,26 @@ fn disconnected_graph_cancels_queued_node_without_waiting_for_subject_capacity()
         telchar::persistence::SharedBuildState::Running
     );
     assert!(!root.path().join("started").exists());
-    let attached = fixture
-        .database
-        .connect()
-        .query_one(
-            "SELECT count(*) FROM request_attachments WHERE state = 'attached'",
-            &[],
-        )
-        .unwrap()
-        .get::<_, i64>(0);
+    let mut client = fixture.database.connect();
+    // Shared-build failure commits before request attachment cleanup.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let attached = loop {
+        let attached = client
+            .query_one(
+                "SELECT count(*) FROM request_attachments WHERE state = 'attached'",
+                &[],
+            )
+            .unwrap()
+            .get::<_, i64>(0);
+        if attached == 0 {
+            break attached;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "requester disconnect left {attached} attachments attached"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(attached, 0);
     fixture.finish();
 }
