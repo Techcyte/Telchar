@@ -215,3 +215,75 @@ were retained. Diagnostic outputs:
 Single samples, uncontrolled host scheduling, and synthetic tiny jobs remain
 limitations. These are workload-specific tuning evidence, not a universal slot
 recommendation or permission to bypass gateway validation/durability.
+
+### Concurrency and query-connection reuse matrix
+
+A ten-cell diagnostic compared current connections with a bounded query/closure
+connection-reuse prototype. Executor and backend capacity stayed two; client
+polling stayed at its default five seconds. The 130-node single-client graph was
+cold in each cell, using distinct cell namespaces. Graph concurrency is relevant
+only to direct-store mode; advertised client builder slots only to remote-builder
+mode. No meaningless cross-product between those mode-specific knobs was run.
+
+| Mode | Client slots | Graph nodes in flight | Current seconds | Reuse seconds | Current / reuse gateway Nix connections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Remote builder | 2 | — | 353.342 | 234.462 | 1,291 / 1,034 |
+| Remote builder | 8 | — | 54.394 | 47.874 | 1,291 / 1,034 |
+| Direct store | — | 2 | 36.334 | 33.155 | 1,428 / 1,296 |
+| Direct store | — | 8 | 35.885 | 34.506 | 1,428 / 1,296 |
+| Direct store | — | 16 | 37.328 | 36.006 | 1,428 / 1,296 |
+
+Connection counts come from gateway Nix daemon accepted-connection events,
+partitioned at each cell result. They count all observed local daemon connections,
+not only pooled operations. The prototype caches at most 16 idle query/closure
+connections, keyed by endpoint, with 30-second lazy idle expiry. Checkout is
+exclusive; any operation error discards the connection without retry. It does not
+pool temporary-root, build, import or export connections, change metadata
+validation, or cache query results. This scope avoids extending GC-root lifetimes
+or sharing mutable build options; it is not a production-ready general store pool.
+
+Interpretation:
+
+- Eight client slots remains the clear remote-builder win: 85% lower wall time
+  without reuse. Reuse improves that cell by another 12%, but one sample does not
+  establish a stable percentage. At two slots, modest turnaround changes interact
+  with five-second polling; the 34% reduction is not pure handshake time saved.
+- Direct-store concurrency 8 versus 2 changes current wall time by only 1.2%; 16
+  is slower. With reuse, two nodes is fastest. Increasing graph concurrency is
+  not a demonstrated win at executor capacity two on this workload.
+- Reuse eliminates 257 remote-builder or 132 direct-store connections. Direct-store
+  improvements range from 3.5% to 8.8%, not an order-of-magnitude gain. Other
+  coordination, store I/O, validation and transport work still dominates.
+- Median durable queue wait for direct-store nodes 2/8/16 is 35/127/160ms with
+  current connections and 35/141/267ms with reuse. More in-flight work increases
+  queue pressure without more executor slots. Attempt intervals include work
+  outside executor dispatch; they must not be interpreted as executor occupancy.
+
+Both five-cell VM runs passed output, attempt-set, cache, cold-store and packet
+capture checks. The prototype's repeated-query handshake test was confirmed red
+(two handshakes), then green (reuse); failure-eviction test passed. Six focused
+query/relay telemetry tests passed together after making the reuse assertion
+independent of an already-warm pool. Initial test setup used a noncanonical private
+store and failed handshake; that setup was corrected, not counted as the intended
+red test. Full workspace/restart/GC-root qualification of the prototype was not
+performed, and no reuse implementation or default tuning remains in product code.
+
+Experiment source/checkpoints:
+
+- Harness digest in both outputs:
+  `20a9fb5c1412b2b26aa068b154f4925fa5525d5a8612526f7b134a0b198be9ef`.
+  This digest excludes Rust; it cannot distinguish the two transport variants.
+- Current output:
+  `/nix/store/18zjhw5x9lc4yhbdh092lzjgc9bvy66d-vm-test-run-telchar-daemon-benchmark`.
+- Reuse output:
+  `/nix/store/jlwa8n6ahsalxksqjhvppipdpik44zcb-vm-test-run-telchar-daemon-benchmark`.
+- Prototype and rerunnable harness retained in Jujutsu change `3f24a9ea`; parent
+  `4780538a` is product baseline. Its child restores product behavior. For baseline
+  reruns at that experiment revision, restore the three `src/store` files from
+  `4780538a`; for prototype reruns, leave them unchanged. Enable `matrix=True` in
+  the check's `run_benchmark` call; default remains the four-mode contract.
+
+Single samples, fixed cell order, host activity including other VM qualification,
+and no confidence intervals limit attribution. Reduced accepted-connection counts
+confirm reuse operated; they do not prove all wall-time differences were caused
+by handshake savings. Repeat promising cells before choosing production settings.

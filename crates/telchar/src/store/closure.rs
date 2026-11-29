@@ -162,16 +162,9 @@ impl StoreClosureBackend for GatewayStoreClosureBackend {
         if roots.is_empty() {
             return Ok(Vec::new());
         }
-        crate::store::daemon::with_query_connection(&self.endpoint, |connection| {
-            compute_input_closure(connection, roots)
-        })
-        .map_err(|error| {
-            if failure_phase(&error).is_some() {
-                error
-            } else {
-                query_error(ClosureFailurePhase::Connect)
-            }
-        })
+        let mut connection = GatewayStoreConnection::connect(&self.endpoint)
+            .map_err(|_| query_error(ClosureFailurePhase::Connect))?;
+        compute_input_closure(&mut connection, roots)
     }
 }
 
