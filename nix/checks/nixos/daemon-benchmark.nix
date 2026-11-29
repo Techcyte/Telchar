@@ -78,7 +78,7 @@ harness.mkStaticSshBuildTest {
     benchmark.run_benchmark(
         [stock_client, second_client], gateway, builder, cache,
         "${../../../scripts/daemon-benchmark-workload.nix}", "${pkgs.runtimeShell}",
-        "${pkgs.stdenv.hostPlatform.system}", driver.out_dir, "${revision}",
+        "${pkgs.stdenv.hostPlatform.system}", driver.out_dir, "${revision}", matrix=True,
     )
   '';
 }
