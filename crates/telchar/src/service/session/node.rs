@@ -96,7 +96,10 @@ impl From<io::Error> for NodeSessionFatal {
 
 fn check_cancelled(cancelled: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<()> {
     if cancelled()? {
-        Err(io::Error::new(io::ErrorKind::ConnectionAborted, "build cancelled"))
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "build cancelled",
+        ))
     } else {
         Ok(())
     }
@@ -704,10 +707,17 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                         crate::shared_build::SharedBuildTerminalFailure::Internal,
                     ));
                     release_attached_request_leases(
-                        store_retention, database, session_id, &request_id,
-                    ).map_err(|error| NodeSessionFatal::reject(
-                        "request-lease-release", release_error_message(&error),
-                    ))?;
+                        store_retention,
+                        database,
+                        session_id,
+                        &request_id,
+                    )
+                    .map_err(|error| {
+                        NodeSessionFatal::reject(
+                            "request-lease-release",
+                            release_error_message(&error),
+                        )
+                    })?;
                     if error.kind() == io::ErrorKind::ConnectionAborted {
                         return Err(NodeSessionFatal::Detached);
                     }
@@ -755,13 +765,13 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                         // return would leave the shared build unfinished, and later
                         // requests for the derivation would wait on it until they time out.
                         (|| -> io::Result<_> {
-                            check_cancelled(node_io.cancelled)?;
                             execution.set_producers(crate::persistence::read_output_producers(
                                 database,
                                 execution.input_closure().ok_or_else(|| {
                                     io::Error::other("retained input closure is unavailable")
                                 })?,
                             )?);
+                            check_cancelled(node_io.cancelled)?;
                             let permit = build_executor
                                 .reserve_build(&execution, &required_features)?
                                 .ok_or_else(|| {
@@ -1427,9 +1437,10 @@ mod tests {
             })
             .unwrap();
         let registry = crate::shared_build::SharedBuildRegistry::new();
-        let preparation = scheduler.stage_ready_nodes(&[
-            std::str::from_utf8(request.derivation_path()).unwrap(),
-        ]).unwrap().pop();
+        let preparation = scheduler
+            .stage_ready_nodes(&[std::str::from_utf8(request.derivation_path()).unwrap()])
+            .unwrap()
+            .pop();
         let mut cancellation_checks = 0;
         let mut logs = Vec::new();
         let outcome = execute_admitted_node(
@@ -1486,7 +1497,7 @@ mod tests {
             )
             .unwrap()
             .get(0);
-        if backend.calls > 0 {
+        if requests > 0 {
             let build = crate::persistence::read_shared_build(
                 &database,
                 std::str::from_utf8(request.derivation_path()).unwrap(),
@@ -1508,8 +1519,15 @@ mod tests {
         for cancel_at in 1..=5 {
             let (outcome, calls, logs, requests, attached) =
                 run_node_with_cancellation(2, false, false, cancel_at);
-            assert!(matches!(outcome, NodeOutcome::SessionFatal(NodeSessionFatal::Detached)));
-            assert_eq!((calls, requests, attached), (0, 1, 0), "checkpoint {cancel_at}");
+            assert!(matches!(
+                outcome,
+                NodeOutcome::SessionFatal(NodeSessionFatal::Detached)
+            ));
+            assert_eq!(
+                (calls, requests, attached),
+                (0, 1, 0),
+                "checkpoint {cancel_at}"
+            );
             assert!(logs.is_empty());
         }
     }

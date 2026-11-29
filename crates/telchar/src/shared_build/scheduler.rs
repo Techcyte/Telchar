@@ -48,7 +48,11 @@ pub struct ReadyNodePreparation<'a> {
 
 impl Drop for ReadyNodePreparation<'_> {
     fn drop(&mut self) {
-        let mut state = self.scheduler.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if let Some(cohort) = state.preparing.get_mut(&self.cohort) {
             cohort.remaining -= 1;
             if cohort.remaining == 0 {
@@ -164,21 +168,42 @@ impl SharedBuildScheduler {
         &self,
         derivation_paths: &[&str],
     ) -> io::Result<Vec<ReadyNodePreparation<'_>>> {
-        let paths = derivation_paths.iter().map(|path| (*path).to_owned()).collect::<BTreeSet<_>>();
+        let paths = derivation_paths
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect::<BTreeSet<_>>();
         if paths.len() != derivation_paths.len()
-            || paths.iter().any(|path| path.is_empty() || path.len() > 4096 || path.contains('\0'))
+            || paths
+                .iter()
+                .any(|path| path.is_empty() || path.len() > 4096 || path.contains('\0'))
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "ready cohort is invalid"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ready cohort is invalid",
+            ));
         }
         if paths.is_empty() {
             return Ok(Vec::new());
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let cohort = state.next_preparation;
-        state.next_preparation = cohort.checked_add(1)
+        state.next_preparation = cohort
+            .checked_add(1)
             .ok_or_else(|| io::Error::other("ready cohort overflow"))?;
-        state.preparing.insert(cohort, ReadyCohort { paths, remaining: derivation_paths.len() });
-        Ok(derivation_paths.iter().map(|_| ReadyNodePreparation { scheduler: self, cohort }).collect())
+        state.preparing.insert(
+            cohort,
+            ReadyCohort {
+                paths,
+                remaining: derivation_paths.len(),
+            },
+        );
+        Ok(derivation_paths
+            .iter()
+            .map(|_| ReadyNodePreparation {
+                scheduler: self,
+                cohort,
+            })
+            .collect())
     }
 
     pub fn wait_for_admission(&self, derivation_path: &str) -> io::Result<SharedBuild> {
@@ -201,7 +226,10 @@ impl SharedBuildScheduler {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if cancelled()? {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "queued build cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "queued build cancelled",
+                ));
             }
             self.database.wait_for_ownership()?;
             if Instant::now() >= state.next_examination {
@@ -308,41 +336,48 @@ impl SharedBuildScheduler {
                 .or_default()
                 .push((&node.request_id, *id));
         }
-        let blocked = state.preparing.values().flat_map(|cohort| cohort.paths.iter()).collect::<BTreeSet<_>>();
+        let blocked = state
+            .preparing
+            .values()
+            .flat_map(|cohort| cohort.paths.iter())
+            .collect::<BTreeSet<_>>();
         // Per-run slot sharing and longest-chain priority follow Mic92's
         // nix-grpc-store farm design (MIT); subject fairness remains the outer gate.
-        let selected = queued.into_iter().filter(|entry| !blocked.contains(&entry.derivation_path)).min_by_key(|entry| {
-            let priority = priorities
-                .get(entry.derivation_path.as_str())
-                .copied()
-                .unwrap_or(0);
-            let request_rank = requests_by_path
-                .get(entry.derivation_path.as_str())
-                .and_then(|requests| {
-                    requests
-                        .iter()
-                        .map(|(request, id)| {
-                            (
-                                running.get(request).map_or(0, BTreeSet::len),
-                                state
-                                    .request_fifo
-                                    .get(*request)
-                                    .copied()
-                                    .unwrap_or(entry.queue_position),
-                                request_order.get(request).copied().unwrap_or(*id),
-                            )
-                        })
-                        .min()
-                })
-                .unwrap_or((0, entry.queue_position, u64::MAX));
-            (
-                request_rank.0,
-                request_rank.1,
-                request_rank.2,
-                Reverse(priority),
-                entry.derivation_path.clone(),
-            )
-        });
+        let selected = queued
+            .into_iter()
+            .filter(|entry| !blocked.contains(&entry.derivation_path))
+            .min_by_key(|entry| {
+                let priority = priorities
+                    .get(entry.derivation_path.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                let request_rank = requests_by_path
+                    .get(entry.derivation_path.as_str())
+                    .and_then(|requests| {
+                        requests
+                            .iter()
+                            .map(|(request, id)| {
+                                (
+                                    running.get(request).map_or(0, BTreeSet::len),
+                                    state
+                                        .request_fifo
+                                        .get(*request)
+                                        .copied()
+                                        .unwrap_or(entry.queue_position),
+                                    request_order.get(request).copied().unwrap_or(*id),
+                                )
+                            })
+                            .min()
+                    })
+                    .unwrap_or((0, entry.queue_position, u64::MAX));
+                (
+                    request_rank.0,
+                    request_rank.1,
+                    request_rank.2,
+                    Reverse(priority),
+                    entry.derivation_path.clone(),
+                )
+            });
         Ok(selected)
     }
 

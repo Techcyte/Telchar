@@ -740,21 +740,41 @@ fn saturated_admission_observes_request_cancellation() {
     )
     .unwrap();
     let (cancel, cancellation) = std::sync::mpsc::channel();
+    let (checking, checked) = std::sync::mpsc::sync_channel(1);
+    let (finished, completion) = std::sync::mpsc::sync_channel(1);
     thread::scope(|scope| {
         let scheduler = &scheduler;
-        let waiter = scope.spawn(move || scheduler.wait_for_admission_with_cancellation(
-            queued, &mut || Ok(cancellation.try_recv().is_ok()),
-        ));
+        let waiter = scope.spawn(move || {
+            let result = scheduler.wait_for_admission_with_cancellation(queued, &mut || {
+                let cancelled = cancellation.try_recv().is_ok();
+                let _ = checking.try_send(());
+                Ok(cancelled)
+            });
+            finished.send(()).unwrap();
+            result
+        });
+        checked.recv_timeout(Duration::from_secs(2)).unwrap();
         cancel.send(()).unwrap();
-        thread::sleep(Duration::from_millis(500));
-        let stopped = waiter.is_finished();
+        let stopped = completion.recv_timeout(Duration::from_secs(2)).is_ok();
         // Always terminate a broken waiter so this regression fails, not hangs.
         telchar::persistence::complete_shared_build_failure(
-            fixture.url(), queued, "fixture-stop", &serde_json::json!({}), Duration::from_secs(60),
-        ).unwrap();
+            fixture.url(),
+            queued,
+            "fixture-stop",
+            &serde_json::json!({}),
+            Duration::from_secs(60),
+        )
+        .unwrap();
         scheduler.capacity_changed();
-        assert!(waiter.join().unwrap().is_err());
-        assert!(stopped, "cancelled saturated admission must stop without capacity release");
+        let result = waiter.join().unwrap();
+        assert!(
+            stopped,
+            "cancelled saturated admission must stop without capacity release"
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
     });
 }
 
@@ -769,18 +789,44 @@ fn partial_ready_cohort_does_not_block_unrelated_request_or_subject() {
     let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
         telchar::persistence::Database::connect(fixture.url()).unwrap(),
         |_| SchedulingLimits::new(8, 1).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     let preparations = scheduler.stage_ready_nodes(&[staged, preparing]).unwrap();
     for (index, path) in [staged, unrelated, other_subject].iter().enumerate() {
         claim(&fixture, path, index as u8 + 1);
         telchar::persistence::enqueue_shared_build(
-            fixture.url(), path, if *path == other_subject { "bob" } else { "alice" }, 8,
-        ).unwrap();
+            fixture.url(),
+            path,
+            if *path == other_subject {
+                "bob"
+            } else {
+                "alice"
+            },
+            8,
+        )
+        .unwrap();
     }
-    assert_eq!(scheduler.wait_for_admission(unrelated).unwrap().derivation_path, unrelated);
-    assert_eq!(scheduler.wait_for_admission(other_subject).unwrap().derivation_path, other_subject);
-    assert_eq!(telchar::persistence::read_shared_build(fixture.url(), staged).unwrap().unwrap().state,
-        telchar::persistence::SharedBuildState::Claimed);
+    assert_eq!(
+        scheduler
+            .wait_for_admission(unrelated)
+            .unwrap()
+            .derivation_path,
+        unrelated
+    );
+    assert_eq!(
+        scheduler
+            .wait_for_admission(other_subject)
+            .unwrap()
+            .derivation_path,
+        other_subject
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), staged)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
     drop(preparations);
 }
 
@@ -793,7 +839,8 @@ fn overlapping_ready_cohorts_release_on_follower_and_failed_preparation_drop() {
     let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
         telchar::persistence::Database::connect(fixture.url()).unwrap(),
         |_| SchedulingLimits::new(8, 1).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
     let mut leader = scheduler.stage_ready_nodes(&[shared]).unwrap();
     let mut follower = scheduler.stage_ready_nodes(&[shared, failed]).unwrap();
     claim(&fixture, shared, 1);
@@ -805,5 +852,11 @@ fn overlapping_ready_cohorts_release_on_follower_and_failed_preparation_drop() {
         let _preparation = failed_preparation;
         panic!("fixture resource setup failed");
     }));
-    assert_eq!(scheduler.wait_for_admission(shared).unwrap().derivation_path, shared);
+    assert_eq!(
+        scheduler
+            .wait_for_admission(shared)
+            .unwrap()
+            .derivation_path,
+        shared
+    );
 }
