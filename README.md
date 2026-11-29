@@ -18,6 +18,7 @@ Limits:
 - Client logs are bounded and live-only; optional archives do not provide replay.
 - Deployments are single-active, not active/active.
 - TLS termination and binary caches belong to the deployment.
+- [Autoscaling signals](docs/metrics.md#autoscaling-signals) expose demand/capacity; external operators own scaling and draining.
 
 See [compatibility](docs/compatibility.md) for tested combinations and the [roadmap](docs/roadmap.md) for proposals.
 

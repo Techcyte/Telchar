@@ -21,7 +21,7 @@ Nix evaluates expressions and submits build operations. Telchar does not evaluat
 
 The [direct-store example](../examples/direct-store/README.md) keeps evaluation on the client and outputs in the gateway store. Copy-back is a separate Nix trust boundary: clients need trusted output signatures or explicit local trusted-user authority. Optional cache-hook publication defaults to asynchronous delivery. Operators can require a bounded publication acknowledgement before client success; gateway output validation remains authoritative.
 
-Telchar owns requester identity, quotas, fair queues, coalescing, backend execution, transfers, output validation, durable results, recovery, and bounded live logs. OpenSSH authenticates connections; PostgreSQL stores coordination state; Nix stores hold content. Infrastructure placement and autoscaling remain external.
+Telchar owns requester identity, quotas, fair queues, coalescing, backend execution, transfers, output validation, durable results, recovery, and bounded live logs. OpenSSH authenticates connections; PostgreSQL stores coordination state; Nix stores hold content. Infrastructure placement and autoscaling remain external. The daemon periodically snapshots durable shared-execution demand and current backend permits/readiness into [system/features gauges](metrics.md#autoscaling-signals); instrumentation does not change queueing, placement, or recovery policy.
 
 ## Process model
 
