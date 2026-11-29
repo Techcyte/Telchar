@@ -29,6 +29,7 @@ Not supported: repair/check modes, floating content-addressed derivations, untes
 | Stock Nix OCI gateway | gateway store, transfer, authentication, and session tests | `nixos-oci-gateway`; `nixos-oci-runtime` |
 | OCI archive metadata and loadability | package and entrypoint contracts | `oci-images`; `nixos-oci-runtime` |
 | Stock Nix static SSH | static SSH backend and worker-protocol tests | `nixos-static-ssh-gateway` |
+| Bounded parallel direct-store graph (qualification pending) | graph readiness, per-node execution and request-aware scheduling contracts | `nixos-direct-store-dependencies` gated wide-graph extension; VM run pending |
 | Two independent Telchar gateways (VM verified; full regression qualification pending) | typed executor requests, static SSH backend, ingress and output promotion | `nixos-cascading` |
 | Stock Nix Nomad | Nomad callback, persistence, transfer, and worker tests | `nixos-nomad-gateway` |
 
@@ -37,8 +38,17 @@ Not supported: repair/check modes, floating content-addressed derivations, untes
 ## Direct-store target boundary
 
 Direct `ssh-ng` store requests support multiple `BuildPaths` or
-`BuildPathsWithResults` targets in normal build mode. Execution remains serial,
-dependency-first; shared dependencies and duplicate targets execute once. Telchar
+`BuildPathsWithResults` targets in normal build mode. Dependency-ready nodes run
+concurrently, bounded by `direct_store_max_concurrent_nodes` (default `8`, positive,
+restart-required), subject admission and backend capacity. Dependents wait for
+validated prerequisite outputs; shared dependencies and duplicate targets execute
+once. Ready order is descending longest unbuilt chain to a requested root, then
+derivation path; a coalesced node uses the highest priority of its needing requests.
+Quota subjects remain round-robin. Within a subject, choose the request with the
+fewest running builds, FIFO on ties, then its highest-priority ready node.
+Backend placement prefers the most completed nodes of the same request, then
+retained dependency-producer bytes; a busy preferred backend does not prevent
+spreading onto compatible free capacity. Telchar
 loads all roots before admission, applying the default 4,096-distinct-derivation, depth-128 and 64 MiB
 exported-derivation limits across the whole request. Missing prerequisites use the
 same admission, coalescing, backend routing and durable recovery path as individual
@@ -56,15 +66,20 @@ sends no `SetOptions`; its CLI `--keep-going` flag does not select this policy.
 | Client keep-going | Background continuation | Behavior |
 | --- | --- | --- |
 | true | either | Wait for all targets; return results at completion. |
-| false | true, detach-and-finish | Answer first failure, close protocol, continue independent nodes detached. |
-| false | false, or cancel-running | Answer first failure, close protocol, stop the walk. |
+| false | true, detach-and-finish | Answer first failure, close protocol, let running nodes finish and continue independent unstarted nodes detached. |
+| false | false, or cancel-running | Answer first failure, close protocol, start no more nodes; already-running nodes follow disconnect policy. |
 
 These rules also apply to independent sibling dependencies of single targets.
 Failure-response framing is preserved. Early keyed replies omit unstarted targets,
 as pinned stock Nix does; failed requested dependents receive status 10. Stock
-Nix may finish unrelated goals before a failed prerequisite; serial traversal
-cannot reproduce that scheduling-dependent subset. Results preserve request order
+Nix and Telchar may finish different unrelated goals before a failed prerequisite;
+the early-result subset is scheduling-dependent. Results preserve request order
 and duplicates. `BuildPaths` returns an aggregate error, not keyed results.
+
+Concurrent node logs are relayed as `STDERR_NEXT` messages prefixed
+`[<derivation name>]`; bounded queues and truncation remain in force. No ordering
+between independent nodes is promised. Single-target, single-node response bytes
+are unchanged, including unprefixed log delivery.
 
 After an early reply the connection closes and accepts no further operations.
 Background walks retain graph roots and use normal quota, coalescing, routing and
@@ -83,7 +98,14 @@ installables evaluated with `--eval-store auto` can return output paths. `direct
 This does not qualify macOS clients or Lix 2.96. Only classic input-addressed and
 fixed-output derivations are supported. The `nixos-direct-store-dependencies` contract uses
 separate x86 gateway/builder stores and ARM platform labels with x86 executables;
-it qualifies routing, not native ARM execution.
+it qualifies routing, not native ARM execution. Its wide-graph extension is a
+**pending VM contract**, not a recorded parallel-execution pass: three cold ready
+leaves exceed a graph cap of two, with backend and Nix capacity of three. It must
+observe two durable running nodes **and two builder-written start files before
+release**, leave the third leaf and dependent root unstarted, then verify all
+prerequisites succeeded before the gated root runs. Database `running` counts
+alone do not prove concurrent Nix builds. Run this named check on the integrated
+revision before claiming the parallel direct-store boundary is qualified.
 
 ## Gateway Nix daemon
 

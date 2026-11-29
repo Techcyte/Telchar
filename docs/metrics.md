@@ -18,14 +18,14 @@ Duration histograms (`s`) have explicit buckets from 10 microseconds to two hour
 including submillisecond/subsecond boundaries, then overflow. Percentiles are bucket
 estimates; use traces for individual timings. Byte/count histograms use SDK defaults.
 
-Event `worker.direct_store.continued` records early response followed by detached traversal, with request ID, failed derivation, and remaining node count. IDs and paths belong in structured event fields, never metric labels.
+Event `worker.direct_store.continued` records early response followed by detached graph continuation, with request ID, failed derivation, and remaining node count. It reports a continuation decision, not successful completion of every remaining node; already-running nodes may outlive the response. IDs and paths belong in structured event fields, never metric labels.
 
 Attributes are bounded: configured backend name/kind, operation, outcome, failure class, direction, cache result, build mode, and fixed-output presence. Never label requester/quota identity, request/trace IDs, derivation/store paths, shared-build keys, execution/allocation IDs, credentials, endpoints, namespaces, or arbitrary errors.
 
 ## Terminology
 
 - **Session**: one authenticated frontend connection carrying a Nix worker-protocol conversation. A session can issue multiple operations serially.
-- **Request**: one admitted `BuildDerivation` operation within a session.
+- **Request**: an admitted build request. A direct-store `BuildPaths` or `BuildPathsWithResults` operation can own a graph of node requests; its concurrency cap is per graph operation, not per session or backend.
 - **Shared build**: one equivalence group for requests with the same semantic build identity.
 - **Leader**: the request that owns durable execution for a shared build.
 - **Follower**: an equivalent request waiting for its leader instead of executing again.
@@ -71,7 +71,9 @@ Attributes are bounded: configured backend name/kind, operation, outcome, failur
 | `telchar.shared_build.live_log.truncations` | counter | `{truncation}` | Attached-session log queues that dropped one or more oldest chunks while accepting a callback chunk. |
 | `telchar.shared_build.live_log.dropped_bytes` | counter | `By` | Log bytes dropped from or rejected by bounded attached-session queues. |
 
-Use queue depth/wait for subject-admission pressure and `in_flight`/`waiting_followers` for process-local coalescing. Truncation counters show slow readers without client/build labels. Shared-build metrics carry no requester, quota subject, derivation, path, request, or trace attributes.
+Use queue depth/wait for subject-admission pressure and `in_flight`/`waiting_followers` for process-local coalescing. Subject round-robin is retained; within a subject, requests with fewer running builds are favored (FIFO ties), then their highest-priority ready node. The graph cap (`direct_store_max_concurrent_nodes`, default `8`) bounds in-flight node threads per operation; queue admission and backend permits can further reduce actual execution concurrency. Durable `active`/`running` counts alone do not prove simultaneous executor builds. Corroborate with backend execution spans or builder-side gates in tests.
+
+Truncation counters show slow readers without client/build labels. Concurrent direct-store logs use `STDERR_NEXT` with `[<derivation name>]` prefixes, not derivation metric labels; single-node response bytes remain unchanged. Shared-build metrics carry no requester, quota subject, derivation, path, request, or trace attributes.
 
 ## Backends
 
@@ -89,7 +91,7 @@ Use queue depth/wait for subject-admission pressure and `in_flight`/`waiting_fol
 | `telchar.static_ssh.health.checks` | counter | `{check}` | SSH and Nix readiness checks by ready or unavailable outcome. |
 | `telchar.static_ssh.health.check.duration` | histogram | `s` | Complete readiness-check duration by outcome. |
 
-Attributes are operator-bounded `backend.name`, `backend.kind`, and bounded `outcome`/`failure_class`. Use permit utilization/wait for capacity pressure. `failure_class=no_compatible_backend` means missing compatible capacity, not saturation; `backend_unavailable` means configured compatible SSH capacity is not ready. SSH health gauges have no host labels.
+Attributes are operator-bounded `backend.name`, `backend.kind`, and bounded `outcome`/`failure_class`. Use permit utilization/wait for capacity pressure. Same-request completion counts precede producer-byte locality within a configured priority tier, but only compatible available capacity is preferred; a busy preferred backend permits spreading. Request history is process-local, not a metric label or durable affinity promise. `failure_class=no_compatible_backend` means missing compatible capacity, not saturation; `backend_unavailable` means configured compatible SSH capacity is not ready. SSH health gauges have no host labels.
 
 ## Allocation worker
 
