@@ -289,3 +289,55 @@ the authenticated gateway `nomad.callback.execution` round trip; input export,
 build-and-collect, and output collection have separate spans. Wall-clock timestamps
 do not establish cross-host ordering.
 
+
+## Autoscaling signals
+
+The daemon exports six OTLP gauges with **exact** `system` and `features`
+attributes. Features are sorted, comma-joined (`big-parallel,kvm`); no features
+is the empty string. Labels come only from configured backends and admitted
+shared builds. There is no additional application cardinality cap or `other`
+aggregation; existing OpenTelemetry SDK defaults remain unchanged. Operators
+may drop or coalesce series downstream to control monitoring cost.
+
+| Instrument (OTLP and Prometheus name) | Meaning |
+| --- | --- |
+| `telchar_sched_queued` | Queued shared executions, by derivation requirements. |
+| `telchar_sched_unplaceable` | Subset of queued executions no currently configured backend could support, ignoring temporary health and occupied permits. |
+| `telchar_sched_running` | Durable running shared executions, by derivation requirements; excludes collecting/terminal work. |
+| `telchar_backend_slots` | Configured execution slots, by backend offers, including unhealthy backends. |
+| `telchar_backend_free_slots` | Unoccupied slots on healthy, schedulable backends, by offers. |
+| `telchar_backends_healthy` | Healthy, schedulable backend count, by offers, not slot count. |
+
+Demand counts shared executions once, never equivalent followers or graph roots
+again. A claimed build not yet enqueued is not queued. Running includes permit
+wait, input transfer and Nomad placement, not just time executing Nix. These are
+not counts of Nomad client nodes, allocations, or available physical CPU/RAM.
+Local and Nomad backends are considered healthy when configured (there is no
+active infrastructure health probe); SSH uses its readiness and scheduling gates.
+Mandatory backend features and the `builtin` system use ordinary compatibility
+rules for unplaceable classification; health/busy backends do not make work
+unplaceable.
+
+The startup snapshot follows recovery, before admission opens. Maintenance
+replaces it every 30 seconds in release builds (100 ms in debug builds), using
+one PostgreSQL grouped demand query and the current inventory/permit snapshot.
+Reload, completion, and health changes appear at the next successful refresh.
+All six values are emitted, including zeroes, for each label set in a snapshot;
+removed label sets cease observation on the next refresh/export rather than
+retaining their last nonzero value. Gauges are sampled, not an atomic transaction
+with scheduling; changes between database and permit reads can briefly disagree.
+Failed refreshes fail maintenance rather than publishing a partial snapshot.
+Treat missing/stale gateway telemetry as unknown, not proof of an empty queue.
+
+Scale on `telchar_sched_queued - telchar_sched_unplaceable` for explicitly chosen
+**required** label sets. Offered features can be a superset of required features;
+mandatory features further restrict compatibility. Never blindly join demand
+and capacity on identical feature strings, sum overlapping pools twice, or
+assume `builtin` demand belongs to a particular native system. Fleet mapping,
+cooldowns, minimum capacity and safe drain belong to the operator. See
+[Nomad autoscaling examples](nomad.md#autoscaling).
+
+The required/offered label design and queued-minus-unplaceable signal are adapted
+from Mic92's MIT-licensed [nix-grpc-store, Autoscale builders](https://github.com/Mic92/nix-grpc-store/blob/master/docs/farm.md).
+Unlike that reference, Telchar labels **running demand by requirements** and tests
+placeability against configured backends, not connected builders.

@@ -91,6 +91,15 @@ pub struct SharedBuildQueueEntry {
     pub queued_at: SystemTime,
 }
 
+/// Shared executions grouped by admitted derivation requirements, not followers.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SharedBuildDemand {
+    pub system: String,
+    pub features: Vec<String>,
+    pub queued: u64,
+    pub running: u64,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct SharedBuildOperationalCounts {
     pub queued: u64,

@@ -482,7 +482,7 @@ failure messages, and its output directory retains `query-syscalls`. Missing-pat
 `nix path-info` can probe configured substituters even though Telchar only needs
 local validity; cache failures can therefore dominate the subprocess wait phase.
 
-See [OTLP metrics](metrics.md) for instrument names, dimensions, autoscaling signals, and interpretation.
+See [OTLP metrics](metrics.md) for instrument names, dimensions, autoscaling signals, and interpretation. External autoscalers should use queued minus unplaceable demand with an explicit required-to-offered feature mapping; see [Nomad examples](nomad.md#autoscaling). Keep minimum capacity and use operator-controlled drain before removing workers. Missing/stale metrics must not trigger destructive scale-down.
 
 ## TLS and callbacks
 

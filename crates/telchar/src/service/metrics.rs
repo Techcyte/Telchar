@@ -1,5 +1,7 @@
 //! Defines bounded-cardinality OpenTelemetry instruments for gateway operations.
 
+mod autoscaling;
+
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
