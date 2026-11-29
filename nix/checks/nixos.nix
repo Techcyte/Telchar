@@ -44,6 +44,7 @@ import ./nixos/oci.nix {
   nixos-service-boundary = import ./nixos/service-boundary.nix {
     inherit pkgs nixosSystem telcharModule;
   };
+  nixos-daemon-benchmark = import ./nixos/daemon-benchmark.nix checkArgs;
   nixos-direct-store-example = import ./nixos/direct-store-example.nix checkArgs;
   nixos-cached-output = import ./nixos/cached-output.nix checkArgs;
   nixos-export-connections = import ./nixos/export-connections.nix checkArgs;
@@ -54,11 +55,19 @@ import ./nixos/oci.nix {
 // import ./nixos/local.nix (checkArgs // { captureRequests = true; })
 // {
   nixos-nix-2-36-local =
-    (import ./nixos/local.nix (checkArgs // { clientPackage = nix236; captureRequests = true; })).nixos-fixed-output-local;
+    (import ./nixos/local.nix (
+      checkArgs
+      // {
+        clientPackage = nix236;
+        captureRequests = true;
+      }
+    )).nixos-fixed-output-local;
   nixos-nix-2-36-remote-build =
-    (import ./nixos/recovery.nix (checkArgs // { clientPackage = nix236; })).nixos-remote-build-contract;
+    (import ./nixos/recovery.nix (checkArgs // { clientPackage = nix236; }))
+    .nixos-remote-build-contract;
   nixos-nix-2-36-direct-store =
-    (import ./nixos/static-ssh.nix (checkArgs // { clientPackage = nix236; })).nixos-direct-store-dependencies;
+    (import ./nixos/static-ssh.nix (checkArgs // { clientPackage = nix236; }))
+    .nixos-direct-store-dependencies;
 }
 // removeAttrs (import ./nixos/nomad.nix checkArgs) [ "nixos-nomad-fixture" ]
 // {

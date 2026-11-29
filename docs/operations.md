@@ -507,6 +507,14 @@ The proxy must:
 
 TLS keys belong to the proxy. Workload identity or HMAC authentication is still required. HMAC over plaintext authenticates messages but does not make their contents confidential.
 
+## Isolated performance comparisons
+
+Use the [daemon transport benchmark](benchmarks.md) for a reproducible four-mode
+comparison with separate VM stores and a reachable local cache. Its outer Nix
+build must use `--builders ''` so qualification cannot reach configured production
+builders. The benchmark does not modify deployment settings or add a release
+gate; synthetic graph timings are not production sizing evidence.
+
 ## Upgrades and release checks
 
 For this alpha, qualify the exact OCI archive being deployed, not its image tag.

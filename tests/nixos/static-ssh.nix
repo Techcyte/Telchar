@@ -178,6 +178,7 @@ in
       builderConfig ? { },
       gatewayConfig ? { },
       nodeModules ? { },
+      extraNodes ? { },
     }:
     pkgs.testers.nixosTest {
       inherit name;
@@ -204,7 +205,8 @@ in
               ];
               nix.settings.extra-platforms = [ builderSystem ];
             };
-          };
+          }
+        // extraNodes;
       testScript = ''
         start_all()
         builder.wait_for_unit("sshd.service")
