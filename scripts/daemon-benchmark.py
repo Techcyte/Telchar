@@ -39,7 +39,7 @@ def run_benchmark(
     nix = "nix --extra-experimental-features nix-command --option builders '' "
     build_nix = nix + "--option substituters " + shlex.quote("http://cache:8080") + " "
     ssh = (
-        "HOME=/root NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes "
+        "HOME=/root NIX_SSHOPTS='-4 -i /root/.ssh/telchar -o IdentitiesOnly=yes "
         "-o StrictHostKeyChecking=yes -o LogLevel=ERROR' "
     )
     results = []
@@ -99,6 +99,18 @@ def run_benchmark(
         "systemctl daemon-reload; systemctl restart telchar-daemon.service"
     )
     gateway.wait_until_succeeds("test -S /run/telchar/daemon.sock")
+    gateway.succeed(
+        "sed "
+        + quote('s/address = "builder"/address = "' + builder_ip + '"/')
+        + " /etc/telchar/telchar.toml > /run/benchmark-telchar.toml; "
+        "ssh-keyscan -t ed25519 "
+        + builder_ip
+        + " >> /var/lib/telchar-static-ssh/known-hosts 2>/dev/null; "
+        "printf '%s\\n' '[Service]' 'Environment=TELCHAR_CONFIG=/run/benchmark-telchar.toml' "
+        "> /run/systemd/system/telchar-daemon.service.d/address.conf; "
+        "systemctl daemon-reload; systemctl restart telchar-daemon.service"
+    )
+    gateway.wait_until_succeeds("test -S /run/telchar/daemon.sock")
 
     for client in clients:
         client.succeed(
@@ -113,7 +125,13 @@ def run_benchmark(
 
     def instantiate(machine, sample, side, gated, graph_width, attribute):
         return machine.succeed(
-            "nix-instantiate "
+            "nix-instantiate --add-root /var/lib/daemon-benchmark/"
+            + sample
+            + "-"
+            + side
+            + "-"
+            + attribute
+            + ".drv "
             + quote(workload)
             + " --argstr shell "
             + quote(shell)
@@ -165,7 +183,9 @@ def run_benchmark(
                     cache, sample, "a", gated, graph_width, "cached"
                 )
                 cached_output = cache.succeed(
-                    "nix-store -r "
+                    "nix-store -r --add-root "
+                    + prefix
+                    + "-cache-root "
                     + quote(cached_drv)
                     + " --option builders '' --option substituters ''"
                 ).strip()
@@ -234,6 +254,7 @@ def run_benchmark(
                     )
 
                 # Include direct-store derivation upload in wall time and wire bytes.
+                pair_started = time.monotonic()
                 for client, drv in zip(active_clients, drvs, strict=True):
                     command = ssh + build_nix + "build --no-link --print-out-paths "
                     if mode.endswith("store"):
@@ -352,6 +373,7 @@ def run_benchmark(
                     )
                     client_results.append({"client": client.name, **result})
 
+                observed_makespan = time.monotonic() - pair_started
                 wire = {}
                 for machine, label, _capture_filter in captures:
                     path = prefix + "-" + label
@@ -367,6 +389,11 @@ def run_benchmark(
                         "-e frame.len -e ip.src -e ip.dst -e tcp.len"
                     )
                     wire[label] = packet_totals(fields)
+                    assert wire[label]["tcp_payload_bytes"] > 0, (
+                        sample,
+                        label,
+                        diagnostics,
+                    )
                     machine.copy_from_machine(
                         path + ".pcap", sample + "-" + label + ".pcap"
                     )
@@ -435,6 +462,7 @@ def run_benchmark(
                     "graph_nodes": len(drv_union),
                     "cache_output": cached_output,
                     "clients": client_results,
+                    "observed_makespan_seconds": observed_makespan,
                     "gate_seconds": gate_seconds,
                     "wire": wire,
                     "database": database,

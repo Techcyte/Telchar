@@ -27,6 +27,20 @@ in
 harness.mkStaticSshBuildTest {
   name = "telchar-daemon-benchmark";
   backendCapacity = 2;
+  gatewayConfig.environment.etc."telchar/telchar.toml".text = pkgs.lib.mkForce ''
+    [[backends.ssh]]
+    system = "${pkgs.stdenv.hostPlatform.system}"
+    maximum_concurrent_builds = 2
+    ssh_user = "telchar-builder"
+    identity_file = "/var/lib/telchar-static-ssh/identity"
+    known_hosts_file = "/var/lib/telchar-static-ssh/known-hosts"
+
+    [backends.ssh.builders]
+    source = "static"
+
+    [backends.ssh.builders.builder]
+    address = "builder"
+  '';
   builderConfig = {
     nix.settings.extra-sandbox-paths = [ "/var/lib/daemon-benchmark" ];
     systemd.tmpfiles.rules = [ "d /var/lib/daemon-benchmark 1777 root root -" ];
