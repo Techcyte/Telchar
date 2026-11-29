@@ -109,7 +109,7 @@ nix build .#default \
 
 Replace the package and system as needed. The builder's slot count and store's `max-connections` are separate limits; size both for gateway capacity. `--max-jobs 0` prevents local builds but allows cached downloads. See [Nix remote builds](https://nix.dev/manual/nix/stable/advanced-topics/distributed-builds) for persistent configuration and builder fields.
 
-See the [direct-store example](examples/direct-store/README.md) for a runnable wrapper, optional signed copy-back, and binary-cache publication alternative.
+See the [direct-store example](examples/direct-store/README.md) for a runnable wrapper, optional signed copy-back, and binary-cache publication alternative. Operators can set `post_build_hook.wait = true` to wait for publication acknowledgement before client success, with a bounded timeout and warning/failure policy; default delivery remains asynchronous. See [post-build hooks](docs/operations.md#post-build-hook).
 
 Direct `nix build --store ssh-ng://…` accepts multiple targets in normal build mode. Ready nodes execute concurrently through Telchar's configured backends, bounded per request by `direct_store_max_concurrent_nodes` (default `8`, positive, daemon restart required) and by subject/backend capacity; dependents wait for validated prerequisite outputs. Shared cold dependencies execute once. Ready nodes favor the longest remaining unbuilt chain, then derivation path. Subject round-robin is preserved; within a subject, requests with fewer running builds go first, with FIFO ties. Placement favors completed nodes of the same request, then dependency-producer bytes, without waiting for a busy preferred backend.
 

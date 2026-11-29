@@ -4,6 +4,15 @@ use super::*;
 
 #[test]
 fn build_request_attachment_precedes_helper_and_detaches_after_response() {
+    attachment_completion(false);
+}
+
+#[test]
+fn publication_wait_gates_leader_and_follower_on_one_hook() {
+    attachment_completion(true);
+}
+
+fn attachment_completion(wait: bool) {
     let root = std::env::temp_dir().join(format!(
         "telchar-operation-attachment-order-{}-{}",
         std::process::id(),
@@ -16,14 +25,22 @@ fn build_request_attachment_precedes_helper_and_detaches_after_response() {
     let complete = root.join("complete-helper");
     let published = root.join("published");
     let publisher = root.join("publish");
+    let release_publication = root.join("release-publication");
     fs::write(
         &publisher,
-        format!("#!/bin/sh\ncat >> '{}'\n", published.display()),
+        format!(
+            "#!/bin/sh\ncat >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n",
+            published.display(),
+            release_publication.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&publisher, fs::Permissions::from_mode(0o700)).unwrap();
+    if !wait {
+        fs::write(&release_publication, b"release").unwrap();
+    }
     let config = root.join("config.toml");
-    fs::write(&config, format!("[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\ntimeout_seconds = 5\nmaximum_input_bytes = 1024\n", publisher.display())).unwrap();
+    fs::write(&config, format!("[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\ntimeout_seconds = 10\nmaximum_input_bytes = 1024\nwait = {wait}\nwait_timeout_seconds = 10\n", publisher.display())).unwrap();
     fs::write(
         &helper,
         format!(
@@ -140,7 +157,50 @@ fn build_request_attachment_precedes_helper_and_detaches_after_response() {
         Duration::from_secs(60),
     ).unwrap();
     fs::write(&complete, b"complete").expect("helper completion releases");
-    assert_eq!(read_integer(&mut output), STDERR_LAST);
+    if wait {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !published.exists() {
+            assert!(Instant::now() < deadline, "publisher did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            read_integer(&mut reused_output),
+            nix_worker_protocol::STDERR_NEXT
+        );
+        assert_eq!(
+            read_string(&mut reused_output),
+            "identical build already in progress\n"
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let frame = read_integer(&mut output);
+            sender.send((frame, output)).unwrap();
+        });
+        let (follower_sender, follower_receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let frame = read_integer(&mut reused_output);
+            follower_sender.send((frame, reused_output)).unwrap();
+        });
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            follower_receiver.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        fs::write(&release_publication, b"release").unwrap();
+        let (frame, stream) = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(frame, STDERR_LAST);
+        output = stream;
+        let (frame, stream) = follower_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(frame, STDERR_LAST);
+        reused_output = stream;
+    } else {
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+    }
     assert_eq!(read_integer(&mut output), 0, "Built status");
     assert_eq!(read_string(&mut output), "", "empty build error message");
     for _ in 0..6 {
@@ -164,12 +224,14 @@ fn build_request_attachment_precedes_helper_and_detaches_after_response() {
     assert!(child.wait().unwrap().success());
     let input = reused_input;
     let mut output = reused_output;
-    assert_eq!(read_integer(&mut output), nix_worker_protocol::STDERR_NEXT);
-    assert_eq!(
-        read_string(&mut output),
-        "identical build already in progress\n"
-    );
-    assert_eq!(read_integer(&mut output), STDERR_LAST);
+    if !wait {
+        assert_eq!(read_integer(&mut output), nix_worker_protocol::STDERR_NEXT);
+        assert_eq!(
+            read_string(&mut output),
+            "identical build already in progress\n"
+        );
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+    }
     assert_eq!(read_integer(&mut output), 0);
     assert_eq!(read_string(&mut output), "");
     for _ in 0..6 {
@@ -257,6 +319,111 @@ fn build_request_attachment_precedes_helper_and_detaches_after_response() {
     assert!(!stderr.contains(&session_id), "{stderr}");
     assert!(!stderr.contains(request_id), "{stderr}");
     fs::remove_dir_all(root).expect("fixture cleans");
+}
+
+#[test]
+fn publication_failure_warns_or_fails_and_timeout_is_bounded() {
+    for (wait, policy, timeout) in [
+        (true, "warn", false),
+        (true, "fail", false),
+        (true, "warn", true),
+        (true, "fail", true),
+        (false, "fail", false),
+    ] {
+        let collector = collector::start_collector();
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        let helper = root.path().join("build");
+        let publisher = root.path().join("publish");
+        let release = root.path().join("release");
+        fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nprintf '{\"version\":1,\"success\":true,\"status\":\"built\",\"outputs\":[[\"out\",\"/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract\"]]}\\n'\n").unwrap();
+        let command = if timeout {
+            format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done",
+                release.display()
+            )
+        } else {
+            "exit 7".to_owned()
+        };
+        fs::write(
+            &publisher,
+            format!("#!/bin/sh\ncat >/dev/null\n{command}\n"),
+        )
+        .unwrap();
+        for path in [&helper, &publisher] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(&config, format!("[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\nwait = {wait}\nwait_timeout_seconds = 1\non_failure = \"{policy}\"\ntimeout_seconds = 10\n", publisher.display())).unwrap();
+        let mut fixture = FrontendFixture::spawn_with_store(
+            None,
+            "unix:///fixed-gateway.sock",
+            [
+                ("TELCHAR_CONFIG", config.display().to_string()),
+                ("TELCHAR_TEST_BUILD_HELPER", helper.display().to_string()),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint()),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc".to_owned()),
+            ],
+        );
+        let mut input = fixture.frontend.stdin.take().unwrap();
+        let mut output = fixture.frontend.stdout.take().unwrap();
+        complete_handshake(&mut input, &mut output);
+        write_build_derivation_request(&mut input, "x86_64-linux", 0);
+        input.flush().unwrap();
+        let message = if timeout {
+            "post-build publication timed out"
+        } else {
+            "post-build publication failed"
+        };
+        if wait && policy == "warn" {
+            assert_eq!(read_integer(&mut output), nix_worker_protocol::STDERR_NEXT);
+            assert_eq!(read_string(&mut output), format!("warning: {message}\n"));
+        }
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        assert_eq!(
+            read_integer(&mut output),
+            if wait && policy == "fail" { 9 } else { 0 }
+        );
+        assert_eq!(
+            read_string(&mut output),
+            if wait && policy == "fail" {
+                message
+            } else {
+                ""
+            }
+        );
+        for _ in 0..6 {
+            read_integer(&mut output);
+        }
+        for _ in 0..read_integer(&mut output) {
+            read_string(&mut output);
+            read_string(&mut output);
+        }
+        let state: String = fixture
+            .database
+            .connect()
+            .query_one("SELECT state FROM shared_builds", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            state, "succeeded",
+            "publication policy cannot invalidate gateway outputs"
+        );
+        fs::write(&release, b"release").unwrap();
+        drop(input);
+        drop(output);
+        assert!(fixture.frontend.wait().unwrap().success());
+        assert!(fixture.wait_for_daemon().status.success());
+        if wait {
+            collector.assert_counter("telchar.post_build_hook.wait_failures", policy, 1);
+        }
+        let diagnostics = fixture.finish();
+        if wait && !timeout {
+            assert!(
+                diagnostics.contains("post_build_hooks.attempt_failed"),
+                "{diagnostics}"
+            );
+        }
+    }
 }
 
 #[test]

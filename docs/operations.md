@@ -308,11 +308,20 @@ maximum_attempts = 32
 maximum_age_seconds = 86400
 initial_backoff_seconds = 5
 maximum_backoff_seconds = 3600
+wait = false
+wait_timeout_seconds = 300
+on_failure = "warn"
 ```
 
-Telchar directly invokes the absolute executable, without a shell, and writes a JSON array of validated output paths to stdin. Arguments, input, and runtime are bounded. Completion/timeout logs up to 4096 bytes per output stream at DEBUG as `post_build_hook.output`, with `stream`/`truncated` fields. Enable `telchar::service::post_build_hook=debug` to inspect it. Output may be sensitive: never print credentials. Asynchronous best-effort delivery cannot change a successful `BuildResult`. Operators, not clients, configure credentials and cache trust.
+Telchar directly invokes the absolute executable, without a shell, and writes a JSON array of validated output paths to stdin. Arguments, input, and runtime are bounded. Completion/timeout logs up to 4096 bytes per output stream at DEBUG as `post_build_hook.output`, with `stream`/`truncated` fields. Enable `telchar::service::post_build_hook=debug` to inspect it. Output may be sensitive: never print credentials. With default `wait = false`, asynchronous best-effort delivery cannot change a successful `BuildResult`. Operators, not clients, configure credentials and cache trust.
+
+With `wait = true`, each successful node waits for its existing outbox acknowledgement before responding, including coalesced followers and requests reusing gateway outputs. The hook is not invoked separately for a follower. `wait_timeout_seconds` (1–86400, default 300) bounds this wait. A failed delivery attempt, abandoned delivery, unavailable status, or timeout applies `on_failure`: `warn` (default) sends a `STDERR_NEXT` warning and success; `fail` returns a failed build result. Both increment `telchar.post_build_hook.wait_failures`. Validated gateway outputs and durable execution success remain intact, and pending delivery retries continue. Cached outputs without a delivery obligation require no wait. These settings require daemon restart.
+
+Acknowledged publication before response follows the design in [Mic92's nix-grpc-store](https://github.com/Mic92/nix-grpc-store/blob/master/src/daemon/push.hh) (MIT); Telchar waits on its existing durable outbox rather than introducing another publisher process.
 
 Do not pass `nix copy` directly: it does not read this JSON contract. Use a script that parses stdin, validates an array of strings, and invokes `nix copy --to <cache> <paths...>` without shell interpolation.
+
+Output validation and retention precede durable shared-build success. The success transaction also enqueues hook delivery; shared completion and the client response follow that transaction, without waiting for the independent hook worker. Hook failure schedules delivery retries and does not reverse durable build success.
 
 Successful shared-build transitions, including recovery and sessionless Nomad callbacks, transactionally record delivery. Attempt-scoped roots protect pending outputs independently of requester retention. Concurrency and database-time claims are bounded; restart resumes pending work. Failures use capped exponential backoff until attempt/age limits, then abandon delivery without changing success. Missing outputs become `missing-path`.
 

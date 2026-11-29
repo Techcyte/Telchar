@@ -142,6 +142,7 @@ pub(super) fn serve_accepted_connection(
         .backend_targets(&backend_targets)
         .disconnect_policy(running_disconnect_policy)
         .retention(output_retention, maximum_retained_input_bytes)
+        .publication_policy(service_config.publication_policy())
         .stored_build_limits(service_config.stored_build_limits())
         .direct_store_policy(
             service_config.direct_store_keep_going(),

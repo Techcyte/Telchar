@@ -112,6 +112,10 @@ evaluation and optional signature-enforced copy-back. Its dedicated
 `nixos-direct-store-example` VM contract exercises the actual wrapper with
 independent stores; it does not qualify additional client versions or platforms.
 
+## Publication response policy
+
+`post_build_hook.wait = true` defers successful node responses until the existing durable hook delivery is acknowledged or its configured wait ends. Coalesced followers share the obligation. Warning policy sends `STDERR_NEXT` then ordinary success; failure policy sends a failed build result without invalidating gateway outputs. Default `wait = false` preserves asynchronous delivery. `operation_dispatch::build_completion` covers gated leader/follower responses and timeout/failure policy with real frontend/daemon IPC and PostgreSQL, but simulated build/store boundaries; this is not additional stock-client VM qualification. See [operations](operations.md#post-build-hook).
+
 ## Gateway Nix daemon
 
 The Rust store client advertises protocol 1.38. It requires major version 1, daemon protocol 1.35 or later, and Telchar's bounded operations and trust result. The implemented window is 1.35–1.38: scripted fixtures cover 1.35, 1.37, and 1.38; real-daemon tests use pinned nixpkgs. Older daemons, another major version, malformed negotiation, or unsupported semantics fail closed.

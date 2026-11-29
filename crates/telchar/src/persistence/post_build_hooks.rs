@@ -142,6 +142,42 @@ pub fn release_post_build_hook_root(
     )? == 1)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicationStatus {
+    Pending,
+    Succeeded,
+    Failed,
+}
+
+/// Publication state for the latest successful execution of this derivation.
+/// Cached outputs without an execution obligation require no publication wait.
+pub fn post_build_hook_status(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+) -> Result<Option<PublicationStatus>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut client = connect(database)?;
+    client
+        .query_opt(
+            "SELECT o.state, o.last_failure_class FROM post_build_hooks_outbox o
+         JOIN shared_build_attempts a USING (attempt_id)
+         WHERE a.derivation_path = $1 AND a.state = 'succeeded'
+         ORDER BY a.attempt_id DESC LIMIT 1",
+            &[&derivation_path],
+        )?
+        .map(|row| {
+            let state: String = row.try_get(0)?;
+            let failure: Option<String> = row.try_get(1)?;
+            Ok(if state == "succeeded" {
+                PublicationStatus::Succeeded
+            } else if state == "abandoned" || failure.is_some() {
+                PublicationStatus::Failed
+            } else {
+                PublicationStatus::Pending
+            })
+        })
+        .transpose()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HookDelivery {
     pub attempt_id: i64,
