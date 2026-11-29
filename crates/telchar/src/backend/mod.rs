@@ -383,6 +383,20 @@ impl BackendPool {
         available: impl Fn(&BackendTarget) -> bool,
         locality: impl Fn(&BackendTarget) -> u64,
     ) -> io::Result<BackendPermit> {
+        self.acquire_placement_where(system, required_features, timeout, available, |target| {
+            (target.selection_priority(), locality(target))
+        })
+    }
+
+    /// Ranks compatible ready targets; only occupied capacity permits spreading.
+    pub fn acquire_placement_where<R: Ord>(
+        &self,
+        system: &str,
+        required_features: &[&str],
+        timeout: Duration,
+        available: impl Fn(&BackendTarget) -> bool,
+        rank: impl Fn(&BackendTarget) -> R,
+    ) -> io::Result<BackendPermit> {
         let compatible = self
             .inner
             .targets
@@ -423,12 +437,7 @@ impl BackendPool {
             .iter()
             .filter(|target| target.supports(system, required_features) && available(target))
             .fold(None::<&BackendTarget>, |selected, target| match selected {
-                Some(current)
-                    if (current.selection_priority(), locality(current))
-                        >= (target.selection_priority(), locality(target)) =>
-                {
-                    selected
-                }
+                Some(current) if rank(current) >= rank(target) => selected,
                 _ => Some(target),
             })
             .ok_or_else(|| io::Error::other("compatible backend readiness changed"))?;
@@ -459,10 +468,8 @@ impl BackendPool {
                         && permits[target.name()].active < permits[target.name()].maximum
                 })
                 .fold(None, |selected, (index, target)| match selected {
-                    Some((_, rank)) if rank >= (target.selection_priority(), locality(target)) => {
-                        selected
-                    }
-                    _ => Some((index, (target.selection_priority(), locality(target)))),
+                    Some((_, ref current_rank)) if current_rank >= &rank(target) => selected,
+                    _ => Some((index, rank(target))),
                 })
                 .map(|(index, _)| index);
             if let Some(index) = index {
@@ -670,6 +677,7 @@ pub struct BuildExecution<'a> {
     timeout: Duration,
     target_name: Option<String>,
     producers: Vec<crate::persistence::OutputProducer>,
+    request_backend_counts: std::collections::BTreeMap<String, usize>,
     input_closure: Option<Arc<Vec<crate::store::closure::ClosurePath>>>,
     trace_context: telchar_telemetry::TraceContext,
 }
@@ -696,6 +704,7 @@ impl<'a> BuildExecution<'a> {
             timeout,
             target_name: None,
             producers: Vec::new(),
+            request_backend_counts: std::collections::BTreeMap::new(),
             input_closure: None,
             trace_context: telchar_telemetry::TraceContext::default(),
         })
@@ -734,6 +743,17 @@ impl<'a> BuildExecution<'a> {
 
     pub fn producers(&self) -> &[crate::persistence::OutputProducer] {
         &self.producers
+    }
+
+    pub fn set_request_backend_counts(
+        &mut self,
+        counts: std::collections::BTreeMap<String, usize>,
+    ) {
+        self.request_backend_counts = counts;
+    }
+
+    pub fn request_backend_counts(&self) -> &std::collections::BTreeMap<String, usize> {
+        &self.request_backend_counts
     }
 
     pub fn set_input_closure(

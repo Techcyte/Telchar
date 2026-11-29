@@ -130,7 +130,6 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         requested_system,
         request_started,
     } = context;
-    drop(request_backend_counts);
     let cached_build = crate::persistence::read_shared_build(
         database,
         std::str::from_utf8(admitted.derivation_path())
@@ -491,6 +490,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 return Err(error.into());
             }
         };
+    execution.set_request_backend_counts(request_backend_counts);
     execution.set_input_closure(closure)?;
     drop(cached_input_roots);
     execution.set_trace_context(telchar_telemetry::TraceContext::capture_current());

@@ -379,7 +379,6 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 let continue_after_failure = direct_store_continue_after_failure
                     && running_disconnect_policy
                         == crate::service::deployment::RunningDisconnectPolicy::DetachAndFinish;
-                let request_detached = std::cell::Cell::new(false);
                 let mut completed_outputs = std::collections::BTreeSet::new();
 
                 let needs_roots = multiple
@@ -583,49 +582,121 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         }
                     }
                 }
-                let paths = admitted.iter().flat_map(|build| build.expected_outputs().iter().map(|(_, path)| path.clone())).collect::<Vec<_>>();
+                let paths = admitted
+                    .iter()
+                    .flat_map(|build| {
+                        build
+                            .expected_outputs()
+                            .iter()
+                            .map(|(_, path)| path.clone())
+                    })
+                    .collect::<Vec<_>>();
                 let valid_outputs = store_query.query_valid_paths(&paths, false)?;
-                let valid = admitted.iter().filter(|build| build.expected_outputs().iter().all(|(_, path)| valid_outputs.contains(path))).map(|build| build.derivation_path().to_vec()).collect();
+                let valid = admitted
+                    .iter()
+                    .filter(|build| {
+                        build
+                            .expected_outputs()
+                            .iter()
+                            .all(|(_, path)| valid_outputs.contains(path))
+                    })
+                    .map(|build| build.derivation_path().to_vec())
+                    .collect();
                 let prefix_logs = admitted.len() > 1;
                 let result = parallel::execute_graph(
                     parallel::GraphContext {
                         resources: &node_resources,
-                        database, session_id, audit_subject, quota_subject,
-                        output_retention, maximum_retained_input_bytes,
-                        disk_reserve, disk_probe, store_directory: &store_directory,
-                        scheduler: shared_build_scheduler, scheduling_limits,
+                        database,
+                        session_id,
+                        audit_subject,
+                        quota_subject,
+                        output_retention,
+                        maximum_retained_input_bytes,
+                        disk_reserve,
+                        disk_probe,
+                        store_directory: &store_directory,
+                        scheduler: shared_build_scheduler,
+                        scheduling_limits,
                         maximum_nodes: direct_store_max_concurrent_nodes,
                         disconnect_policy: running_disconnect_policy,
                         request_id: &direct_store_request_id,
-                        keep_going, continue_after_failure,
-                        build_mode: request.build_mode(), version: negotiated.version,
-                        with_results, targets: request.targets(), prefix_logs, request_started,
+                        keep_going,
+                        continue_after_failure,
+                        build_mode: request.build_mode(),
+                        version: negotiated.version,
+                        with_results,
+                        targets: request.targets(),
+                        prefix_logs,
+                        request_started,
                     },
-                    audit, admitted, &valid, &graph_realizations,
-                    &mut output, &mut cancellation_input,
+                    audit,
+                    admitted,
+                    &valid,
+                    &graph_realizations,
+                    &mut output,
+                    &mut cancellation_input,
                     parallel::GraphResult {
-                        outcomes, realizations: std::collections::BTreeMap::new(),
-                        completed_outputs, detached: false, answered_early: false,
+                        outcomes,
+                        realizations: std::collections::BTreeMap::new(),
+                        completed_outputs,
+                        detached: false,
+                        answered_early: false,
+                        first_failure: None,
                     },
                 );
                 let result = match result {
                     Ok(result) => result,
-                    Err(node::NodeSessionFatal::Reject { rejection, message }) => return reject(&mut output, rejection, &message),
+                    Err(node::NodeSessionFatal::Reject { rejection, message }) => {
+                        return reject(&mut output, rejection, &message);
+                    }
                     Err(node::NodeSessionFatal::Io(error)) => return Err(error),
                     Err(node::NodeSessionFatal::Detached) => return Ok(()),
                 };
                 let failed = result.outcomes.values().any(|(status, _)| *status >= 3);
                 if let Some(audit) = build_audit.as_ref() {
-                    audit.completed(if failed { "failed" } else { "succeeded" }, result.completed_outputs.into_iter().collect());
+                    audit.completed(
+                        if failed { "failed" } else { "succeeded" },
+                        result.completed_outputs.into_iter().collect(),
+                    );
                 }
                 if result.detached {
                     if !result.answered_early {
-                        crate::service::metrics::build_request_finished(request_started.elapsed(), if failed { "failed" } else { "succeeded" }, failed.then_some("nix-build"));
+                        crate::service::metrics::build_request_finished(
+                            request_started.elapsed(),
+                            if failed { "failed" } else { "succeeded" },
+                            failed.then_some("nix-build"),
+                        );
                     }
                     return Ok(());
                 }
-                write_direct_store_response(&mut output, negotiated.version, with_results, request.targets(), &result.outcomes, &result.realizations)?;
-                crate::service::metrics::build_request_finished(request_started.elapsed(), if failed { "failed" } else { "succeeded" }, failed.then_some("nix-build"));
+                if !multiple && let Some(failure) = result.first_failure {
+                    if with_results {
+                        nix_worker_protocol::write_build_failure_response(
+                            &mut output,
+                            negotiated.version,
+                            Some(&request.targets()[0]),
+                            failure.status,
+                            &failure.message,
+                        )?;
+                    } else {
+                        nix_worker_protocol::write_worker_error(&mut output, &failure.message)?;
+                        output.flush()?;
+                    }
+                } else {
+                    write_direct_store_response(
+                        &mut output,
+                        negotiated.version,
+                        with_results,
+                        request.targets(),
+                        &result.outcomes,
+                        &result.realizations,
+                    )?;
+                }
+                crate::service::metrics::build_request_finished(
+                    request_started.elapsed(),
+                    if failed { "failed" } else { "succeeded" },
+                    failed.then_some("nix-build"),
+                );
             }
             Ok(WorkerOperation::EnsurePath) => {
                 let request = match reader.complete_store_path_request() {

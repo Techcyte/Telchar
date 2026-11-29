@@ -1,5 +1,7 @@
 //! Coordinates durable subject-fair queue admission and active-execution limits.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +25,44 @@ struct SchedulerState {
     last_admitted_subject: Option<String>,
     last_examined_subject: Option<String>,
     next_examination: Instant,
+    next_registration: u64,
+    registrations: BTreeMap<u64, RequestNode>,
+    request_fifo: BTreeMap<String, i64>,
+}
+
+struct RequestNode {
+    request_id: String,
+    derivation_path: String,
+    priority: usize,
+}
+
+/// Keeps a graph request's need for a node visible until that request ends.
+/// Register every needed node before starting workers, including coalesced followers.
+/// Registration does not make a node ready: only durable queued nodes may start.
+#[must_use = "keep the registration alive until the graph request ends"]
+pub struct RequestNodeRegistration<'a> {
+    scheduler: &'a SharedBuildScheduler,
+    id: u64,
+}
+
+impl Drop for RequestNodeRegistration<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(node) = state.registrations.remove(&self.id)
+            && !state
+                .registrations
+                .values()
+                .any(|other| other.request_id == node.request_id)
+        {
+            state.request_fifo.remove(&node.request_id);
+        }
+        state.next_examination = Instant::now();
+        self.scheduler.changed.notify_all();
+    }
 }
 
 impl SharedBuildScheduler {
@@ -39,8 +79,50 @@ impl SharedBuildScheduler {
                 last_examined_subject: last_admitted_subject.clone(),
                 last_admitted_subject,
                 next_examination: Instant::now(),
+                next_registration: 0,
+                registrations: BTreeMap::new(),
+                request_fifo: BTreeMap::new(),
             }),
             changed: Condvar::new(),
+        })
+    }
+
+    pub fn register_request_node(
+        &self,
+        request_id: &str,
+        derivation_path: &str,
+        priority: usize,
+    ) -> io::Result<RequestNodeRegistration<'_>> {
+        if request_id.is_empty()
+            || request_id.len() > 4096
+            || request_id.contains('\0')
+            || derivation_path.is_empty()
+            || derivation_path.len() > 4096
+            || derivation_path.contains('\0')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request node is invalid",
+            ));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let id = state.next_registration;
+        state.next_registration = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("request registration overflow"))?;
+        state.registrations.insert(
+            id,
+            RequestNode {
+                request_id: request_id.to_owned(),
+                derivation_path: derivation_path.to_owned(),
+                priority,
+            },
+        );
+        state.next_examination = Instant::now();
+        self.changed.notify_all();
+        Ok(RequestNodeRegistration {
+            scheduler: self,
+            id,
         })
     }
 
@@ -95,6 +177,108 @@ impl SharedBuildScheduler {
         self.changed.notify_all();
     }
 
+    fn select_subject_node(
+        &self,
+        state: &mut SchedulerState,
+        first: persistence::SharedBuildQueueEntry,
+    ) -> io::Result<persistence::SharedBuildQueueEntry> {
+        if state.registrations.is_empty() {
+            return Ok(first);
+        }
+        let queued = persistence::read_subject_queued_shared_builds(
+            &self.database,
+            &first.quota_subject,
+            65_536,
+        )
+        .map_err(shared_build_error)?;
+        let paths = state
+            .registrations
+            .values()
+            .map(|node| node.derivation_path.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut active = BTreeSet::new();
+        let mut positions = BTreeMap::new();
+        for batch in paths.chunks(256) {
+            for (path, build_state, position) in
+                persistence::read_shared_build_scheduling_states(&self.database, batch)
+                    .map_err(shared_build_error)?
+            {
+                if matches!(
+                    build_state,
+                    SharedBuildState::Running | SharedBuildState::Collecting
+                ) {
+                    active.insert(path.clone());
+                }
+                positions.insert(path, position);
+            }
+        }
+        let mut running: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut priorities: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut requests_by_path: BTreeMap<&str, Vec<(&str, u64)>> = BTreeMap::new();
+        let mut request_order: BTreeMap<&str, u64> = BTreeMap::new();
+        for (id, node) in &state.registrations {
+            request_order.entry(&node.request_id).or_insert(*id);
+            if let Some(position) = positions.get(&node.derivation_path) {
+                state
+                    .request_fifo
+                    .entry(node.request_id.clone())
+                    .and_modify(|first| *first = (*first).min(*position))
+                    .or_insert(*position);
+            }
+            if active.contains(&node.derivation_path) {
+                running
+                    .entry(&node.request_id)
+                    .or_default()
+                    .insert(&node.derivation_path);
+            }
+            priorities
+                .entry(&node.derivation_path)
+                .and_modify(|priority| *priority = (*priority).max(node.priority))
+                .or_insert(node.priority);
+            requests_by_path
+                .entry(&node.derivation_path)
+                .or_default()
+                .push((&node.request_id, *id));
+        }
+        // Per-run slot sharing and longest-chain priority follow Mic92's
+        // nix-grpc-store farm design (MIT); subject fairness remains the outer gate.
+        let selected = queued.into_iter().min_by_key(|entry| {
+            let priority = priorities
+                .get(entry.derivation_path.as_str())
+                .copied()
+                .unwrap_or(0);
+            let request_rank = requests_by_path
+                .get(entry.derivation_path.as_str())
+                .and_then(|requests| {
+                    requests
+                        .iter()
+                        .map(|(request, id)| {
+                            (
+                                running.get(request).map_or(0, BTreeSet::len),
+                                state
+                                    .request_fifo
+                                    .get(*request)
+                                    .copied()
+                                    .unwrap_or(entry.queue_position),
+                                request_order.get(request).copied().unwrap_or(*id),
+                            )
+                        })
+                        .min()
+                })
+                .unwrap_or((0, entry.queue_position, u64::MAX));
+            (
+                request_rank.0,
+                request_rank.1,
+                request_rank.2,
+                Reverse(priority),
+                entry.derivation_path.clone(),
+            )
+        });
+        Ok(selected.unwrap_or(first))
+    }
+
     fn admit_eligible_builds(&self, state: &mut SchedulerState) -> io::Result<()> {
         let started = Instant::now();
         let mut examined_subjects = 0;
@@ -142,6 +326,7 @@ impl SharedBuildScheduler {
             state.last_examined_subject = cursor.clone();
             examined_subjects += 1;
             let limits = (self.limits_for_subject)(&entry.quota_subject);
+            let entry = self.select_subject_node(state, entry)?;
             match persistence::start_queued_shared_build(
                 &self.database,
                 &entry.derivation_path,

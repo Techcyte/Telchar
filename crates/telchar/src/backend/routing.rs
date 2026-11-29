@@ -513,11 +513,12 @@ impl BackendExecutor {
         system: &str,
         required_features: &[&str],
         producers: &[crate::persistence::OutputProducer],
+        request_backend_counts: &std::collections::BTreeMap<String, usize>,
     ) -> io::Result<Option<crate::backend::BackendPermit>> {
         self.backends
             .inner
             .pool
-            .acquire_ranked_where(
+            .acquire_placement_where(
                 system,
                 required_features,
                 self.backends.inner.permit_wait,
@@ -537,7 +538,7 @@ impl BackendExecutor {
                                 .is_ready(target.name()))
                 },
                 |target| {
-                    producers
+                    let bytes = producers
                         .iter()
                         .filter(|producer| {
                             producer.backend_name == target.name()
@@ -545,7 +546,14 @@ impl BackendExecutor {
                         })
                         .fold(0_u64, |bytes, producer| {
                             bytes.saturating_add(producer.nar_size)
-                        })
+                        });
+                    if request_backend_counts.values().any(|count| *count > 0) {
+                        let (count, bytes, priority) =
+                            request_placement_rank(target, request_backend_counts, bytes);
+                        (count, bytes, u64::from(priority))
+                    } else {
+                        (0, u64::from(target.selection_priority()), bytes)
+                    }
                 },
             )
             .map(Some)
@@ -605,7 +613,12 @@ impl BuildBackend for BackendExecutor {
         system: &str,
         required_features: &[&str],
     ) -> io::Result<Option<crate::backend::BackendPermit>> {
-        self.reserve_with_producers(system, required_features, &[])
+        self.reserve_with_producers(
+            system,
+            required_features,
+            &[],
+            &std::collections::BTreeMap::new(),
+        )
     }
 
     fn reserve_build(
@@ -617,6 +630,7 @@ impl BuildBackend for BackendExecutor {
             execution.build().system(),
             required_features,
             execution.producers(),
+            execution.request_backend_counts(),
         )
     }
 
@@ -923,5 +937,194 @@ impl BuildBackend for BackendExecutor {
             "backend execution completed"
         );
         result
+    }
+}
+
+fn request_placement_rank(
+    target: &crate::backend::BackendTarget,
+    request_backend_counts: &std::collections::BTreeMap<String, usize>,
+    producer_bytes: u64,
+) -> (usize, u64, u32) {
+    (
+        request_backend_counts
+            .get(target.name())
+            .copied()
+            .unwrap_or(0),
+        producer_bytes,
+        target.selection_priority(),
+    )
+}
+
+#[cfg(test)]
+mod request_placement_tests {
+    use super::*;
+    use crate::backend::BackendTarget;
+
+    #[test]
+    fn completed_request_nodes_rank_before_bytes_and_configured_priority() {
+        let colocated = BackendTarget::new(
+            "colocated",
+            BackendKind::Local,
+            "x86_64-linux",
+            [] as [&str; 0],
+        )
+        .unwrap();
+        let producer = BackendTarget::new(
+            "producer",
+            BackendKind::Local,
+            "x86_64-linux",
+            [] as [&str; 0],
+        )
+        .unwrap()
+        .with_selection_priority(100)
+        .unwrap();
+        let counts = std::collections::BTreeMap::from([
+            ("colocated".to_owned(), 2),
+            ("producer".to_owned(), 1),
+        ]);
+        assert!(
+            request_placement_rank(&colocated, &counts, 0)
+                > request_placement_rank(&producer, &counts, u64::MAX)
+        );
+        let equal_counts = std::collections::BTreeMap::from([
+            ("colocated".to_owned(), 2),
+            ("producer".to_owned(), 2),
+        ]);
+        assert!(
+            request_placement_rank(&colocated, &equal_counts, 10)
+                > request_placement_rank(&producer, &equal_counts, 1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_capacity_tests {
+    use super::*;
+    use crate::backend::{BackendPool, BackendTarget};
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    #[test]
+    fn request_colocation_spreads_only_when_preferred_compatible_capacity_is_full() {
+        let pool = BackendPool::new(
+            vec![
+                BackendTarget::new("other-system", BackendKind::Local, "aarch64-linux", ["kvm"])
+                    .unwrap(),
+                BackendTarget::new("colocated", BackendKind::Local, "x86_64-linux", ["kvm"])
+                    .unwrap(),
+                BackendTarget::new("fallback", BackendKind::Local, "x86_64-linux", ["kvm"])
+                    .unwrap()
+                    .with_selection_priority(100)
+                    .unwrap(),
+            ],
+            vec![1, 2, 1],
+        )
+        .unwrap();
+        let counts = BTreeMap::from([
+            ("other-system".to_owned(), 100),
+            ("colocated".to_owned(), 2),
+        ]);
+        let acquire = || {
+            pool.acquire_placement_where(
+                "x86_64-linux",
+                &["kvm"],
+                Duration::from_millis(1),
+                |_| true,
+                |target| {
+                    request_placement_rank(target, &counts, u64::from(target.name() == "fallback"))
+                },
+            )
+            .unwrap()
+        };
+        let first = acquire();
+        let second = acquire();
+        let third = acquire();
+        assert_eq!(first.target().name(), "colocated");
+        assert_eq!(second.target().name(), "colocated");
+        assert_eq!(third.target().name(), "fallback");
+        drop(first);
+        let resumed = acquire();
+        assert_eq!(resumed.target().name(), "colocated");
+    }
+}
+
+#[cfg(test)]
+mod request_reservation_tests {
+    use super::*;
+    use crate::backend::BackendTarget;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn configured_reservation_uses_request_counts_then_bytes_and_defaults_to_config_priority() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("service.toml");
+        std::fs::write(&path, "[backends.local]\nname = \"configured\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+        let config = ServiceConfig::load_from_default(&path).unwrap();
+        let mut backends = ConfiguredBackends::new(&config, None).unwrap();
+        Arc::get_mut(&mut backends.inner).unwrap().pool = BackendPool::new(
+            vec![
+                BackendTarget::new(
+                    "configured",
+                    BackendKind::Local,
+                    "x86_64-linux",
+                    [] as [&str; 0],
+                )
+                .unwrap()
+                .with_selection_priority(100)
+                .unwrap(),
+                BackendTarget::new(
+                    "colocated",
+                    BackendKind::Local,
+                    "x86_64-linux",
+                    [] as [&str; 0],
+                )
+                .unwrap(),
+            ],
+            vec![1, 1],
+        )
+        .unwrap();
+        let executor = BackendExecutor {
+            backends,
+            database: crate::persistence::Database::connect("postgresql://127.0.0.1:1/unused")
+                .unwrap(),
+            shared_builds: Arc::new(crate::shared_build::SharedBuildRegistry::new()),
+        };
+        let counts = BTreeMap::from([("colocated".to_owned(), 2)]);
+        let colocated = executor
+            .reserve_with_producers("x86_64-linux", &[], &[], &counts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(colocated.target().name(), "colocated");
+        let spread = executor
+            .reserve_with_producers("x86_64-linux", &[], &[], &counts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spread.target().name(), "configured");
+        drop((colocated, spread));
+        let default = executor
+            .reserve_with_producers("x86_64-linux", &[], &[], &BTreeMap::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.target().name(), "configured");
+        drop(default);
+        let equal_counts =
+            BTreeMap::from([("colocated".to_owned(), 2), ("configured".to_owned(), 2)]);
+        let producers = [crate::persistence::OutputProducer {
+            backend_name: "colocated".to_owned(),
+            backend_kind: BackendKind::Local,
+            location: None,
+            nar_size: 100,
+        }];
+        let colocated = executor
+            .reserve_with_producers("x86_64-linux", &[], &producers, &equal_counts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(colocated.target().name(), "colocated");
+        drop(colocated);
+        let configured = executor
+            .reserve_with_producers("x86_64-linux", &[], &producers, &BTreeMap::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(configured.target().name(), "configured");
     }
 }

@@ -8,7 +8,9 @@ use std::time::Duration;
 use super::builder::NodeResources;
 use super::graph::BuildGraph;
 use super::logs::{NodeLogs, prefix};
-use super::node::{NodeContext, NodeIo, NodeLog, NodeOutcome, NodeSessionFatal, execute_admitted_node};
+use super::node::{
+    NodeContext, NodeIo, NodeLog, NodeOutcome, NodeSessionFatal, execute_admitted_node,
+};
 use super::output::SessionOutput;
 use super::{dependency_failure_message, requester_disconnected, write_direct_store_response};
 use crate::build::BuildRequest;
@@ -45,6 +47,7 @@ pub(super) struct GraphResult {
     pub completed_outputs: BTreeSet<String>,
     pub detached: bool,
     pub answered_early: bool,
+    pub first_failure: Option<crate::backend::BuildFailure>,
 }
 
 fn relay_log(
@@ -58,7 +61,11 @@ fn relay_log(
     if detached.load(Ordering::Acquire) {
         return Ok(());
     }
-    let message = if context.prefix_logs { prefix(path, chunk) } else { chunk.to_vec() };
+    let message = if context.prefix_logs {
+        prefix(path, chunk)
+    } else {
+        chunk.to_vec()
+    };
     match output.log(&message) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -70,7 +77,9 @@ fn relay_log(
                 "running graph detached from requester"
             );
             detached.store(true, Ordering::Release);
-            if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
+            if context.disconnect_policy
+                == crate::service::deployment::RunningDisconnectPolicy::CancelRunning
+            {
                 cancelled.store(true, Ordering::Release);
                 Err(error)
             } else {
@@ -98,9 +107,17 @@ pub(super) fn execute_graph(
     mut result: GraphResult,
 ) -> Result<GraphResult, NodeSessionFatal> {
     let mut graph = BuildGraph::new(builds, valid);
-    let registrations = graph.priorities().iter().map(|(path, priority)| {
-        context.scheduler.register_request_node(context.request_id, std::str::from_utf8(path).map_err(io::Error::other)?, *priority)
-    }).collect::<io::Result<Vec<_>>>()?;
+    let registrations = graph
+        .priorities()
+        .iter()
+        .map(|(path, priority)| {
+            context.scheduler.register_request_node(
+                context.request_id,
+                std::str::from_utf8(path).map_err(io::Error::other)?,
+                *priority,
+            )
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let detached = AtomicBool::new(false);
     let cancelled = AtomicBool::new(false);
     let mut failed_outputs = BTreeSet::new();
@@ -113,16 +130,28 @@ pub(super) fn execute_graph(
     std::thread::scope(|scope| {
         loop {
             for build in graph.dependency_failures(&mut failed_outputs) {
-                result.outcomes.insert(build.derivation_path().to_vec(), (10, dependency_failure_message(&build)));
+                result.outcomes.insert(
+                    build.derivation_path().to_vec(),
+                    (10, dependency_failure_message(&build)),
+                );
                 if let Some(audit) = audit {
-                    audit.build(vec![String::from_utf8_lossy(build.derivation_path()).into_owned()]).completed("failed", Vec::new());
+                    audit
+                        .build(vec![
+                            String::from_utf8_lossy(build.derivation_path()).into_owned(),
+                        ])
+                        .completed("failed", Vec::new());
                 }
             }
             while !stopped && graph.running() < context.maximum_nodes {
-                let Some(mut build) = graph.next_ready() else { break };
+                let Some(mut build) = graph.next_ready() else {
+                    break;
+                };
                 let path = build.derivation_path().to_vec();
                 if let Some(audit) = audit {
-                    audits.insert(path.clone(), audit.build(vec![String::from_utf8_lossy(&path).into_owned()]));
+                    audits.insert(
+                        path.clone(),
+                        audit.build(vec![String::from_utf8_lossy(&path).into_owned()]),
+                    );
                 }
                 let (log_sender, log_receiver) = mpsc::sync_channel(8);
                 logs.insert(path, log_receiver);
@@ -135,52 +164,77 @@ pub(super) fn execute_graph(
                 scope.spawn(move || {
                     let _entered = span.enter();
                     let mut logs = NodeLogs::new(log_sender);
-                    let outcome = (|| -> io::Result<NodeOutcome> {
-                        let mut query = context.resources.gateway_store.query();
-                        let mut export = context.resources.gateway_store.export();
-                        let mut closure = context.resources.gateway_store.closure();
-                        let mut retention = context.resources.gateway_store.retention()?;
-                        let mut substitution = context.resources.gateway_store.substitution();
-                        let mut executor = context.resources.backends.executor(context.database.clone(), context.resources.shared_builds.clone())?;
-                        let system = build.system().as_bytes().to_vec();
-                        Ok(execute_admitted_node(NodeContext {
-                            store_query: &mut query,
-                            build_executor: &mut executor,
-                            store_export: export.as_mut(),
-                            store_closure: closure.as_mut(),
-                            store_retention: retention.as_mut(),
-                            store_substitution: substitution.as_mut(),
-                            database: context.database,
-                            session_id: context.session_id,
-                            audit_subject: context.audit_subject,
-                            quota_subject: context.quota_subject,
-                            output_retention: context.output_retention,
-                            maximum_retained_input_bytes: context.maximum_retained_input_bytes,
-                            disk_reserve: context.disk_reserve,
-                            disk_probe: context.disk_probe,
-                            store_directory: context.store_directory,
-                            shared_builds: &context.resources.shared_builds,
-                            shared_build_scheduler: context.scheduler,
-                            scheduling_limits: context.scheduling_limits,
-                            build_mode: context.build_mode,
-                            requested_system: &system,
-                            request_started: None,
-                            request_backend_counts: backend_counts,
-                        }, &mut build, NodeIo {
-                            log: &mut |event| logs.send(match event {
-                                NodeLog::Chunk(chunk) => chunk,
-                                NodeLog::Following => b"identical build already in progress\n",
-                            }, cancelled),
-                            cancelled: &mut || Ok(cancelled.load(Ordering::Acquire)),
-                            detached: &|| detached.load(Ordering::Acquire),
-                        }))
-                    })().unwrap_or_else(|error| NodeOutcome::SessionFatal(NodeSessionFatal::Io(error)));
-                    let _ = sender.send(Completion { build, outcome, truncated: logs.finish() });
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || -> io::Result<NodeOutcome> {
+                            let mut query = context.resources.gateway_store.query();
+                            let mut export = context.resources.gateway_store.export();
+                            let mut closure = context.resources.gateway_store.closure();
+                            let mut retention = context.resources.gateway_store.retention()?;
+                            let mut substitution = context.resources.gateway_store.substitution();
+                            let mut executor = context.resources.backends.executor(
+                                context.database.clone(),
+                                context.resources.shared_builds.clone(),
+                            )?;
+                            let system = build.system().as_bytes().to_vec();
+                            Ok(execute_admitted_node(
+                                NodeContext {
+                                    store_query: &mut query,
+                                    build_executor: &mut executor,
+                                    store_export: export.as_mut(),
+                                    store_closure: closure.as_mut(),
+                                    store_retention: retention.as_mut(),
+                                    store_substitution: substitution.as_mut(),
+                                    database: context.database,
+                                    session_id: context.session_id,
+                                    audit_subject: context.audit_subject,
+                                    quota_subject: context.quota_subject,
+                                    output_retention: context.output_retention,
+                                    maximum_retained_input_bytes: context
+                                        .maximum_retained_input_bytes,
+                                    disk_reserve: context.disk_reserve,
+                                    disk_probe: context.disk_probe,
+                                    store_directory: context.store_directory,
+                                    shared_builds: &context.resources.shared_builds,
+                                    shared_build_scheduler: context.scheduler,
+                                    scheduling_limits: context.scheduling_limits,
+                                    build_mode: context.build_mode,
+                                    requested_system: &system,
+                                    request_started: None,
+                                    request_backend_counts: backend_counts,
+                                },
+                                &mut build,
+                                NodeIo {
+                                    log: &mut |event| {
+                                        logs.send(
+                                            match event {
+                                                NodeLog::Chunk(chunk) => chunk,
+                                                NodeLog::Following => {
+                                                    b"identical build already in progress\n"
+                                                }
+                                            },
+                                            cancelled,
+                                        )
+                                    },
+                                    cancelled: &mut || Ok(cancelled.load(Ordering::Acquire)),
+                                    detached: &|| detached.load(Ordering::Acquire),
+                                },
+                            ))
+                        },
+                    ))
+                    .unwrap_or_else(|_| Err(io::Error::other("admitted node execution panicked")))
+                    .unwrap_or_else(|error| NodeOutcome::SessionFatal(NodeSessionFatal::Io(error)));
+                    let _ = sender.send(Completion {
+                        build,
+                        outcome,
+                        truncated: logs.finish(),
+                    });
                 });
             }
             if graph.running() == 0 {
                 if !stopped && !graph.is_empty() {
-                    fatal = Some(NodeSessionFatal::Io(io::Error::other("stored build graph has no ready node")));
+                    fatal = Some(NodeSessionFatal::Io(io::Error::other(
+                        "stored build graph has no ready node",
+                    )));
                 }
                 break;
             }
@@ -194,7 +248,9 @@ pub(super) fn execute_graph(
                             "running graph detached from requester"
                         );
                         detached.store(true, Ordering::Release);
-                        if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
+                        if context.disconnect_policy
+                            == crate::service::deployment::RunningDisconnectPolicy::CancelRunning
+                        {
                             cancelled.store(true, Ordering::Release);
                             stopped = true;
                         }
@@ -209,7 +265,9 @@ pub(super) fn execute_graph(
             }
             for (path, receiver) in &logs {
                 for chunk in receiver.try_iter().take(8) {
-                    if let Err(error) = relay_log(&context, output, path, &chunk, &detached, &cancelled) {
+                    if let Err(error) =
+                        relay_log(&context, output, path, &chunk, &detached, &cancelled)
+                    {
                         stopped = true;
                         fatal.get_or_insert(NodeSessionFatal::Io(error));
                     }
@@ -219,73 +277,160 @@ pub(super) fn execute_graph(
                 Ok(completion) => completion,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    fatal = Some(NodeSessionFatal::Io(io::Error::other("node completion channel closed")));
+                    fatal = Some(NodeSessionFatal::Io(io::Error::other(
+                        "node completion channel closed",
+                    )));
                     break;
                 }
             };
             let path = completion.build.derivation_path().to_vec();
             if let Some(receiver) = logs.remove(&path) {
                 for chunk in receiver.try_iter() {
-                    if let Err(error) = relay_log(&context, output, &path, &chunk, &detached, &cancelled) {
+                    if let Err(error) =
+                        relay_log(&context, output, &path, &chunk, &detached, &cancelled)
+                    {
                         stopped = true;
                         fatal.get_or_insert(NodeSessionFatal::Io(error));
                     }
                 }
             }
             if completion.truncated
-                && let Err(error) = relay_log(&context, output, &path, crate::shared_build::LIVE_LOG_TRUNCATION_MARKER, &detached, &cancelled)
+                && let Err(error) = relay_log(
+                    &context,
+                    output,
+                    &path,
+                    crate::shared_build::LIVE_LOG_TRUNCATION_MARKER,
+                    &detached,
+                    &cancelled,
+                )
             {
                 stopped = true;
                 fatal.get_or_insert(NodeSessionFatal::Io(error));
             }
             graph.complete(path.clone());
             let audit = audits.remove(&path);
-            let output_paths = completion.build.expected_outputs().iter().map(|(_, path)| path.clone()).collect::<Vec<_>>();
+            let output_paths = completion
+                .build
+                .expected_outputs()
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>();
             match completion.outcome {
-                NodeOutcome::Succeeded { cached, audit_status } => {
+                NodeOutcome::Succeeded {
+                    cached,
+                    audit_status,
+                } => {
                     if let Some(audit) = audit {
-                        audit.completed(audit_status, output_paths.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect());
+                        audit.completed(
+                            audit_status,
+                            output_paths
+                                .iter()
+                                .map(|path| String::from_utf8_lossy(path).into_owned())
+                                .collect(),
+                        );
                     }
                     if let Some(realizations) = graph_realizations.get(&path) {
-                        result.realizations.insert(path.clone(), realizations.clone());
+                        result
+                            .realizations
+                            .insert(path.clone(), realizations.clone());
                     }
-                    result.completed_outputs.extend(output_paths.iter().map(|path| String::from_utf8_lossy(path).into_owned()));
-                    result.outcomes.insert(path.clone(), (if cached { 2 } else { 0 }, String::new()));
-                    match crate::persistence::read_shared_build(context.database, std::str::from_utf8(&path).unwrap()) {
-                        Ok(Some(build)) => *backend_counts.entry(build.backend_name).or_default() += 1,
+                    result.completed_outputs.extend(
+                        output_paths
+                            .iter()
+                            .map(|path| String::from_utf8_lossy(path).into_owned()),
+                    );
+                    result
+                        .outcomes
+                        .insert(path.clone(), (if cached { 2 } else { 0 }, String::new()));
+                    match crate::persistence::read_shared_build(
+                        context.database,
+                        std::str::from_utf8(&path).unwrap(),
+                    ) {
+                        Ok(Some(build)) => {
+                            *backend_counts.entry(build.backend_name).or_default() += 1
+                        }
                         Ok(None) => {}
                         Err(error) => {
-                            fatal.get_or_insert(NodeSessionFatal::Io(io::Error::other(error.to_string())));
+                            fatal.get_or_insert(NodeSessionFatal::Io(io::Error::other(
+                                error.to_string(),
+                            )));
                             stopped = true;
                         }
                     }
                 }
                 NodeOutcome::Failed(failure) => {
-                    if let Some(audit) = audit { audit.completed("failed", Vec::new()); }
-                    result.outcomes.insert(path.clone(), (failure.status, failure.message.clone()));
+                    result.first_failure.get_or_insert_with(|| failure.clone());
+                    if let Some(audit) = audit {
+                        audit.completed("failed", Vec::new());
+                    }
+                    result
+                        .outcomes
+                        .insert(path.clone(), (failure.status, failure.message.clone()));
                     failed_outputs.extend(output_paths);
                     for dependent in graph.dependency_failures(&mut failed_outputs) {
-                        result.outcomes.insert(dependent.derivation_path().to_vec(), (10, dependency_failure_message(&dependent)));
+                        result.outcomes.insert(
+                            dependent.derivation_path().to_vec(),
+                            (10, dependency_failure_message(&dependent)),
+                        );
                     }
                     if !context.keep_going && !result.answered_early {
                         if !detached.load(Ordering::Acquire) {
                             let response = if context.targets.len() == 1 {
                                 if context.with_results {
-                                    nix_worker_protocol::write_build_failure_response(output, context.version, Some(&context.targets[0]), failure.status, &failure.message)
+                                    nix_worker_protocol::write_build_failure_response(
+                                        output,
+                                        context.version,
+                                        Some(&context.targets[0]),
+                                        failure.status,
+                                        &failure.message,
+                                    )
                                 } else {
-                                    nix_worker_protocol::write_worker_error(output, &failure.message)
+                                    nix_worker_protocol::write_worker_error(
+                                        output,
+                                        &failure.message,
+                                    )
                                 }
                             } else {
-                                write_direct_store_response(output, context.version, context.with_results, context.targets, &result.outcomes, &result.realizations)
-                            }.and_then(|_| output.close());
+                                write_direct_store_response(
+                                    output,
+                                    context.version,
+                                    context.with_results,
+                                    context.targets,
+                                    &result.outcomes,
+                                    &result.realizations,
+                                )
+                            }
+                            .and_then(|_| output.close());
                             if let Err(error) = response
-                                && !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::NotConnected)
-                            { fatal.get_or_insert(NodeSessionFatal::Io(error)); }
+                                && !matches!(
+                                    error.kind(),
+                                    io::ErrorKind::BrokenPipe
+                                        | io::ErrorKind::ConnectionReset
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::NotConnected
+                                )
+                            {
+                                fatal.get_or_insert(NodeSessionFatal::Io(error));
+                            }
                         }
                         result.answered_early = true;
-                        crate::service::metrics::build_request_finished(context.request_started.elapsed(), "failed", Some("nix-build"));
+                        crate::service::metrics::build_request_finished(
+                            context.request_started.elapsed(),
+                            "failed",
+                            Some("nix-build"),
+                        );
                         detached.store(true, Ordering::Release);
-                        crate::service::metrics::direct_store_failure_response(context.continue_after_failure);
+                        crate::service::metrics::direct_store_failure_response(
+                            context.continue_after_failure,
+                        );
+                        if context.continue_after_failure {
+                            tracing::info!(
+                                event = "worker.direct_store.continued",
+                                request_id = context.request_id,
+                                failed_derivation = %String::from_utf8_lossy(&path),
+                                "failed direct-store request continues detached"
+                            );
+                        }
                         if !context.continue_after_failure {
                             stopped = true;
                             if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
@@ -297,7 +442,9 @@ pub(super) fn execute_graph(
                 NodeOutcome::SessionFatal(error) => {
                     fatal.get_or_insert(error);
                     stopped = true;
-                    if context.disconnect_policy == crate::service::deployment::RunningDisconnectPolicy::CancelRunning {
+                    if context.disconnect_policy
+                        == crate::service::deployment::RunningDisconnectPolicy::CancelRunning
+                    {
                         cancelled.store(true, Ordering::Release);
                     }
                 }
@@ -306,5 +453,8 @@ pub(super) fn execute_graph(
     });
     drop(registrations);
     result.detached = detached.load(Ordering::Acquire);
-    match fatal { Some(error) => Err(error), None => Ok(result) }
+    match fatal {
+        Some(error) if !result.answered_early => Err(error),
+        Some(_) | None => Ok(result),
+    }
 }
