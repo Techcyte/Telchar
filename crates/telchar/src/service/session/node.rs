@@ -125,11 +125,12 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         shared_builds,
         shared_build_scheduler,
         scheduling_limits,
-        request_backend_counts: _,
+        request_backend_counts,
         build_mode,
         requested_system,
         request_started,
     } = context;
+    drop(request_backend_counts);
     let cached_build = crate::persistence::read_shared_build(
         database,
         std::str::from_utf8(admitted.derivation_path())
