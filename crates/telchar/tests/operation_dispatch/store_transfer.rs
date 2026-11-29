@@ -370,9 +370,23 @@ fn real_stock_nix_build_reaches_production_dispatch_without_unsupported_operatio
 
 #[test]
 fn query_missing_reports_uncached_derivation_as_buildable() {
-    let name = format!("telchar-query-missing-{}", std::process::id());
+    query_missing_derivation(false);
+}
+
+#[test]
+fn query_missing_unsupported_derivation_returns_framed_rejection() {
+    query_missing_derivation(true);
+}
+
+fn query_missing_derivation(unsupported: bool) {
+    let name = format!("telchar-query-missing-{}-{unsupported}", std::process::id());
+    let system = if unsupported {
+        "\"unsupported-system\""
+    } else {
+        "builtins.currentSystem"
+    };
     let expression = format!(
-        "derivation {{ name = \"{name}\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"printf {name} > \\\"$out\\\"\" ]; }}"
+        "derivation {{ name = \"{name}\"; system = {system}; builder = \"/bin/sh\"; args = [ \"-c\" \"printf {name} > \\\"$out\\\"\" ]; }}"
     );
     let derivation = Command::new("nix-instantiate")
         .args(["--expr", &expression])
@@ -402,6 +416,23 @@ fn query_missing_reports_uncached_derivation_as_buildable() {
     input.flush().expect("QueryMissing request flushes");
 
     let frame = read_integer(&mut output);
+    if unsupported {
+        assert_eq!(frame, STDERR_ERROR);
+        assert_eq!(read_string(&mut output), "Error");
+        assert_eq!(read_integer(&mut output), 0);
+        assert_eq!(read_string(&mut output), "Error");
+        assert_eq!(
+            read_string(&mut output),
+            "QueryMissing derivation graph unavailable"
+        );
+        assert_eq!(read_integer(&mut output), 0);
+        assert_eq!(read_integer(&mut output), 0);
+        drop(input);
+        drop(output);
+        assert!(child.wait().unwrap().success());
+        assert!(frontend.finish().contains("query-missing-graph"));
+        return;
+    }
     if frame != STDERR_LAST {
         drop(input);
         let _ = child.wait();

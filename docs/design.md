@@ -44,7 +44,7 @@ This is single-active exclusion, not high availability. A standby also needs cal
 7. Return, validate, import, and confirm every declared output in the gateway store.
 8. Record the terminal result and reply through the Nix worker protocol.
 
-Equivalent requests share at most one active execution, identified by derivation path and admitted-specification digest. Shared states are `claimed`, `running`, `collecting`, `succeeded`, and `failed`; not every completion visits each intermediate state.
+Equivalent requests share at most one active execution, identified by derivation path and admitted-specification digest. Shared states are `claimed`, `running`, `collecting`, `provisional`, `succeeded`, and `failed`; not every completion visits each intermediate state.
 
 The first requester owns quota until completion. Followers consume no extra execution slot or backend permit. Subject admission and backend capacity are separate gates: an admitted build may wait for a permit, and a permit timeout fails it rather than rerouting it. Static SSH readiness affects fresh selection, not execution identity after dispatch.
 
@@ -65,13 +65,32 @@ hold a parent backend slot while waiting for prerequisites.
 At graph admission, priority is the longest path from an unbuilt node to any
 requested root, counting unbuilt nodes; valid outputs contribute zero. Dispatch
 ready nodes by descending chain length, then derivation path. Coalesced nodes use
-the highest priority of any needing request. A dependency becomes ready only after
-its prerequisites succeed with validated gateway outputs. Failed prerequisites
+the highest priority of any needing request. Normal readiness requires validated prerequisite outputs. With
+`direct_store_speculative_dependents = true` (default, restart-required), a
+collecting or provisional producer can authorize early execution on its exact SSH
+host with a free slot, or its authenticated Nomad node with an explicitly shared
+node store. Complete worker closure metadata preserves admitted build identity;
+worker-local input authority is separate from gateway retention. Failed prerequisites
 give dependents dependency-failure results rather than executing them. An exact
 ready cohort finishes cache, follower or durable-queue preparation before any of
 its queued nodes are admitted, so preparation timing cannot invert chain priority.
 Unrelated requests remain admissible during preparation. Cohort guards release on
 all exits; unready dependencies never participate in this barrier.
+
+An early dependent validates and imports outputs without result roots, producer
+registration, hook delivery or successful client/follower completion. Its
+`provisional` state persists exact prerequisite attempt links and an original
+database-time deadline. Promotion requires every linked attempt to succeed;
+failed prerequisites discard descendants. Path queries, NAR export, EnsurePath,
+cache admission and missing-build plans fence provisional outputs. Imported
+unrooted objects may be garbage-collected before promotion; backend success alone
+never establishes gateway success.
+
+Pending speculative Nomad placement is withdrawn after its placement timeout or
+when prerequisites validate first. Exact-job cleanup must be confirmed before
+releasing execution obligations and permits. The dependent waits for normal
+readiness and scheduler readmission without the hard node constraint. This is a
+placement fallback, not an infrastructure retry.
 
 Concurrent logs use bounded `STDERR_NEXT` relay messages with
 `[<derivation name>]` prefixes. Single-target, single-node protocol bytes remain
@@ -102,7 +121,10 @@ Ordinary build failures retain the bounded Nix status and message, not logs. Att
 
 PostgreSQL holds bounded request identity, attachments, build specifications, attempts, backend identity, transfer progress, and results—not NAR bodies, credentials, capabilities, signatures, or logs.
 
-Recovery checks exact expected gateway outputs first. Valid outputs win regardless of the prior transient state. Otherwise it follows persisted execution identity:
+Recovery resolves exact prerequisite attempts and original speculative deadlines
+before inspecting dependent outputs. Unresolved prerequisites keep dependents
+nonterminal; failed or expired prerequisites prevent promotion. Otherwise recovery
+checks exact expected gateway outputs first. Valid outputs win regardless of the prior transient state. Otherwise it follows persisted execution identity:
 
 - **Local:** output-only recovery; missing outputs fail.
 - **Static SSH:** reconnect only to the exact target; import and validate every expected output.

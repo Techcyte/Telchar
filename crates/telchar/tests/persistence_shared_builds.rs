@@ -77,12 +77,15 @@ fn requester_reference_is_deterministic_and_component_separated() {
 }
 
 fn durable_build_request() -> telchar::build::BuildRequest {
+    durable_build_request_at(b"/nix/store/11111111111111111111111111111111-shared.drv")
+}
+
+fn durable_build_request_at(derivation: &[u8]) -> telchar::build::BuildRequest {
     use nix_worker_protocol::{
         ProtocolSessionLimits, WorkerOperation, WorkerReader, write_worker_byte_string,
         write_worker_integer,
     };
 
-    let derivation = b"/nix/store/11111111111111111111111111111111-shared.drv";
     let output = b"/nix/store/22222222222222222222222222222222-shared";
     let mut wire = Vec::new();
     write_worker_integer(&mut wire, 36);
@@ -207,6 +210,183 @@ fn nomad_submission_requires_retained_admitted_inputs() {
         "retained-input-job",
     )
     .unwrap();
+}
+
+#[test]
+fn nomad_submission_accepts_exact_prerequisite_closure_inputs() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let parent_request = durable_build_request();
+    let parent = std::str::from_utf8(parent_request.derivation_path()).unwrap();
+    let child = "/nix/store/55555555555555555555555555555555-shared.drv";
+    let child_request = durable_build_request_at(child.as_bytes());
+    for (path, request, job) in [
+        (parent, &parent_request, "parent"),
+        (child, &child_request, "child"),
+    ] {
+        telchar::persistence::claim_shared_build_with_request(
+            fixture.url(),
+            path,
+            &request.shared_build_digest(),
+            "nomad",
+            BackendKind::Nomad,
+            BackendKind::Nomad.capabilities(),
+            Some(job),
+            &["/nix/store/22222222222222222222222222222222-shared"],
+            request,
+        )
+        .unwrap();
+        telchar::persistence::start_shared_build(fixture.url(), path).unwrap();
+    }
+    telchar::persistence::create_build_request(
+        fixture.url(),
+        "child-request",
+        child,
+        "x86_64-linux",
+        "audit",
+        "quota",
+    )
+    .unwrap();
+    let parent_attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), parent)
+        .unwrap()
+        .unwrap();
+    let child_attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), child)
+        .unwrap()
+        .unwrap();
+    telchar::persistence::collect_shared_build(fixture.url(), parent).unwrap();
+    assert!(
+        telchar::persistence::retain_nomad_execution_obligation(fixture.url(), child, "child")
+            .is_err(),
+        "unlinked producer inputs grant no authority"
+    );
+    telchar::persistence::record_provisional_prerequisites(
+        fixture.url(),
+        child_attempt.attempt_id,
+        &[parent_attempt.attempt_id],
+    )
+    .unwrap();
+    telchar::persistence::retain_nomad_execution_obligation(fixture.url(), child, "child")
+        .expect("exact producer input closure authorizes worker-local reference");
+}
+
+#[test]
+fn withdrawn_placement_releases_subject_capacity_until_normal_admission() {
+    let mut fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let child = "/nix/store/11111111111111111111111111111111-withdrawn.drv";
+    let sibling = "/nix/store/22222222222222222222222222222222-sibling.drv";
+    for (path, digest, job) in [(child, [1; 32], "child-1"), (sibling, [2; 32], "sibling-1")] {
+        telchar::persistence::claim_shared_build(
+            fixture.url(),
+            path,
+            &digest,
+            "nomad",
+            BackendKind::Nomad,
+            BackendKind::Nomad.capabilities(),
+            Some(job),
+            &["/nix/store/33333333333333333333333333333333-output"],
+        )
+        .unwrap();
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "subject", 2).unwrap();
+    }
+    telchar::persistence::start_queued_shared_build(fixture.url(), child, 1).unwrap();
+    let attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), child)
+        .unwrap()
+        .unwrap();
+    telchar::persistence::record_speculative_deadline(
+        fixture.url(),
+        attempt.attempt_id,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    telchar::persistence::retain_nomad_execution_obligation(fixture.url(), child, "child-1")
+        .unwrap();
+    telchar::persistence::resolve_nomad_execution_obligation(fixture.url(), attempt.attempt_id)
+        .unwrap();
+    telchar::persistence::retry_shared_build(
+        fixture.url(),
+        child,
+        "child-1",
+        "child-placement",
+        "speculative-placement-withdrawn",
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    let deadline = fixture
+        .connect()
+        .query_one(
+            "SELECT deadline::text FROM speculative_deadlines WHERE attempt_id = $1",
+            &[&attempt.attempt_id],
+        )
+        .unwrap()
+        .get::<_, String>(0);
+    fixture.restart();
+    assert!(telchar::persistence::shared_build_waits_for_placement(fixture.url(), child).unwrap());
+    let resumed_attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), child)
+        .unwrap()
+        .unwrap();
+    assert_ne!(resumed_attempt.attempt_id, attempt.attempt_id);
+    assert_eq!(
+        fixture
+            .connect()
+            .query_one(
+                "SELECT deadline::text FROM speculative_deadlines WHERE attempt_id = $1",
+                &[&resumed_attempt.attempt_id]
+            )
+            .unwrap()
+            .get::<_, String>(0),
+        deadline,
+        "withdrawal and restart preserve original deadline"
+    );
+    assert!(
+        !telchar::persistence::resume_shared_build_placement(fixture.url(), child, 1).unwrap(),
+        "withdrawn placement must yield to work already queued for its subject"
+    );
+    telchar::persistence::start_queued_shared_build(fixture.url(), sibling, 1)
+        .expect("confirmed withdrawn placement releases active subject capacity");
+    assert!(telchar::persistence::shared_build_waits_for_placement(fixture.url(), child).unwrap());
+    let scheduling =
+        telchar::persistence::read_shared_build_scheduling_states(fixture.url(), &[child]).unwrap();
+    assert_eq!(
+        scheduling[0].1,
+        telchar::persistence::SharedBuildState::Claimed,
+        "dormant placement consumes no running request slot"
+    );
+    assert_eq!(
+        telchar::persistence::read_next_queued_shared_build(fixture.url(), None, 256)
+            .unwrap()
+            .unwrap()
+            .derivation_path,
+        child,
+        "eligible dormant placement participates in scheduler queue"
+    );
+    assert!(!telchar::persistence::resume_shared_build_placement(fixture.url(), child, 1).unwrap());
+    telchar::persistence::complete_shared_build_failure(
+        fixture.url(),
+        sibling,
+        "test-failure",
+        &serde_json::json!({}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let later = "/nix/store/44444444444444444444444444444444-later.drv";
+    telchar::persistence::claim_shared_build(
+        fixture.url(),
+        later,
+        &[3; 32],
+        "nomad",
+        BackendKind::Nomad,
+        BackendKind::Nomad.capabilities(),
+        Some("later-1"),
+        &["/nix/store/55555555555555555555555555555555-later"],
+    )
+    .unwrap();
+    telchar::persistence::enqueue_shared_build(fixture.url(), later, "subject", 2).unwrap();
+    assert!(
+        telchar::persistence::resume_shared_build_placement(fixture.url(), child, 1).unwrap(),
+        "later arrivals cannot starve the withdrawn placement"
+    );
+    assert!(!telchar::persistence::shared_build_waits_for_placement(fixture.url(), child).unwrap());
 }
 
 #[test]
@@ -912,6 +1092,306 @@ fn predecessor_callback_cannot_complete_successor_attempt() {
         .is_err(),
         "attempt identity fences callbacks even when job name is reused"
     );
+}
+
+#[test]
+fn validated_dependent_waits_for_exact_prerequisite_attempt_before_success() {
+    check_dependent_completion(false);
+    check_dependent_completion(true);
+}
+
+fn check_dependent_completion(expired: bool) {
+    let mut fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
+    let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+    let child = "/nix/store/22222222222222222222222222222222-child.drv";
+    for (path, digest) in [(parent, 1_u8), (child, 2_u8)] {
+        telchar::persistence::claim_shared_build(
+            fixture.url(),
+            path,
+            &[digest; 32],
+            "ssh",
+            BackendKind::StaticSsh,
+            BackendKind::StaticSsh.capabilities(),
+            None,
+            &["/nix/store/33333333333333333333333333333333-output"],
+        )
+        .expect("build claims");
+        telchar::persistence::start_shared_build(fixture.url(), path).expect("build starts");
+        if path == parent {
+            telchar::persistence::collect_shared_build(fixture.url(), path)
+                .expect("parent collects");
+        }
+    }
+    let child_attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), child)
+        .unwrap()
+        .unwrap()
+        .attempt_id;
+    let parent_attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), parent)
+        .unwrap()
+        .unwrap()
+        .attempt_id;
+    telchar::persistence::record_provisional_prerequisites(
+        fixture.url(),
+        child_attempt,
+        &[parent_attempt],
+    )
+    .expect("prerequisite attempt links");
+    telchar::persistence::record_provisional_prerequisites(
+        fixture.url(),
+        child_attempt,
+        &[parent_attempt],
+    )
+    .expect("same prerequisite registration is idempotent");
+    telchar::persistence::record_speculative_deadline(
+        fixture.url(),
+        child_attempt,
+        Duration::from_secs(3600),
+    )
+    .expect("attempt deadline recorded");
+    assert!(
+        telchar::persistence::record_speculative_deadline(
+            fixture.url(),
+            child_attempt,
+            Duration::from_secs(7200)
+        )
+        .is_err()
+    );
+    telchar::persistence::collect_shared_build(fixture.url(), child).expect("child collects");
+    let metadata = serde_json::json!({"status": "built", "output_count": 1});
+    let retention = Duration::from_secs(3_600);
+    let completed = telchar::persistence::complete_shared_build_success(
+        fixture.url(),
+        child,
+        &metadata,
+        retention,
+    )
+    .expect("validated child waits");
+    assert_eq!(
+        completed.state,
+        telchar::persistence::SharedBuildState::Provisional
+    );
+    assert!(completed.completed_at.is_none());
+    assert!(completed.expires_at.is_none());
+    assert!(
+        telchar::persistence::provisional_output(
+            fixture.url(),
+            b"/nix/store/33333333333333333333333333333333-output",
+        )
+        .unwrap()
+    );
+    assert!(
+        telchar::persistence::read_shared_build_attempt_outcome(
+            fixture.url(),
+            &telchar::persistence::read_shared_build_attempt(fixture.url(), child)
+                .unwrap()
+                .unwrap()
+                .attempt_id,
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        fixture
+            .connect()
+            .query_one("SELECT count(*) FROM output_producers", &[],)
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    let deadline: std::time::SystemTime = fixture
+        .connect()
+        .query_one(
+            "SELECT deadline FROM speculative_deadlines WHERE attempt_id = $1",
+            &[&child_attempt],
+        )
+        .expect("original speculative deadline persists")
+        .get(0);
+    fixture.restart();
+    let restored: std::time::SystemTime = fixture
+        .connect()
+        .query_one(
+            "SELECT deadline FROM speculative_deadlines WHERE attempt_id = $1",
+            &[&child_attempt],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(restored, deadline);
+    assert_eq!(
+        telchar::persistence::read_active_shared_builds(fixture.url(), 256)
+            .unwrap()
+            .into_iter()
+            .find(|build| build.derivation_path == child)
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Provisional
+    );
+    telchar::persistence::complete_shared_build_success(
+        fixture.url(),
+        parent,
+        &metadata,
+        retention,
+    )
+    .expect("parent succeeds");
+    if expired {
+        fixture.connect().execute(
+            "UPDATE speculative_deadlines SET deadline = transaction_timestamp() - interval '1 second' WHERE attempt_id = $1",
+            &[&child_attempt],
+        ).unwrap();
+    }
+    let promoted = telchar::persistence::complete_shared_build_success(
+        fixture.url(),
+        child,
+        &metadata,
+        retention,
+    )
+    .expect("child completion resolves after parent success");
+    if expired {
+        assert_eq!(
+            promoted.state,
+            telchar::persistence::SharedBuildState::Failed
+        );
+        assert_eq!(promoted.failure_classification.as_deref(), Some("timeout"));
+        assert_eq!(
+            fixture
+                .connect()
+                .query_one(
+                    "SELECT count(*) FROM output_producers WHERE attempt_id = $1",
+                    &[&child_attempt],
+                )
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+        return;
+    }
+    assert_eq!(
+        promoted.state,
+        telchar::persistence::SharedBuildState::Succeeded
+    );
+    assert!(promoted.completed_at.is_some());
+    assert!(
+        !telchar::persistence::provisional_output(
+            fixture.url(),
+            b"/nix/store/33333333333333333333333333333333-output",
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn failed_prerequisite_attempt_prevents_success_after_replacement() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
+    let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+    let child = "/nix/store/22222222222222222222222222222222-child.drv";
+    let claim = |path, digest| {
+        telchar::persistence::claim_shared_build(
+            fixture.url(),
+            path,
+            &[digest; 32],
+            "ssh",
+            BackendKind::StaticSsh,
+            BackendKind::StaticSsh.capabilities(),
+            None,
+            &["/nix/store/33333333333333333333333333333333-output"],
+        )
+        .expect("build claims");
+        telchar::persistence::start_shared_build(fixture.url(), path).expect("build starts");
+        telchar::persistence::collect_shared_build(fixture.url(), path).expect("build collects");
+    };
+    claim(parent, 1_u8);
+    claim(child, 2_u8);
+    fixture
+        .connect()
+        .execute(
+            "INSERT INTO provisional_prerequisites (attempt_id, prerequisite_attempt_id)
+         SELECT child.attempt_id, parent.attempt_id FROM shared_build_attempts child,
+                shared_build_attempts parent
+         WHERE child.derivation_path = $1 AND parent.derivation_path = $2",
+            &[&child, &parent],
+        )
+        .expect("exact prerequisite links");
+    let metadata = serde_json::json!({"status": "built"});
+    let retention = Duration::from_secs(3_600);
+    telchar::persistence::complete_shared_build_success(fixture.url(), child, &metadata, retention)
+        .expect("child waits");
+    telchar::persistence::complete_shared_build_failure(
+        fixture.url(),
+        parent,
+        "output-validation-failure",
+        &serde_json::json!({}),
+        retention,
+    )
+    .expect("parent validation fails");
+    claim(parent, 1_u8);
+    telchar::persistence::complete_shared_build_success(
+        fixture.url(),
+        parent,
+        &metadata,
+        retention,
+    )
+    .expect("replacement succeeds independently");
+    let discarded = telchar::persistence::complete_shared_build_success(
+        fixture.url(),
+        child,
+        &metadata,
+        retention,
+    )
+    .expect("child resolves dependency failure");
+    assert_eq!(
+        discarded.state,
+        telchar::persistence::SharedBuildState::Failed
+    );
+    assert_eq!(
+        discarded.failure_classification.as_deref(),
+        Some("dependency-failure")
+    );
+    assert_eq!(
+        discarded.result_metadata.as_ref().unwrap()["failed_prerequisite"],
+        parent
+    );
+    assert_eq!(fixture.connect().query_one(
+        "SELECT count(*) FROM output_producers p JOIN shared_build_attempts a USING (attempt_id)
+         WHERE a.derivation_path = $1", &[&child],
+    ).unwrap().get::<_, i64>(0), 0);
+}
+
+#[test]
+fn worker_success_enters_collection_before_gateway_outputs_arrive() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let path = "/nix/store/11111111111111111111111111111111-worker.drv";
+    telchar::persistence::claim_shared_build(
+        fixture.url(),
+        path,
+        &[1; 32],
+        "ssh",
+        BackendKind::StaticSsh,
+        BackendKind::StaticSsh.capabilities(),
+        None,
+        &["/nix/store/22222222222222222222222222222222-output"],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(fixture.url(), path).unwrap();
+    let attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), path)
+        .unwrap()
+        .unwrap();
+    let collecting = telchar::persistence::collect_shared_build_execution(
+        fixture.url(),
+        path,
+        attempt.attempt_id,
+    )
+    .expect("worker success transitions exact SSH attempt");
+    assert_eq!(
+        collecting.state,
+        telchar::persistence::SharedBuildState::Collecting
+    );
+    assert!(collecting.result_metadata.is_none());
+    assert!(collecting.completed_at.is_none());
+    assert!(telchar::persistence::read_shared_build_attempt_outcome(
+        fixture.url(), &attempt.attempt_id,
+    ).unwrap().is_none());
 }
 
 #[test]

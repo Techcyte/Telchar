@@ -26,6 +26,14 @@ pub trait SharedBuildOutputStore {
         database: &dyn crate::persistence::DatabaseSource,
         build: &SharedBuild,
     ) -> io::Result<()>;
+
+    fn discard_outputs(
+        &mut self,
+        _database: &dyn crate::persistence::DatabaseSource,
+        _build: &SharedBuild,
+    ) -> io::Result<()> {
+        Err(io::Error::other("recovered output cleanup unavailable"))
+    }
 }
 
 pub struct GatewaySharedBuildOutputStore {
@@ -72,6 +80,36 @@ impl GatewaySharedBuildOutputStore {
 }
 
 impl SharedBuildOutputStore for GatewaySharedBuildOutputStore {
+    fn discard_outputs(
+        &mut self,
+        database: &dyn crate::persistence::DatabaseSource,
+        build: &SharedBuild,
+    ) -> io::Result<()> {
+        let attempt = persistence::read_shared_build_attempt(database, &build.derivation_path)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("recovered attempt unavailable"))?;
+        let retention = self
+            .hook_delivery_retention
+            .as_mut()
+            .ok_or_else(|| io::Error::other("recovered retention unavailable"))?;
+        let mut released = Vec::new();
+        for (index, path) in build.expected_outputs.iter().enumerate() {
+            let id = format!("recovery-{}-{index}", attempt.attempt_id);
+            if let Some(lease) =
+                persistence::read_store_lease(database, &id).map_err(io::Error::other)?
+            {
+                if lease.state == persistence::StoreLeaseState::Active {
+                    persistence::release_store_lease(database, &id).map_err(io::Error::other)?;
+                }
+                released.push(crate::store::retention::ReleasedRetentionEntry::new(
+                    id, path,
+                ));
+            }
+        }
+        retention.release(&released)?;
+        crate::service::hook_delivery::reconcile_released_roots(database, retention.as_mut())
+    }
+
     fn retain_outputs(
         &mut self,
         database: &dyn crate::persistence::DatabaseSource,
@@ -270,6 +308,10 @@ pub trait RecoveryBackend {
         Ok(false)
     }
 
+    fn cancel(&mut self, _build: &SharedBuild) -> io::Result<bool> {
+        Err(io::Error::other("backend cleanup unavailable"))
+    }
+
     fn adopt(&mut self, build: &SharedBuild) -> io::Result<AdoptedExecution>;
 }
 
@@ -329,7 +371,10 @@ pub fn reconcile_adopted_shared_builds(
             .ok_or_else(|| io::Error::other("shared build recovery failed"))?;
         if matches!(
             build.state,
-            SharedBuildState::Claimed | SharedBuildState::Running | SharedBuildState::Collecting
+            SharedBuildState::Claimed
+                | SharedBuildState::Running
+                | SharedBuildState::Collecting
+                | SharedBuildState::Provisional
         ) {
             active.push(build);
         }
@@ -346,9 +391,139 @@ pub fn reconcile_shared_builds(
 ) -> io::Result<ReconciliationOutcome> {
     let mut outcome = ReconciliationOutcome::default();
     for build in active {
+        if persistence::shared_build_waits_for_placement(database, &build.derivation_path)
+            .map_err(io::Error::other)?
+        {
+            let expired =
+                persistence::speculative_deadline_expired(database, &build.derivation_path)
+                    .map_err(io::Error::other)?;
+            let prerequisites =
+                persistence::read_provisional_prerequisites(database, &build.derivation_path)
+                    .map_err(io::Error::other)?;
+            if !expired && prerequisites == persistence::PrerequisiteState::Waiting {
+                outcome.monitoring += 1;
+                outcome
+                    .monitoring_derivations
+                    .push(build.derivation_path.clone());
+            } else {
+                let (classification, metadata) = match prerequisites {
+                    persistence::PrerequisiteState::Failed(path) => (
+                        "dependency-failure",
+                        serde_json::json!({"failed_prerequisite":path}),
+                    ),
+                    _ if expired => ("timeout", serde_json::json!({"stage":"placement-wait"})),
+                    _ => (
+                        "placement-withdrawn",
+                        serde_json::json!({"stage":"restart-before-submission"}),
+                    ),
+                };
+                persistence::complete_shared_build_failure(
+                    database,
+                    &build.derivation_path,
+                    classification,
+                    &metadata,
+                    retention,
+                )
+                .map_err(io::Error::other)?;
+                outcome.failed += 1;
+            }
+            continue;
+        }
+        if persistence::speculative_deadline_expired(database, &build.derivation_path)
+            .map_err(io::Error::other)?
+        {
+            if !confirm_dependent_cleanup(database, &build, backends)? {
+                outcome.monitoring += 1;
+                outcome
+                    .monitoring_derivations
+                    .push(build.derivation_path.clone());
+                continue;
+            }
+            persistence::complete_shared_build_failure(
+                database,
+                &build.derivation_path,
+                "timeout",
+                &serde_json::json!({"stage": "provisional-wait"}),
+                retention,
+            )
+            .map_err(io::Error::other)?;
+            outcome.failed += 1;
+            continue;
+        }
+        match persistence::read_provisional_prerequisites(database, &build.derivation_path)
+            .map_err(|_| io::Error::other("shared build prerequisite recovery failed"))?
+        {
+            persistence::PrerequisiteState::Waiting => {
+                if matches!(
+                    build.state,
+                    SharedBuildState::Running | SharedBuildState::Collecting
+                ) && build.capabilities.execution_recovery() == ExecutionRecovery::Adoptable
+                {
+                    let attempt =
+                        persistence::read_shared_build_attempt(database, &build.derivation_path)
+                            .map_err(io::Error::other)?;
+                    if attempt.as_ref().is_none_or(|attempt| {
+                        attempt.backend_name != build.backend_name
+                            || attempt.backend_kind != build.backend_kind
+                            || attempt.backend_execution_id != build.backend_execution_id
+                    }) || build.backend_execution_id.is_none()
+                        || backends.capabilities(&build.backend_name)
+                            != Some((build.backend_kind, build.capabilities))
+                    {
+                        complete_recovery_failure(database, &build, retention)?;
+                        outcome.failed += 1;
+                        continue;
+                    }
+                    match backends.adopt(&build)? {
+                        AdoptedExecution::Monitoring | AdoptedExecution::Succeeded => {}
+                        AdoptedExecution::Failed | AdoptedExecution::Missing => {
+                            complete_recovery_failure(database, &build, retention)?;
+                            outcome.failed += 1;
+                            continue;
+                        }
+                    }
+                }
+                outcome.monitoring += 1;
+                outcome
+                    .monitoring_derivations
+                    .push(build.derivation_path.clone());
+                continue;
+            }
+            persistence::PrerequisiteState::Failed(failed_prerequisite) => {
+                if !confirm_dependent_cleanup(database, &build, backends)? {
+                    outcome.monitoring += 1;
+                    outcome
+                        .monitoring_derivations
+                        .push(build.derivation_path.clone());
+                    continue;
+                }
+                persistence::complete_shared_build_failure(
+                    database,
+                    &build.derivation_path,
+                    "dependency-failure",
+                    &serde_json::json!({"failed_prerequisite": failed_prerequisite}),
+                    retention,
+                )
+                .map_err(|_| {
+                    io::Error::other("shared build dependency failure could not be recorded")
+                })?;
+                tracing::info!(
+                    event = "shared_build.provisional.discarded",
+                    derivation_path = build.derivation_path,
+                    failed_prerequisite,
+                    "provisional build discarded after prerequisite failure"
+                );
+                outcome.failed += 1;
+                continue;
+            }
+            persistence::PrerequisiteState::Succeeded => {}
+        }
         if outputs.contains_all(&build.expected_outputs)? {
-            complete_recovered_success(database, &build, retention, outputs)?;
-            outcome.succeeded += 1;
+            if complete_recovered_success(database, &build, retention, outputs)? {
+                outcome.succeeded += 1;
+            } else {
+                outcome.failed += 1;
+            }
             continue;
         }
         let attempt = persistence::read_shared_build_attempt(database, &build.derivation_path)
@@ -383,8 +558,11 @@ pub fn reconcile_shared_builds(
                     }
                 };
                 if recovered {
-                    complete_recovered_success(database, &build, retention, outputs)?;
-                    outcome.succeeded += 1;
+                    if complete_recovered_success(database, &build, retention, outputs)? {
+                        outcome.succeeded += 1;
+                    } else {
+                        outcome.failed += 1;
+                    }
                 } else {
                     complete_recovery_failure(database, &build, retention)?;
                     outcome.failed += 1;
@@ -405,8 +583,11 @@ pub fn reconcile_shared_builds(
                     }
                     Ok(AdoptedExecution::Succeeded) => {
                         if outputs.contains_all(&build.expected_outputs)? {
-                            complete_recovered_success(database, &build, retention, outputs)?;
-                            outcome.succeeded += 1;
+                            if complete_recovered_success(database, &build, retention, outputs)? {
+                                outcome.succeeded += 1;
+                            } else {
+                                outcome.failed += 1;
+                            }
                         } else {
                             complete_recovery_failure(database, &build, retention)?;
                             outcome.failed += 1;
@@ -423,12 +604,43 @@ pub fn reconcile_shared_builds(
     Ok(outcome)
 }
 
+fn confirm_dependent_cleanup(
+    database: &(impl crate::persistence::DatabaseSource + ?Sized),
+    build: &SharedBuild,
+    backends: &mut dyn RecoveryBackend,
+) -> io::Result<bool> {
+    if !matches!(
+        build.state,
+        SharedBuildState::Running | SharedBuildState::Collecting
+    ) || build.capabilities.execution_recovery() != ExecutionRecovery::Adoptable
+    {
+        return Ok(true);
+    }
+    if backends.capabilities(&build.backend_name) != Some((build.backend_kind, build.capabilities))
+    {
+        return Err(io::Error::other(
+            "dependent cleanup backend identity unavailable",
+        ));
+    }
+    let attempt = persistence::read_shared_build_attempt(database, &build.derivation_path)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("dependent cleanup attempt unavailable"))?;
+    if attempt.backend_name != build.backend_name
+        || attempt.backend_kind != build.backend_kind
+        || attempt.backend_execution_id != build.backend_execution_id
+        || build.backend_execution_id.is_none()
+    {
+        return Err(io::Error::other("dependent cleanup identity mismatch"));
+    }
+    backends.cancel(build)
+}
+
 fn complete_recovered_success(
     database: &(impl crate::persistence::DatabaseSource + ?Sized),
     build: &SharedBuild,
     retention: Duration,
     outputs: &mut dyn SharedBuildOutputStore,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let request = build
         .build_request
         .as_ref()
@@ -448,7 +660,7 @@ fn complete_recovered_success(
     outputs.retain_outputs(&retention_database, build, retention)?;
     let hook_delivery_database = database.database().map_err(io::Error::other)?;
     outputs.protect_hook_delivery(&hook_delivery_database, build)?;
-    persistence::complete_shared_build_success(
+    let completed = persistence::complete_shared_build_success(
         database,
         &build.derivation_path,
         &serde_json::json!({
@@ -462,7 +674,12 @@ fn complete_recovered_success(
         retention,
     )
     .map_err(|_| io::Error::other("shared build recovery failed"))?;
-    Ok(())
+    if completed.state != SharedBuildState::Succeeded {
+        let database = database.database().map_err(io::Error::other)?;
+        outputs.discard_outputs(&database, &completed)?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn advance_to_collecting(
@@ -480,7 +697,7 @@ fn advance_to_collecting(
             persistence::collect_shared_build(database, &build.derivation_path)
                 .map_err(|_| io::Error::other("shared build recovery failed"))?;
         }
-        SharedBuildState::Collecting => {}
+        SharedBuildState::Collecting | SharedBuildState::Provisional => {}
         SharedBuildState::Succeeded | SharedBuildState::Failed => {
             return Err(io::Error::other("shared build recovery failed"));
         }

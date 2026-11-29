@@ -82,6 +82,7 @@ fn stored_graph_realizations_match_pinned_daemon() {
             roots.as_mut(),
             &targets,
             StoredBuildLimits::default(),
+            &mut |_| Ok(false),
         )
         .unwrap();
         let stream = UnixStream::connect(&socket).unwrap();

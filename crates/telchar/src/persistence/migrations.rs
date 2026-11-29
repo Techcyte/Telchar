@@ -210,6 +210,21 @@ const MIGRATIONS: &[Migration] = &[
         name: "ownership_renewal_lock",
         sql: include_str!("../../migrations/0039_ownership_renewal_lock.sql"),
     },
+    Migration {
+        version: 40,
+        name: "provisional_prerequisites",
+        sql: include_str!("../../migrations/0040_provisional_prerequisites.sql"),
+    },
+    Migration {
+        version: 41,
+        name: "speculative_deadlines",
+        sql: include_str!("../../migrations/0041_speculative_deadlines.sql"),
+    },
+    Migration {
+        version: 42,
+        name: "speculative_placement_waits",
+        sql: include_str!("../../migrations/0042_speculative_placement_waits.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

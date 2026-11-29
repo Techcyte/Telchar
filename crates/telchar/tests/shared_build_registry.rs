@@ -378,6 +378,36 @@ fn distinct_builds_execute_independently() {
     assert_eq!(executions.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn worker_output_metadata_is_exact_attempt_scoped_and_does_not_complete_followers() {
+    let registry = SharedBuildRegistry::new();
+    let SharedBuildAccess::Leader(leader) = registry.acquire("parent") else {
+        panic!("leader")
+    };
+    let SharedBuildAccess::Follower(follower) = registry.acquire("parent") else {
+        panic!("follower")
+    };
+    let output = telchar::store::closure::ClosurePath {
+        store_path: "/nix/store/11111111111111111111111111111111-shared".to_owned(),
+        nar_hash: "0".repeat(64),
+        nar_size: 1,
+        references: Vec::new(),
+        deriver: None,
+        content_address: None,
+    };
+    registry
+        .record_worker_outputs("parent", 7, vec![output.clone()])
+        .unwrap();
+    assert_eq!(
+        registry.worker_outputs("parent", 7).unwrap().as_slice(),
+        &[output]
+    );
+    assert!(registry.worker_outputs("parent", 8).is_none());
+    assert!(follower.wait_timeout(Duration::from_millis(1)).is_none());
+    leader.complete(successful_result()).unwrap();
+    assert!(registry.worker_outputs("parent", 7).is_none());
+}
+
 fn successful_result() -> Result<BuildResult, SharedBuildTerminalFailure> {
     BuildResult::new(
         BuildStatus::Built,

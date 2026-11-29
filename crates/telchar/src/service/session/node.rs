@@ -32,7 +32,15 @@ pub(super) struct NodeIo<'a> {
     pub detached: &'a dyn Fn() -> bool,
 }
 
+pub(super) struct SpeculativeInputs {
+    pub permit: Option<crate::backend::BackendPermit>,
+    pub required_node: Option<String>,
+    pub prerequisites: Vec<i64>,
+    pub paths: Vec<crate::store::closure::ClosurePath>,
+}
+
 pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
+    pub speculative: Option<SpeculativeInputs>,
     pub store_query: &'a mut Q,
     pub build_executor: &'a mut dyn BuildBackend,
     pub store_export: &'a mut dyn crate::store::export::StoreExportBackend,
@@ -188,6 +196,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         requested_system,
         request_started,
         mut preparation,
+        mut speculative,
     } = context;
     let cached_build = crate::persistence::read_shared_build(
         database,
@@ -361,12 +370,64 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             ));
         }
     }
+    if let Some(inputs) = &mut speculative {
+        let metadata = inputs
+            .paths
+            .iter()
+            .map(|path| (path.store_path.as_bytes().to_vec(), path.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut pending = admitted
+            .input_sources()
+            .iter()
+            .filter(|path| metadata.contains_key(*path))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut selected = std::collections::BTreeMap::new();
+        while let Some(path) = pending.pop_first() {
+            if selected.contains_key(&path) {
+                continue;
+            }
+            let info = metadata
+                .get(&path)
+                .ok_or_else(|| io::Error::other("speculative input metadata is incomplete"))?;
+            pending.extend(info.references.iter().map(|path| path.as_bytes().to_vec()));
+            selected.insert(path, info.clone());
+        }
+        inputs.paths = selected.into_values().collect();
+    }
+    let local_paths = speculative
+        .as_ref()
+        .map(|inputs| {
+            inputs
+                .paths
+                .iter()
+                .map(|path| path.store_path.as_bytes().to_vec())
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    let gateway_roots = admitted
+        .input_sources()
+        .iter()
+        .filter(|path| !local_paths.contains(*path))
+        .cloned()
+        .collect::<Vec<_>>();
     let closure = match crate::service::activity::run("input-closure", || {
-        admission_input_closure(
-            store_closure,
-            admitted.input_sources(),
-            cached_input_closure.take(),
-        )
+        let mut closure =
+            admission_input_closure(store_closure, &gateway_roots, cached_input_closure.take())?;
+        if let Some(inputs) = &speculative {
+            let mut paths = closure
+                .into_iter()
+                .map(|path| (path.store_path.clone(), path))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            for path in &inputs.paths {
+                paths
+                    .entry(path.store_path.clone())
+                    .or_insert_with(|| path.clone());
+            }
+            closure = paths.into_values().collect();
+        }
+        crate::store::closure::validate_input_closure(admitted.input_sources(), &closure, false)?;
+        Ok(closure)
     }) {
         Ok(closure) => closure,
         Err(error) => {
@@ -404,6 +465,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     );
     let input_leases = closure
         .iter()
+        .filter(|path| !local_paths.contains(path.store_path.as_bytes()))
         .enumerate()
         .map(|(index, path)| {
             (
@@ -551,6 +613,13 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         };
     execution.set_request_backend_counts(request_backend_counts);
     execution.set_input_closure(closure)?;
+    execution.set_store_local_inputs(local_paths);
+    if let Some(node) = speculative
+        .as_ref()
+        .and_then(|inputs| inputs.required_node.as_deref())
+    {
+        execution.set_required_node(node)?;
+    }
     drop(cached_input_roots);
     execution.set_trace_context(telchar_telemetry::TraceContext::capture_current());
     let durable_execution_owned = std::cell::Cell::new(false);
@@ -611,6 +680,9 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 }
             };
             if durable_claim.ownership == crate::persistence::SharedBuildOwnership::Joined {
+                if let Some(inputs) = &mut speculative {
+                    drop(inputs.permit.take());
+                }
                 drop(preparation.take());
                 match durable_claim.build.state {
                     crate::persistence::SharedBuildState::Succeeded => {
@@ -651,7 +723,8 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                     }
                     crate::persistence::SharedBuildState::Claimed
                     | crate::persistence::SharedBuildState::Running
-                    | crate::persistence::SharedBuildState::Collecting => {
+                    | crate::persistence::SharedBuildState::Collecting
+                    | crate::persistence::SharedBuildState::Provisional => {
                         let result = match wait_for_shared_build_terminal_state(
                             database,
                             derivation_path,
@@ -781,78 +854,127 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                     "shared build left queue for execution"
                 );
                 let substitution_started = std::time::Instant::now();
-                let result = match crate::service::activity::run("substitute", || {
-                    check_cancelled(node_io.cancelled)?;
-                    Ok(substitute_build_outputs(
-                        store_substitution,
-                        admitted.expected_outputs(),
-                    ))
-                }) {
-                    Err(error) => Err(error),
-                    Ok(Some(result)) => {
-                        crate::service::metrics::cache_substitution_finished(
-                            substitution_started.elapsed(),
-                            "hit",
-                        );
-                        tracing::info!(
-                            event = "worker.build_derivation.substituted",
-                            output_count = result.outputs().len(),
-                            "BuildDerivation outputs substituted through gateway store"
-                        );
-                        Ok(result)
-                    }
-                    Ok(None) => {
-                        crate::service::metrics::cache_substitution_finished(
-                            substitution_started.elapsed(),
-                            "miss",
-                        );
-                        // Every failure from here, a backend permit timeout included,
-                        // must reach the shared-build failure handling below. An early
-                        // return would leave the shared build unfinished, and later
-                        // requests for the derivation would wait on it until they time out.
-                        (|| -> io::Result<_> {
+                let result = (|| -> io::Result<crate::backend::BuildResult> {
+                    loop {
+                        let result = match crate::service::activity::run("substitute", || {
                             check_cancelled(node_io.cancelled)?;
-                            execution.set_producers(crate::persistence::read_output_producers(
-                                database,
-                                execution.input_closure().ok_or_else(|| {
-                                    io::Error::other("retained input closure is unavailable")
-                                })?,
-                            )?);
-                            check_cancelled(node_io.cancelled)?;
-                            let permit = build_executor
-                                .reserve_build(&execution, &required_features)?
-                                .ok_or_else(|| {
-                                    io::Error::other("backend capacity reservation is unavailable")
-                                })?;
-                            check_cancelled(node_io.cancelled)?;
-                            let selected_target = permit.target().clone();
-                            execution.set_target_name(selected_target.name())?;
-                            let backend_execution_id = build_executor
-                                .execution_id(&selected_target, shared_build_key.as_bytes())?;
-                            crate::persistence::reassign_running_shared_build(
-                                database,
-                                derivation_path,
-                                selected_target.name(),
-                                selected_target.kind(),
-                                selected_target.capabilities(),
-                                backend_execution_id.as_deref(),
-                            )
-                            .map_err(|error| {
-                                io::Error::other(format!(
-                                    "shared build backend assignment failed: {:?}",
-                                    error.failure(),
-                                ))
-                            })?;
-                            tracing::info!(
-                                event = "shared_build.backend.assigned",
-                                backend_name = selected_target.name(),
-                                backend_kind = selected_target.kind().as_str(),
-                                selection_priority = selected_target.selection_priority(),
-                                "shared build assigned available backend capacity"
-                            );
-                            crate::service::activity::run("execute", || {
-                                check_cancelled(node_io.cancelled)?;
-                                build_executor.execute_reserved(
+                            if speculative.is_some() {
+                                return Ok(None);
+                            }
+                            for (_, path) in admitted.expected_outputs() {
+                                if crate::persistence::provisional_output(database, path)
+                                    .map_err(io::Error::other)?
+                                {
+                                    return Ok(None);
+                                }
+                            }
+                            Ok(substitute_build_outputs(
+                                store_substitution,
+                                admitted.expected_outputs(),
+                            ))
+                        }) {
+                            Err(error) => Err(error),
+                            Ok(Some(result)) => {
+                                crate::service::metrics::cache_substitution_finished(
+                                    substitution_started.elapsed(),
+                                    "hit",
+                                );
+                                tracing::info!(
+                                    event = "worker.build_derivation.substituted",
+                                    output_count = result.outputs().len(),
+                                    "BuildDerivation outputs substituted through gateway store"
+                                );
+                                Ok(result)
+                            }
+                            Ok(None) => {
+                                crate::service::metrics::cache_substitution_finished(
+                                    substitution_started.elapsed(),
+                                    "miss",
+                                );
+                                // Every failure from here, a backend permit timeout included,
+                                // must reach the shared-build failure handling below. An early
+                                // return would leave the shared build unfinished, and later
+                                // requests for the derivation would wait on it until they time out.
+                                (|| -> io::Result<_> {
+                                    check_cancelled(node_io.cancelled)?;
+                                    execution.set_producers(
+                                        crate::persistence::read_output_producers(
+                                            database,
+                                            execution.input_closure().ok_or_else(|| {
+                                                io::Error::other(
+                                                    "retained input closure is unavailable",
+                                                )
+                                            })?,
+                                        )?,
+                                    );
+                                    check_cancelled(node_io.cancelled)?;
+                                    let permit = match speculative
+                                        .as_mut()
+                                        .and_then(|inputs| inputs.permit.take())
+                                    {
+                                        Some(permit) => permit,
+                                        None => build_executor
+                                            .reserve_build(&execution, &required_features)?
+                                            .ok_or_else(|| {
+                                                io::Error::other(
+                                                    "backend capacity reservation is unavailable",
+                                                )
+                                            })?,
+                                    };
+                                    check_cancelled(node_io.cancelled)?;
+                                    let selected_target = permit.target().clone();
+                                    execution.set_target_name(selected_target.name())?;
+                                    let backend_execution_id = build_executor.execution_id(
+                                        &selected_target,
+                                        shared_build_key.as_bytes(),
+                                    )?;
+                                    crate::persistence::reassign_running_shared_build(
+                                        database,
+                                        derivation_path,
+                                        selected_target.name(),
+                                        selected_target.kind(),
+                                        selected_target.capabilities(),
+                                        backend_execution_id.as_deref(),
+                                    )
+                                    .map_err(|error| {
+                                        io::Error::other(format!(
+                                            "shared build backend assignment failed: {:?}",
+                                            error.failure(),
+                                        ))
+                                    })?;
+                                    if let Some(inputs) = &speculative {
+                                        let attempt =
+                                            crate::persistence::read_shared_build_attempt(
+                                                database,
+                                                derivation_path,
+                                            )
+                                            .map_err(io::Error::other)?
+                                            .ok_or_else(|| {
+                                                io::Error::other("missing speculative attempt")
+                                            })?;
+                                        crate::persistence::record_speculative_deadline(
+                                            database,
+                                            attempt.attempt_id,
+                                            execution.timeout(),
+                                        )
+                                        .map_err(io::Error::other)?;
+                                        crate::persistence::record_provisional_prerequisites(
+                                            database,
+                                            attempt.attempt_id,
+                                            &inputs.prerequisites,
+                                        )
+                                        .map_err(io::Error::other)?;
+                                    }
+                                    tracing::info!(
+                                        event = "shared_build.backend.assigned",
+                                        backend_name = selected_target.name(),
+                                        backend_kind = selected_target.kind().as_str(),
+                                        selection_priority = selected_target.selection_priority(),
+                                        "shared build assigned available backend capacity"
+                                    );
+                                    crate::service::activity::run("execute", || {
+                                        check_cancelled(node_io.cancelled)?;
+                                        build_executor.execute_reserved(
                                     &execution,
                                     permit,
                                     &mut |chunk| {
@@ -861,12 +983,133 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                         }
                                         (node_io.log)(NodeLog::Chunk(chunk))
                                     },
-                                    node_io.cancelled,
+                                    &mut || {
+                                        if (node_io.cancelled)()? { return Ok(true); }
+                                        if speculative.is_none() { return Ok(false); }
+                                        Ok(matches!(crate::persistence::read_provisional_prerequisites(database, derivation_path)
+                                            .map_err(io::Error::other)?, crate::persistence::PrerequisiteState::Failed(_)))
+                                    },
                                 )
+                                    })
+                                })()
+                            }
+                        };
+                        if result.as_ref().err().is_some_and(|error| {
+                            error.get_ref().is_some_and(|source| {
+                                source.is::<crate::nomad::backend::SpeculativePlacementWithdrawn>()
                             })
-                        })()
+                        }) {
+                            let attempt = crate::persistence::read_shared_build_attempt(
+                                database,
+                                derivation_path,
+                            )
+                            .map_err(io::Error::other)?
+                            .ok_or_else(|| io::Error::other("missing withdrawn attempt"))?;
+                            let current = attempt
+                                .backend_execution_id
+                                .as_deref()
+                                .ok_or_else(|| io::Error::other("missing withdrawn execution"))?;
+                            crate::persistence::retry_shared_build(
+                                database,
+                                derivation_path,
+                                current,
+                                &format!("{current}-placement"),
+                                "speculative-placement-withdrawn",
+                                &serde_json::json!({}),
+                            )
+                            .map_err(io::Error::other)?;
+                            shared_build_scheduler.capacity_changed();
+                            loop {
+                                check_cancelled(node_io.cancelled)?;
+                                if crate::persistence::speculative_deadline_expired(
+                                    database,
+                                    derivation_path,
+                                )
+                                .map_err(io::Error::other)?
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "speculative build deadline expired",
+                                    ));
+                                }
+                                match crate::persistence::read_provisional_prerequisites(
+                                    database,
+                                    derivation_path,
+                                )
+                                .map_err(io::Error::other)?
+                                {
+                                    crate::persistence::PrerequisiteState::Succeeded => break,
+                                    crate::persistence::PrerequisiteState::Failed(_) => {
+                                        return Err(io::Error::other(
+                                            "dependency validation failed",
+                                        ));
+                                    }
+                                    crate::persistence::PrerequisiteState::Waiting => {
+                                        std::thread::sleep(Duration::from_millis(10))
+                                    }
+                                }
+                            }
+                            let leases = execution
+                                .input_closure()
+                                .ok_or_else(|| io::Error::other("missing input closure"))?
+                                .iter()
+                                .filter(|path| {
+                                    execution
+                                        .store_local_inputs()
+                                        .contains(path.store_path.as_bytes())
+                                })
+                                .enumerate()
+                                .map(|(index, path)| {
+                                    (
+                                        format!("placement-{request_id}-{index}"),
+                                        path.store_path.clone(),
+                                        path.nar_size,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            let entries = leases
+                                .iter()
+                                .map(|(id, path, _)| {
+                                    crate::store::retention::RetentionEntry::new(id, path)
+                                })
+                                .collect::<Vec<_>>();
+                            let roots = store_retention.retain(&entries)?;
+                            if let Err(error) =
+                                crate::persistence::create_request_input_leases_with_limit(
+                                    database,
+                                    &request_id,
+                                    maximum_retained_input_bytes,
+                                    &leases,
+                                )
+                            {
+                                store_retention.rollback(&roots)?;
+                                return Err(io::Error::other(error));
+                            }
+                            shared_build_scheduler.capacity_changed();
+                            shared_build_scheduler.wait_for_admission_with_cancellation(
+                                derivation_path,
+                                &mut || {
+                                    if crate::persistence::speculative_deadline_expired(
+                                        database,
+                                        derivation_path,
+                                    )
+                                    .map_err(io::Error::other)?
+                                    {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::TimedOut,
+                                            "speculative build deadline expired",
+                                        ));
+                                    }
+                                    (node_io.cancelled)()
+                                },
+                            )?;
+                            execution.clear_store_local_inputs();
+                            speculative = None;
+                            continue;
+                        }
+                        return result;
                     }
-                };
+                })();
                 match result {
                     Ok(result) => {
                         if let Some(failure) = result.failure() {
@@ -913,14 +1156,26 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                             Some(execution_error_reason(&error)),
                         );
                         let timeout_phase = execution_timeout_phase(&error);
+                        let prerequisite = crate::persistence::read_provisional_prerequisites(
+                            database,
+                            derivation_path,
+                        )
+                        .map_err(io::Error::other)?;
+                        let (classification, metadata) = match prerequisite {
+                            crate::persistence::PrerequisiteState::Failed(path) => (
+                                "dependency-failure",
+                                serde_json::json!({"failed_prerequisite": path}),
+                            ),
+                            _ => (
+                                "backend-failure",
+                                serde_json::json!({"reason": execution_error_reason(&error), "timeout_phase": timeout_phase}),
+                            ),
+                        };
                         let _ = crate::persistence::complete_shared_build_failure(
                             database,
                             derivation_path,
-                            "backend-failure",
-                            &serde_json::json!({
-                                "reason": execution_error_reason(&error),
-                                "timeout_phase": timeout_phase,
-                            }),
+                            classification,
+                            &metadata,
                             output_retention.duration(),
                         );
                         shared_build_scheduler.capacity_changed();
@@ -936,6 +1191,9 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             }
         }
         crate::shared_build::SharedBuildAccess::Follower(follower) => (|| {
+            if let Some(inputs) = &mut speculative {
+                drop(inputs.permit.take());
+            }
             drop(preparation.take());
             if let Ok(Some(attempt)) =
                 crate::persistence::read_shared_build_attempt(database, derivation_path)
@@ -1134,6 +1392,89 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             ));
         }
     };
+    if speculative.is_some() && durable_execution_owned.get() {
+        let metadata = serde_json::json!({"status": "built", "outputs": result.outputs().iter().map(|(name, path)|
+            serde_json::json!({"name": String::from_utf8_lossy(name), "path": String::from_utf8_lossy(path)})).collect::<Vec<_>>()});
+        let state = crate::persistence::read_shared_build(database, derivation_path)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("speculative build unavailable"))?
+            .state;
+        if state != crate::persistence::SharedBuildState::Provisional {
+            crate::persistence::defer_shared_build_success(database, derivation_path, &metadata)
+                .map_err(io::Error::other)?;
+        }
+        loop {
+            let expired =
+                crate::persistence::speculative_deadline_expired(database, derivation_path)
+                    .map_err(io::Error::other)?;
+            if expired || (node_io.cancelled)()? {
+                crate::persistence::complete_shared_build_failure(
+                    database,
+                    derivation_path,
+                    if expired { "timeout" } else { "cancelled" },
+                    &serde_json::json!({"stage":"provisional-wait"}),
+                    output_retention.duration(),
+                )
+                .map_err(io::Error::other)?;
+                release_attached_request_leases(
+                    store_retention,
+                    database,
+                    session_id,
+                    &request_id,
+                )?;
+                shared_build_scheduler.capacity_changed();
+                if let Some(leader) = completion_owner.take() {
+                    let _ = leader.complete(Err(
+                        crate::shared_build::SharedBuildTerminalFailure::Backend,
+                    ));
+                }
+                if expired {
+                    return Ok(NodeOutcome::Failed(crate::backend::BuildFailure {
+                        status: 10,
+                        message: "speculative build deadline expired".into(),
+                    }));
+                }
+                return Err(NodeSessionFatal::Detached);
+            }
+            match crate::persistence::read_provisional_prerequisites(database, derivation_path)
+                .map_err(io::Error::other)?
+            {
+                crate::persistence::PrerequisiteState::Succeeded => break,
+                crate::persistence::PrerequisiteState::Failed(failed_prerequisite) => {
+                    crate::persistence::complete_shared_build_failure(
+                        database,
+                        derivation_path,
+                        "dependency-failure",
+                        &serde_json::json!({"failed_prerequisite": failed_prerequisite}),
+                        output_retention.duration(),
+                    )
+                    .map_err(io::Error::other)?;
+                    release_attached_request_leases(
+                        store_retention,
+                        database,
+                        session_id,
+                        &request_id,
+                    )?;
+                    if let Some(leader) = completion_owner.take() {
+                        leader
+                            .complete(Err(
+                                crate::shared_build::SharedBuildTerminalFailure::Backend,
+                            ))
+                            .map_err(|_| {
+                                io::Error::other("dependency failure completion failed")
+                            })?;
+                    }
+                    return Ok(NodeOutcome::Failed(crate::backend::BuildFailure {
+                        status: 10,
+                        message: "dependency validation failed".into(),
+                    }));
+                }
+                crate::persistence::PrerequisiteState::Waiting => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
     let output_leases = output_paths
         .iter()
         .map(|path| (output_lease_id(), path.clone()))
@@ -1309,6 +1650,31 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     }
     if durable_execution_owned.get() {
         shared_build_scheduler.capacity_changed();
+        let completed = crate::persistence::read_shared_build(database, derivation_path)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("completed shared build unavailable"))?;
+        if completed.state != crate::persistence::SharedBuildState::Succeeded {
+            for (lease_id, _) in &output_leases {
+                crate::persistence::release_store_lease(database, lease_id)
+                    .map_err(io::Error::other)?;
+            }
+            store_retention.rollback(&retained_outputs)?;
+            crate::service::hook_delivery::reconcile_released_roots(database, store_retention)?;
+            if let Some(leader) = completion_owner.take() {
+                let _ = leader.complete(Err(
+                    crate::shared_build::SharedBuildTerminalFailure::Backend,
+                ));
+            }
+            return Ok(NodeOutcome::Failed(crate::backend::BuildFailure {
+                status: 10,
+                message: if completed.failure_classification.as_deref() == Some("timeout") {
+                    "speculative build deadline expired"
+                } else {
+                    "dependency validation failed"
+                }
+                .into(),
+            }));
+        }
     }
     if let Some(leader) = completion_owner.take() {
         result.mark_gateway_validated();
@@ -1401,6 +1767,7 @@ mod tests {
         pool: BackendPool,
         unavailable: bool,
         calls: usize,
+        success: bool,
     }
     impl BuildBackend for Backend {
         fn selected_target(&self, _: &str, _: &[&str]) -> io::Result<BackendTarget> {
@@ -1421,10 +1788,22 @@ mod tests {
             logs: &mut dyn FnMut(&[u8]) -> io::Result<()>,
             cancelled: &mut dyn FnMut() -> io::Result<bool>,
         ) -> io::Result<BuildResult> {
-            assert!(execution.input_closure().unwrap().is_empty());
+            assert_eq!(
+                execution.input_closure().unwrap().len(),
+                execution.store_local_inputs().len()
+            );
             self.calls += 1;
             assert!(!cancelled()?);
             logs(b"node-log\n")?;
+            if self.success {
+                let mut result = BuildResult::new(
+                    BuildStatus::Built,
+                    execution.build().expected_outputs().to_vec(),
+                    crate::backend::OutputTrust::TrustedExecutor,
+                )?;
+                result.mark_gateway_validated();
+                return Ok(result);
+            }
             if self.unavailable {
                 Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1453,6 +1832,16 @@ mod tests {
         detached: bool,
         cancel_at: usize,
     ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
+        run_prepared_node(available_bytes, unavailable, detached, cancel_at, None)
+    }
+
+    fn run_prepared_node(
+        available_bytes: u64,
+        unavailable: bool,
+        detached: bool,
+        cancel_at: usize,
+        speculative_child: Option<bool>,
+    ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
         let fixture = telchar_test_support::postgres::PostgresFixture::start();
         crate::persistence::migrate(fixture.url()).unwrap();
         let database = crate::persistence::Database::connect(fixture.url()).unwrap();
@@ -1473,10 +1862,29 @@ mod tests {
             br#"Derive([("out","/nix/store/11111111111111111111111111111111-node","","")],[],[],"x86_64-linux","/bin/sh",[],[("out","/nix/store/11111111111111111111111111111111-node")])"#,
             std::slice::from_ref(&target),
         ).unwrap();
+        let local_input = "/nix/store/33333333333333333333333333333333-parent";
+        let parent = "/nix/store/44444444444444444444444444444444-parent.drv";
+        if speculative_child.is_some() {
+            request.set_input_closure(vec![local_input.as_bytes().to_vec()]);
+            crate::persistence::claim_shared_build(
+                &database,
+                parent,
+                &[3; 32],
+                "local",
+                BackendKind::Local,
+                BackendKind::Local.capabilities(),
+                None,
+                &[local_input],
+            )
+            .unwrap();
+            crate::persistence::start_shared_build(&database, parent).unwrap();
+            crate::persistence::collect_shared_build(&database, parent).unwrap();
+        }
         let mut backend = Backend {
             pool: BackendPool::new(vec![target], vec![1]).unwrap(),
             unavailable,
             calls: 0,
+            success: speculative_child == Some(true),
         };
         let scheduler =
             crate::shared_build::scheduler::SharedBuildScheduler::new(database.clone(), |_| {
@@ -1488,15 +1896,84 @@ mod tests {
             .stage_ready_nodes(&[std::str::from_utf8(request.derivation_path()).unwrap()])
             .unwrap()
             .pop();
+        let speculative = speculative_child.map(|_| SpeculativeInputs {
+            required_node: None,
+            permit: Some(
+                backend
+                    .pool
+                    .acquire_target("local", Duration::ZERO)
+                    .unwrap(),
+            ),
+            prerequisites: vec![
+                crate::persistence::read_shared_build_attempt(&database, parent)
+                    .unwrap()
+                    .unwrap()
+                    .attempt_id,
+            ],
+            paths: vec![crate::store::closure::ClosurePath {
+                store_path: local_input.into(),
+                nar_hash: "0".repeat(64),
+                nar_size: 1,
+                references: Vec::new(),
+                deriver: None,
+                content_address: None,
+            }],
+        });
+        let roots = tempfile::tempdir().unwrap();
+        let mut retention = crate::store::retention::filesystem_backend(roots.path()).unwrap();
+        let observer = if speculative_child == Some(true) {
+            let database = database.clone();
+            let root_directory = roots.path().to_path_buf();
+            Some(std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    if crate::persistence::read_shared_build(
+                        &database,
+                        "/nix/store/22222222222222222222222222222222-node.drv",
+                    )
+                    .unwrap()
+                    .is_some_and(|build| {
+                        build.state == crate::persistence::SharedBuildState::Provisional
+                    }) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "child never became provisional"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(
+                    std::fs::read_dir(root_directory).unwrap().count(),
+                    0,
+                    "provisional output was rooted"
+                );
+                crate::persistence::complete_shared_build_success(
+                    &database,
+                    parent,
+                    &serde_json::json!({"status":"built"}),
+                    Duration::from_secs(3600),
+                )
+                .unwrap();
+            }))
+        } else {
+            None
+        };
+        let mut failed_retention = Retention;
         let mut cancellation_checks = 0;
         let mut logs = Vec::new();
         let outcome = execute_admitted_node(
             NodeContext {
+                speculative,
                 store_query: &mut Query,
                 build_executor: &mut backend,
                 store_export: &mut Export,
                 store_closure: &mut crate::store::closure::UnavailableStoreClosureBackend,
-                store_retention: &mut Retention,
+                store_retention: if speculative_child == Some(true) {
+                    retention.as_mut()
+                } else {
+                    &mut failed_retention
+                },
                 store_substitution: &mut crate::store::substitution::UnavailableStoreSubstitution,
                 database: &database,
                 session_id: "node-session",
@@ -1533,6 +2010,9 @@ mod tests {
                 detached: &|| detached,
             },
         );
+        if let Some(observer) = observer {
+            observer.join().unwrap();
+        }
         let mut connection = fixture.connect();
         let requests = connection
             .query_one("SELECT count(*) FROM build_requests", &[])
@@ -1552,13 +2032,38 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert_eq!(build.state, crate::persistence::SharedBuildState::Failed);
+            assert_eq!(
+                build.state,
+                if speculative_child == Some(true) {
+                    crate::persistence::SharedBuildState::Succeeded
+                } else {
+                    crate::persistence::SharedBuildState::Failed
+                }
+            );
             assert_eq!(
                 attached, 0,
                 "terminal failure releases requester attachment"
             );
         }
         (outcome, backend.calls, logs, requests, attached)
+    }
+
+    #[test]
+    fn speculative_node_executes_with_worker_inputs_absent_from_gateway_and_releases_on_failure() {
+        let (outcome, calls, _, _, attached) =
+            run_prepared_node(1024, false, false, usize::MAX, Some(false));
+        assert!(matches!(outcome, NodeOutcome::Failed(_)));
+        assert_eq!(calls, 1);
+        assert_eq!(attached, 0);
+    }
+
+    #[test]
+    fn speculative_node_waits_unrooted_until_parent_validation_before_returning_success() {
+        let (outcome, calls, _, _, attached) =
+            run_prepared_node(1024, false, false, usize::MAX, Some(true));
+        assert!(matches!(outcome, NodeOutcome::Succeeded { .. }));
+        assert_eq!(calls, 1);
+        assert_eq!(attached, 0);
     }
 
     #[test]

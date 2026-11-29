@@ -240,6 +240,12 @@ impl SharedBuildScheduler {
                 .map_err(shared_build_error)?
                 .ok_or_else(|| io::Error::other("queued shared build is unavailable"))?;
             match build.state {
+                SharedBuildState::Running
+                    if persistence::shared_build_waits_for_placement(
+                        &self.database,
+                        derivation_path,
+                    )
+                    .map_err(shared_build_error)? => {}
                 SharedBuildState::Running => {
                     tracing::debug!(
                         event = "shared_build.scheduler.admitted",
@@ -250,6 +256,7 @@ impl SharedBuildScheduler {
                 }
                 SharedBuildState::Claimed => {}
                 SharedBuildState::Collecting
+                | SharedBuildState::Provisional
                 | SharedBuildState::Succeeded
                 | SharedBuildState::Failed => {
                     return Err(io::Error::other("queued shared build cannot be admitted"));
@@ -433,11 +440,32 @@ impl SharedBuildScheduler {
                 saturated_subjects.insert(subject);
                 continue;
             };
-            match persistence::start_queued_shared_build(
+            let admission = if persistence::shared_build_waits_for_placement(
                 &self.database,
                 &entry.derivation_path,
-                limits.maximum_active_builds(),
-            ) {
+            )
+            .map_err(shared_build_error)?
+            {
+                if !persistence::resume_shared_build_placement(
+                    &self.database,
+                    &entry.derivation_path,
+                    limits.maximum_active_builds(),
+                )
+                .map_err(shared_build_error)?
+                {
+                    saturated_subjects.insert(entry.quota_subject);
+                    continue;
+                }
+                Ok(())
+            } else {
+                persistence::start_queued_shared_build(
+                    &self.database,
+                    &entry.derivation_path,
+                    limits.maximum_active_builds(),
+                )
+                .map(|_| ())
+            };
+            match admission {
                 Ok(_) => {
                     persistence::record_shared_build_scheduler_subject(
                         &self.database,

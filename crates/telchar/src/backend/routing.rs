@@ -386,6 +386,69 @@ impl ConfiguredBackends {
             .collect()
     }
 
+    pub(crate) fn reserve_shared_node(
+        &self,
+        name: &str,
+        build: &crate::build::BuildRequest,
+    ) -> io::Result<Option<crate::backend::BackendPermit>> {
+        let features = build
+            .required_system_features()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !self.inner.nomad.iter().any(|config| {
+            config.target().name() == name
+                && config.shared_node_store()
+                && config.target().supports(build.system(), &features)
+        }) {
+            return Ok(None);
+        }
+        match self
+            .inner
+            .pool
+            .acquire_target(name, std::time::Duration::ZERO)
+        {
+            Ok(permit) => Ok(Some(permit)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn reserve_collecting_host(
+        &self,
+        name: &str,
+        build: &crate::build::BuildRequest,
+    ) -> io::Result<Option<crate::backend::BackendPermit>> {
+        let features = build
+            .required_system_features()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !self.inner.pool.targets().any(|target| {
+            target.name() == name
+                && target.kind() == BackendKind::StaticSsh
+                && target.supports(build.system(), &features)
+        }) || !self.inner.static_ssh_health.is_ready(name)
+            || !self
+                .inner
+                .schedulable_static_ssh
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(name)
+        {
+            return Ok(None);
+        }
+        match self
+            .inner
+            .pool
+            .acquire_target(name, std::time::Duration::ZERO)
+        {
+            Ok(permit) => Ok(Some(permit)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn static_ssh_health(&self) -> crate::backend::static_ssh::StaticSshHealth {
         self.inner.static_ssh_health.clone()
     }
@@ -568,6 +631,21 @@ impl crate::shared_build::recovery::RecoveryBackend for ConfiguredBackends {
             self.inner.object_admission.clone(),
         )?;
         Ok(true)
+    }
+
+    fn cancel(&mut self, build: &crate::persistence::SharedBuild) -> io::Result<bool> {
+        let config = self
+            .inner
+            .nomad
+            .iter()
+            .find(|config| config.target().name() == build.backend_name)
+            .ok_or_else(|| io::Error::other("Nomad backend is not configured"))?;
+        let execution_id = build
+            .backend_execution_id
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Nomad execution identity is unavailable"))?;
+        crate::nomad::backend::NomadClient::new(config.clone())?
+            .execution_cleanup_complete(execution_id)
     }
 
     fn adopt(
@@ -1007,7 +1085,8 @@ impl BuildBackend for BackendExecutor {
                                 io::Error::other("selected SSH connection pool is unavailable")
                             })?
                             .clone(),
-                    ),
+                    )
+                    .with_database(self.database.clone(), self.shared_builds.clone()),
                 )
             }
             BackendKind::Nomad => {

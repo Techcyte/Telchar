@@ -40,9 +40,37 @@ Not supported: repair/check modes, floating content-addressed derivations, untes
 Direct `ssh-ng` store requests support multiple `BuildPaths` or
 `BuildPathsWithResults` targets in normal build mode. Dependency-ready nodes run
 concurrently, bounded by `direct_store_max_concurrent_nodes` (default `8`, positive,
-restart-required), subject admission and backend capacity. Dependents wait for
-validated prerequisite outputs; shared dependencies and duplicate targets execute
-once. Ready order is descending longest unbuilt chain to a requested root, then
+restart-required), subject admission and backend capacity. Normal dependents wait
+for validated prerequisite outputs; optional early execution uses only the exact
+producing SSH host or an authenticated shared-store Nomad node. Shared dependencies
+and duplicate targets execute once. `direct_store_speculative_dependents` defaults
+to `true`; `false` disables early execution. Early results remain provisional and
+invisible to successful clients, followers, hooks and cache queries until every
+exact prerequisite attempt validates. Failure discards descendants.
+
+`nixos-speculative-dependents` qualifies SSH overlap, disabled mode, saturated
+producer capacity, three-node promotion, waiting followers, publication fences,
+expiry, daemon-restart promotion and corrupt-parent restart discard.
+`nixos-nomad-speculative` qualifies shared-store overlap, default nonshared waiting,
+hard node placement, timeout withdrawal and validation-first withdrawal followed
+by normal placement. Both use real stock clients and independent stores with
+explicit disposable transfer gates. These contracts do not qualify every failure
+policy or continued waiting through a Nomad daemon restart.
+
+`nixos-speculative-benchmark` compares three cold eight-node chains per setting
+through real SSH/Nix stores. Its disposable package adds one second after each
+worker collection announcement to model validation latency; production code has
+no such delay. JSON rows in the check output record wall time and exact
+prerequisite-link counts. Builds must finish all eight nodes, with links present
+only when enabled; no machine-dependent speed threshold is asserted. Disabled
+samples run first, so transport/process warmup can bias timings. These are
+controlled overlap measurements, not production latency guarantees. Rerun locally:
+
+```sh
+nix build -L --no-link --builders '' .#checks.x86_64-linux.nixos-speculative-benchmark
+```
+
+Ready order is descending longest unbuilt chain to a requested root, then
 derivation path; a coalesced node uses the highest priority of its needing requests.
 Quota subjects remain round-robin. Within a subject, choose the request with the
 fewest running builds, FIFO on ties, then its highest-priority ready node.

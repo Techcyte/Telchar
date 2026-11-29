@@ -636,9 +636,9 @@ impl NomadClient {
                 shared_builds,
                 cancelled,
             );
-            if let Err(
-                NomadAttemptFailure::Retryable(error) | NomadAttemptFailure::Terminal(error),
-            ) = &result
+            if let Err(NomadAttemptFailure::Retryable(error) | NomadAttemptFailure::Terminal(error)) =
+                &result
+                && !is_placement_withdrawn(error)
             {
                 tracing::warn!(
                     event = "nomad.attempt.failed",
@@ -704,7 +704,9 @@ impl NomadClient {
         for chunk in live_logs.drain() {
             logs(&chunk)?;
         }
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !is_placement_withdrawn(error)
+        {
             tracing::error!(
                 event = "nomad.execution.failed",
                 derivation_path,
@@ -716,14 +718,7 @@ impl NomadClient {
                 "Nomad execution failed"
             );
         }
-        let result_name = if result
-            .as_ref()
-            .is_ok_and(|result| result.failure().is_none())
-        {
-            "succeeded"
-        } else {
-            "failed"
-        };
+        let result_name = execution_outcome(&result);
         crate::service::metrics::nomad_execution_finished(
             self.config.target().name(),
             started.elapsed(),
@@ -847,7 +842,12 @@ impl NomadClient {
         let attempt_started = Instant::now();
         let result = (|| {
             let mut placement_recorded = false;
-            let mut status_poll = StatusPoll::new(Instant::now(), self.config.poll_interval());
+            let poll_interval = if execution.required_node().is_some() {
+                self.config.poll_interval().min(Duration::from_secs(1))
+            } else {
+                self.config.poll_interval()
+            };
+            let mut status_poll = StatusPoll::new(Instant::now(), poll_interval);
             loop {
                 for chunk in live_logs.drain() {
                     logs(&chunk).map_err(NomadAttemptFailure::Terminal)?;
@@ -916,6 +916,23 @@ impl NomadClient {
                     }
                 }
                 match build.state {
+                    crate::persistence::SharedBuildState::Provisional => {
+                        self.await_execution_cleanup(
+                            submission.job_id(),
+                            Instant::now() + self.config.cleanup_timeout(),
+                        )
+                        .map_err(NomadAttemptFailure::Terminal)?;
+                        crate::persistence::resolve_nomad_execution_obligation(
+                            database, obligation,
+                        )
+                        .map_err(|error| NomadAttemptFailure::Terminal(io::Error::other(error)))?;
+                        return BuildResult::new(
+                            BuildStatus::Built,
+                            execution.build().expected_outputs().to_vec(),
+                            OutputTrust::TrustedExecutor,
+                        )
+                        .map_err(NomadAttemptFailure::Terminal);
+                    }
                     crate::persistence::SharedBuildState::Succeeded => {
                         return BuildResult::new(
                             if build
@@ -968,7 +985,41 @@ impl NomadClient {
                         .execution_status(submission.job_id())
                         .map_err(NomadAttemptFailure::Terminal)?;
                     match status.state {
-                        NomadExecutionState::Pending => {}
+                        NomadExecutionState::Pending => {
+                            if execution.required_node().is_some()
+                                && (attempt_started.elapsed()
+                                    >= self.config.speculative_placement_timeout()
+                                    || matches!(
+                                        crate::persistence::read_provisional_prerequisites(
+                                            database,
+                                            derivation_path
+                                        )
+                                        .map_err(
+                                            |error| NomadAttemptFailure::Terminal(
+                                                io::Error::other(error)
+                                            )
+                                        )?,
+                                        crate::persistence::PrerequisiteState::Succeeded
+                                    ))
+                            {
+                                self.stop(submission.job_id())
+                                    .map_err(NomadAttemptFailure::Terminal)?;
+                                self.await_execution_cleanup(
+                                    submission.job_id(),
+                                    Instant::now() + self.config.cleanup_timeout(),
+                                )
+                                .map_err(NomadAttemptFailure::Terminal)?;
+                                crate::persistence::resolve_nomad_execution_obligation(
+                                    database, obligation,
+                                )
+                                .map_err(|error| {
+                                    NomadAttemptFailure::Terminal(io::Error::other(error))
+                                })?;
+                                return Err(NomadAttemptFailure::Terminal(io::Error::other(
+                                    SpeculativePlacementWithdrawn,
+                                )));
+                            }
+                        }
                         NomadExecutionState::Placed | NomadExecutionState::Succeeded => {
                             if !placement_recorded {
                                 crate::service::metrics::nomad_placed(
@@ -1193,6 +1244,31 @@ impl NomadClient {
     }
 }
 
+fn is_placement_withdrawn(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<SpeculativePlacementWithdrawn>())
+}
+
+fn execution_outcome(result: &io::Result<BuildResult>) -> &'static str {
+    match result {
+        Ok(result) if result.failure().is_none() => "succeeded",
+        Err(error) if is_placement_withdrawn(error) => "withdrawn",
+        _ => "failed",
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SpeculativePlacementWithdrawn;
+
+impl std::fmt::Display for SpeculativePlacementWithdrawn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("speculative placement withdrawn")
+    }
+}
+
+impl std::error::Error for SpeculativePlacementWithdrawn {}
+
 enum NomadAttemptFailure {
     Retryable(io::Error),
     Terminal(io::Error),
@@ -1335,6 +1411,12 @@ pub fn render_job_for_execution(
         attempt_ordinal,
         execution.trace_context(),
     )?;
+    if let Some(node) = execution.required_node() {
+        job["Job"]["Constraints"]
+            .as_array_mut()
+            .ok_or_else(|| io::Error::other("Nomad job constraints unavailable"))?
+            .push(json!({"LTarget": "${node.unique.id}", "Operand": "=", "RTarget": node}));
+    }
     let mut locations = std::collections::BTreeMap::<&str, u64>::new();
     for producer in execution.producers().iter().filter(|producer| {
         producer.backend_kind == crate::backend::BackendKind::Nomad

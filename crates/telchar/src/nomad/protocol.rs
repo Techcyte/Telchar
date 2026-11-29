@@ -539,6 +539,33 @@ impl TransferSession {
                     .checked_add(1)
                     .ok_or_else(|| invalid_data("Nomad live log sequence is invalid"))?;
             }
+            FrameKind::OutputClosure => {
+                require_empty_payload(&frame)?;
+                let paths: Vec<PathManifestEntry> =
+                    decode_metadata(frame.metadata(), self.maximum_metadata_bytes)?;
+                if paths.is_empty() || paths.len() > 4096 {
+                    return Err(invalid_data("worker output closure exceeds bounds"));
+                }
+                for path in &paths {
+                    path.validate(4096, u64::MAX)?;
+                }
+                let closure = paths
+                    .iter()
+                    .map(|path| crate::store::closure::ClosurePath {
+                        store_path: path.path.clone(),
+                        nar_hash: path.nar_hash.clone(),
+                        nar_size: path.nar_size,
+                        references: path.references.clone(),
+                        deriver: path.deriver.clone(),
+                        content_address: path.content_address.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let roots = closure
+                    .iter()
+                    .map(|path| path.store_path.as_bytes().to_vec())
+                    .collect::<Vec<_>>();
+                crate::store::closure::validate_input_closure(&roots, &closure, true)?;
+            }
             FrameKind::OutputMetadata => {
                 require_empty_payload(&frame)?;
                 self.outputs.declare(decode_metadata(
@@ -940,6 +967,7 @@ pub enum FrameKind {
     OutputNar = 9,
     OutputReceipt = 10,
     BuildResult = 11,
+    OutputClosure = 12,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -995,6 +1023,9 @@ impl ProtocolSession {
                 Phase::Building
             }
             (Phase::Building, Direction::WorkerToGateway, FrameKind::LogChunk) => Phase::Building,
+            (Phase::Building, Direction::WorkerToGateway, FrameKind::OutputClosure) => {
+                Phase::CollectingOutputs
+            }
             (Phase::Building, Direction::WorkerToGateway, FrameKind::OutputMetadata) => {
                 Phase::CollectingOutputs
             }
@@ -1046,6 +1077,7 @@ impl TryFrom<u16> for FrameKind {
             9 => Ok(Self::OutputNar),
             10 => Ok(Self::OutputReceipt),
             11 => Ok(Self::BuildResult),
+            12 => Ok(Self::OutputClosure),
             _ => Err(invalid_data("Nomad transfer frame kind is unsupported")),
         }
     }

@@ -705,6 +705,13 @@ pub(super) fn validate_nomad_backends(
                     .or_else(|| group.sidecars.clone())
                     .unwrap_or_default(),
             )?;
+            let speculative_placement_timeout =
+                backend.speculative_placement_timeout_seconds.unwrap_or(5);
+            if !(1..=120).contains(&speculative_placement_timeout) {
+                return Err(invalid(
+                    "Nomad speculative placement timeout must be between 1 and 120 seconds",
+                ));
+            }
             backends.push(NomadBackendConfig {
                 input_source: backend
                     .input_source
@@ -715,6 +722,8 @@ pub(super) fn validate_nomad_backends(
                         .input_substitution_timeout_seconds
                         .or(group.input_substitution_timeout_seconds),
                 )?,
+                speculative_placement_timeout: Duration::from_secs(speculative_placement_timeout),
+                shared_node_store: backend.shared_node_store.unwrap_or(false),
                 target: BackendTarget::new(
                     &name,
                     BackendKind::Nomad,

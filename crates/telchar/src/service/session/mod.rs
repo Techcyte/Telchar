@@ -63,6 +63,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
         shared_builds,
         shared_build_scheduler,
         scheduling_limits,
+        direct_store_speculative_dependents,
         direct_store_max_concurrent_nodes,
         node_resources,
     } = context;
@@ -100,6 +101,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
             let requester_detached = std::sync::atomic::AtomicBool::new($detached.get());
             let outcome = node::execute_admitted_node(
                 node::NodeContext {
+                    speculative: None,
                     store_query, build_executor, store_export, store_closure, store_retention,
                     store_substitution, database, session_id, audit_subject, quota_subject,
                     output_retention, publication_policy, maximum_retained_input_bytes, disk_reserve, disk_probe,
@@ -515,6 +517,10 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             graph_roots.as_mut(),
                             backend_targets,
                             stored_build_limits,
+                            &mut |path| {
+                                crate::persistence::provisional_output(database, path)
+                                    .map_err(io::Error::other)
+                            },
                         )
                     }) {
                         Ok(admitted) => admitted,
@@ -569,12 +575,20 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 }
+                let graph_outputs = admitted
+                    .iter()
+                    .flat_map(|build| build.expected_outputs().iter().map(|(_, path)| path))
+                    .collect::<std::collections::BTreeSet<_>>();
                 for build in &admitted {
-                    for path in build
-                        .input_sources()
-                        .iter()
-                        .chain(build.expected_outputs().iter().map(|(_, path)| path))
-                    {
+                    for path in build.input_sources() {
+                        if graph_outputs.contains(path) {
+                            continue;
+                        }
+                        if crate::persistence::provisional_output(database, path)
+                            .map_err(io::Error::other)?
+                        {
+                            continue;
+                        }
                         if graph_roots.retain(path).is_err() {
                             return reject(
                                 &mut output,
@@ -594,16 +608,22 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     })
                     .collect::<Vec<_>>();
                 let valid_outputs = store_query.query_valid_paths(&paths, false)?;
-                let valid = admitted
-                    .iter()
-                    .filter(|build| {
-                        build
-                            .expected_outputs()
-                            .iter()
-                            .all(|(_, path)| valid_outputs.contains(path))
-                    })
-                    .map(|build| build.derivation_path().to_vec())
-                    .collect();
+                let mut valid = std::collections::BTreeSet::new();
+                for build in &admitted {
+                    let mut ready = true;
+                    for (_, path) in build.expected_outputs() {
+                        if !valid_outputs.contains(path)
+                            || crate::persistence::provisional_output(database, path)
+                                .map_err(io::Error::other)?
+                        {
+                            ready = false;
+                            break;
+                        }
+                    }
+                    if ready {
+                        valid.insert(build.derivation_path().to_vec());
+                    }
+                }
                 let prefix_logs = admitted.len() > 1;
                 let result = parallel::execute_graph(
                     parallel::GraphContext {
@@ -620,6 +640,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         store_directory: &store_directory,
                         scheduler: shared_build_scheduler,
                         scheduling_limits,
+                        speculative_dependents: direct_store_speculative_dependents,
                         maximum_nodes: direct_store_max_concurrent_nodes,
                         disconnect_policy: running_disconnect_policy,
                         request_id: &direct_store_request_id,
@@ -636,6 +657,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     admitted,
                     &valid,
                     &graph_realizations,
+                    graph_roots.as_mut(),
                     &mut output,
                     &mut cancellation_input,
                     parallel::GraphResult {
@@ -712,6 +734,15 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
+                if crate::persistence::provisional_output(database, request.path())
+                    .map_err(io::Error::other)?
+                {
+                    return reject(
+                        &mut output,
+                        "ensure-path",
+                        "EnsurePath output awaits prerequisite validation",
+                    );
+                }
                 let paths = [request.path().to_vec()];
                 let valid = match store_query.query_valid_paths(&paths, false) {
                     Ok(valid) => valid,
@@ -795,7 +826,13 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
-                let info = match crate::store::export::query_path_info(path, store_export) {
+                let provisional = crate::persistence::provisional_output(database, request.path())
+                    .map_err(io::Error::other)?;
+                let info = match if provisional {
+                    Ok(None)
+                } else {
+                    crate::store::export::query_path_info(path, store_export)
+                } {
                     Ok(info) => info,
                     Err(error) => {
                         tracing::error!(
@@ -894,6 +931,15 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
+                if crate::persistence::provisional_output(database, request.path())
+                    .map_err(io::Error::other)?
+                {
+                    return reject(
+                        &mut output,
+                        "provisional-output",
+                        "output prerequisite validation incomplete",
+                    );
+                }
                 object_counts.admit_outbound(transfer_limits.maximum_outbound_session_objects)?;
                 let _permit = object_admission.admit_outbound()?;
                 output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
@@ -1045,7 +1091,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     }
                 };
                 let requested_count = request.targets().len();
-                let missing = match store_query.query_missing(request.targets()) {
+                let mut missing = match store_query.query_missing(request.targets()) {
                     Ok(missing) => missing,
                     Err(error) => {
                         tracing::error!(
@@ -1060,6 +1106,91 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         );
                     }
                 };
+                for target in request.targets() {
+                    let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                    if path.ends_with(b".drv")
+                        && !missing
+                            .unknown
+                            .iter()
+                            .any(|entry| entry == path || entry == target)
+                    {
+                        let path_text = std::str::from_utf8(path).map_err(io::Error::other)?;
+                        let mut roots = store_export.temporary_roots()?;
+                        let graph = BuildRequest::load_stored_builds_with_realizations(
+                            &[std::path::PathBuf::from(path_text)],
+                            store_export,
+                            roots.as_mut(),
+                            backend_targets,
+                            stored_build_limits,
+                            &mut |output| {
+                                crate::persistence::provisional_output(database, output)
+                                    .map_err(io::Error::other)
+                            },
+                        );
+                        let (builds, _) = match graph {
+                            Ok(graph) => graph,
+                            Err(_) => {
+                                return reject(
+                                    &mut output,
+                                    "query-missing-graph",
+                                    "QueryMissing derivation graph unavailable",
+                                );
+                            }
+                        };
+                        for build in builds {
+                            let provisional = build.expected_outputs().iter().try_fold(
+                                false,
+                                |found, (_, output)| {
+                                    crate::persistence::provisional_output(database, output)
+                                        .map(|pending| found || pending)
+                                        .map_err(io::Error::other)
+                                },
+                            )?;
+                            if provisional
+                                && !missing
+                                    .will_build
+                                    .iter()
+                                    .any(|entry| entry == build.derivation_path())
+                            {
+                                missing.will_build.push(build.derivation_path().to_vec());
+                            }
+                        }
+                    }
+                    let provisional =
+                        if path.ends_with(b".drv") {
+                            let path = std::str::from_utf8(path).map_err(io::Error::other)?;
+                            match crate::persistence::read_shared_build(database, path)
+                                .map_err(io::Error::other)?
+                            {
+                                Some(build) => build.expected_outputs.iter().try_fold(
+                                    false,
+                                    |found, output| {
+                                        crate::persistence::provisional_output(
+                                            database,
+                                            output.as_bytes(),
+                                        )
+                                        .map(|pending| found || pending)
+                                        .map_err(io::Error::other)
+                                    },
+                                )?,
+                                None => false,
+                            }
+                        } else {
+                            crate::persistence::provisional_output(database, path)
+                                .map_err(io::Error::other)?
+                        };
+                    if provisional {
+                        missing.will_substitute.retain(|entry| entry != path);
+                        missing.unknown.retain(|entry| entry != path);
+                        if path.ends_with(b".drv") {
+                            if !missing.will_build.iter().any(|entry| entry == path) {
+                                missing.will_build.push(path.to_vec());
+                            }
+                        } else if !missing.unknown.iter().any(|entry| entry == path) {
+                            missing.unknown.push(path.to_vec());
+                        }
+                    }
+                }
                 output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
                 nix_worker_protocol::write_query_missing_response(
                     &mut output,
@@ -1122,6 +1253,16 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             );
                         }
                     };
+                let valid_paths = valid_paths
+                    .into_iter()
+                    .filter_map(|path| {
+                        match crate::persistence::provisional_output(database, &path) {
+                            Ok(false) => Some(Ok(path)),
+                            Ok(true) => None,
+                            Err(error) => Some(Err(io::Error::other(error))),
+                        }
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
                 tracing::trace!(
                     event = "worker.query_valid_paths.queried",
                     elapsed_us = querying.map(|start| start.elapsed().as_micros() as u64),
@@ -1689,7 +1830,8 @@ fn wait_for_shared_build_terminal_state(
                 | crate::persistence::SharedBuildState::Failed => return Ok(build.state),
                 crate::persistence::SharedBuildState::Claimed
                 | crate::persistence::SharedBuildState::Running
-                | crate::persistence::SharedBuildState::Collecting => {}
+                | crate::persistence::SharedBuildState::Collecting
+                | crate::persistence::SharedBuildState::Provisional => {}
             }
             if std::time::Instant::now() >= deadline {
                 return Err(io::Error::new(

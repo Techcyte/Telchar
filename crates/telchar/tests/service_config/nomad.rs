@@ -146,6 +146,12 @@ output_collection_timeout_seconds = 900
     assert_eq!(secondary.stream_buffer_bytes(), 131_072);
     assert_eq!(secondary.output_collection_timeout().as_secs(), 900);
     assert_eq!(config.nomad_backends()[0].cleanup_timeout().as_secs(), 30);
+    assert!(
+        config
+            .nomad_backends()
+            .iter()
+            .all(|backend| !backend.shared_node_store())
+    );
     use telchar::nomad::transfer_codec::TransferCompression;
     assert!(
         config
@@ -154,6 +160,24 @@ output_collection_timeout_seconds = 900
             .all(|backend| backend.transfer_compression() == TransferCompression::Zstd)
     );
     let source = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        source.replace(
+            "[backends.nomad.secondary]",
+            "[backends.nomad.secondary]\nshared_node_store = true",
+        ),
+    )
+    .unwrap();
+    let configured = load(&environment).unwrap();
+    assert!(
+        configured
+            .nomad_backends()
+            .iter()
+            .find(|backend| backend.target().name() == "secondary")
+            .unwrap()
+            .shared_node_store()
+    );
+    fs::write(&config_path, &source).unwrap();
     for (group, backend, expected) in [
         ("none", "zstd", TransferCompression::Zstd),
         ("zstd", "none", TransferCompression::None),

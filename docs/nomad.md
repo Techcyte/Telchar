@@ -235,7 +235,38 @@ maximum_concurrent_builds = 2
 
 `maximum_concurrent_builds` limits logical builds using the backend; a retry keeps that logical build's permit while replacing its Nomad execution attempt. `max_retries` is bounded to `100` and should normally remain small.
 
-Locality is advisory. Validated successful output completion records `NodeID` from the verified allocation. Consumers on the same named backend receive soft `${node.unique.id}` affinity, weight `50`, toward the producer with the largest sum of retained input NAR bytes from the current gateway closure. Scores saturate at `u64::MAX`; ties choose the lexicographically greatest node ID. Unknown locations omit affinity; output-only recovery and already-valid results create no producer. Missing nodes allow normal placement. Routing does not query node capacity, reconstruct branches, or switch backends for queued work; locality adds no hard constraint, reservation, resubmission, or deadline change.
+Normal placement locality is advisory. Validated successful output completion records `NodeID` from the verified allocation. Consumers on the same named backend receive soft `${node.unique.id}` affinity, weight `50`, toward the producer with the largest sum of retained input NAR bytes from the current gateway closure. Scores saturate at `u64::MAX`; ties choose the lexicographically greatest node ID. Unknown locations omit affinity; output-only recovery and already-valid results create no producer. Missing nodes allow normal placement. Routing does not query node capacity, reconstruct branches, or switch backends for queued work; locality adds no hard constraint, reservation, resubmission, or deadline change.
+
+### Shared-store speculative dependents
+
+Each named child backend may set `shared_node_store = true` (default `false`).
+Enable only when allocations on a node use the same Nix store. A per-allocation
+store must leave this disabled. This setting does not provision or share a store.
+
+With gateway `direct_store_speculative_dependents = true`, a dependent may run
+while prerequisite output transfer validates. Its hard `${node.unique.id}`
+constraint comes from the authenticated active producer attempt, not advisory
+producer history. All unresolved prerequisites must agree on the same backend
+and node; a backend permit must be immediately available.
+
+`speculative_placement_timeout_seconds` is a named child setting, default `5`,
+range `1..120`. Speculative status polling is capped at one second independently
+of ordinary `poll_interval_seconds`. Pending placement withdraws on timeout or
+when the last prerequisite validates. Stop and terminal allocation cleanup must
+be confirmed before obligation/permit release. Normal scheduler readmission then
+uses gateway-retained inputs without the hard node constraint; `max_retries`
+does not authorize or count this placement fallback.
+
+Validated child outputs stay provisional and unrooted until exact prerequisites
+succeed. Failed prerequisites cancel or discard the child. Worker/gateway transfer
+metadata includes a bounded complete output closure before NAR transfer; oversized
+closure metadata is rejected under the configured frame limit.
+
+A withdrawn wait is durable, including original deadline and prerequisite links.
+After daemon restart it remains monitored while prerequisites wait, but fails
+closed once they resolve instead of submitting an execution without a recoverable
+job identity. A later client request can reconstruct missing work. Do not treat
+withdrawal as a guarantee of execution continuation across restart.
 
 Placement constraints are operator-supplied Nomad left target, operand, and right target values rendered directly into each generated job:
 

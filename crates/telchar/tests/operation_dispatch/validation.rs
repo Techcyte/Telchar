@@ -215,6 +215,111 @@ fn direct_store_target_rejection(operation: u64) {
 }
 
 #[test]
+fn ensure_path_rejects_provisional_output_before_substitution() {
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        std::iter::empty::<(&str, String)>(),
+    );
+    let path = "/nix/store/11111111111111111111111111111111-telchar-provisional-output";
+    let drv = "/nix/store/22222222222222222222222222222222-provisional.drv";
+    let kind = telchar::backend::BackendKind::Local;
+    telchar::persistence::claim_shared_build(
+        fixture.database.url(),
+        drv,
+        &[1; 32],
+        "local",
+        kind,
+        kind.capabilities(),
+        None,
+        &[path],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(fixture.database.url(), drv).unwrap();
+    let parent = "/nix/store/33333333333333333333333333333333-parent.drv";
+    telchar::persistence::claim_shared_build(
+        fixture.database.url(),
+        parent,
+        &[2; 32],
+        "local",
+        kind,
+        kind.capabilities(),
+        None,
+        &["/nix/store/44444444444444444444444444444444-parent"],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(fixture.database.url(), parent).unwrap();
+    telchar::persistence::collect_shared_build(fixture.database.url(), parent).unwrap();
+    let child_attempt =
+        telchar::persistence::read_shared_build_attempt(fixture.database.url(), drv)
+            .unwrap()
+            .unwrap();
+    let parent_attempt =
+        telchar::persistence::read_shared_build_attempt(fixture.database.url(), parent)
+            .unwrap()
+            .unwrap();
+    telchar::persistence::record_provisional_prerequisites(
+        fixture.database.url(),
+        child_attempt.attempt_id,
+        &[parent_attempt.attempt_id],
+    )
+    .unwrap();
+    telchar::persistence::collect_shared_build(fixture.database.url(), drv).unwrap();
+    telchar::persistence::defer_shared_build_success(
+        fixture.database.url(),
+        drv,
+        &serde_json::json!({"status":"built"}),
+    )
+    .unwrap();
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 10);
+    write_string(&mut input, path.as_bytes());
+    input.flush().unwrap();
+    assert_eq!(read_integer(&mut output), STDERR_ERROR);
+    assert_eq!(read_string(&mut output), "Error");
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_string(&mut output), "Error");
+    assert_eq!(
+        read_string(&mut output),
+        "EnsurePath output awaits prerequisite validation"
+    );
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_integer(&mut output), 0);
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    assert!(fixture.finish().contains("ensure-path"));
+}
+
+#[test]
+fn query_missing_unknown_derivation_returns_framed_unknown_target() {
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        std::iter::empty::<(&str, String)>(),
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    let path = "/nix/store/11111111111111111111111111111111-telchar-unknown.drv";
+    write_integer(&mut input, 40);
+    write_integer(&mut input, 1);
+    write_string(&mut input, path.as_bytes());
+    input.flush().unwrap();
+    assert_eq!(read_integer(&mut output), STDERR_LAST);
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_integer(&mut output), 1);
+    assert_eq!(read_string(&mut output), path);
+    assert_eq!(read_integer(&mut output), 0);
+    assert_eq!(read_integer(&mut output), 0);
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    fixture.finish();
+}
+
+#[test]
 fn ensure_path_missing_output_returns_substitution_error() {
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",

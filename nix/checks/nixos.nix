@@ -48,6 +48,8 @@ import ./nixos/oci.nix {
   nixos-daemon-benchmark-matrix = import ./nixos/daemon-benchmark.nix (
     checkArgs // { matrix = true; }
   );
+  nixos-speculative-dependents = import ./nixos/speculative-dependents.nix checkArgs;
+  nixos-nomad-speculative = import ./nixos/nomad-speculative.nix checkArgs;
   nixos-direct-store-example = import ./nixos/direct-store-example.nix checkArgs;
   nixos-cached-output = import ./nixos/cached-output.nix checkArgs;
   nixos-trivial-local = import ./nixos/trivial-local.nix checkArgs;
@@ -97,6 +99,7 @@ import ./nixos/oci.nix {
 // removeAttrs (import ./nixos/static-ssh.nix checkArgs) [ "nixos-static-ssh-fixture" ]
 // {
   nixos-cascading = import ./nixos/cascading.nix checkArgs;
+  nixos-speculative-benchmark = import ./nixos/speculative-benchmark.nix checkArgs;
 }
 // import ./nixos/recovery.nix checkArgs
 // import ./nixos/transfer-benchmark.nix checkArgs

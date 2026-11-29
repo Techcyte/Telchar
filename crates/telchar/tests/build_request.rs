@@ -302,7 +302,6 @@ fn loads_selected_input_derivation_outputs() {
         nars: BTreeMap<PathBuf, Vec<u8>>,
         built: Vec<Vec<u8>>,
         exports: Vec<PathBuf>,
-        roots: std::sync::Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>>,
     }
     struct Roots(std::sync::Arc<std::sync::Mutex<BTreeSet<Vec<u8>>>>);
     impl telchar::store::export::TemporaryRoots for Roots {
@@ -320,15 +319,6 @@ fn loads_selected_input_derivation_outputs() {
             Ok(())
         }
         fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo> {
-            if !path.as_os_str().as_encoded_bytes().ends_with(b".drv") {
-                assert!(
-                    self.roots
-                        .lock()
-                        .unwrap()
-                        .contains(path.as_os_str().as_encoded_bytes()),
-                    "selected output must be rooted before validity query"
-                );
-            }
             let nar = self
                 .nars
                 .get(path)
@@ -371,9 +361,8 @@ fn loads_selected_input_derivation_outputs() {
         ]),
         built: Vec::new(),
         exports: Vec::new(),
-        roots: Default::default(),
     };
-    let mut roots = Roots(backend.roots.clone());
+    let mut roots = Roots(Default::default());
 
     let request =
         BuildRequest::load_stored(&root_path, &mut backend, &backends("x86_64-linux", &[]))
@@ -392,6 +381,14 @@ fn loads_selected_input_derivation_outputs() {
         Default::default(),
     )
     .expect("cold graph loads");
+    assert!(
+        !roots
+            .0
+            .lock()
+            .unwrap()
+            .contains(dependency_output.as_slice()),
+        "missing output must not acquire a future-output root"
+    );
     assert_eq!(
         backend.exports,
         vec![root_path.clone(), dependency_path.clone()],
@@ -426,6 +423,14 @@ fn loads_selected_input_derivation_outputs() {
         builds.len(),
         1,
         "registered selected output skips dependency execution"
+    );
+    assert!(
+        roots
+            .0
+            .lock()
+            .unwrap()
+            .contains(dependency_output.as_slice()),
+        "valid selected output remains retained during graph admission"
     );
     backend.nars.remove(std::path::Path::new(
         std::str::from_utf8(dependency_output).unwrap(),

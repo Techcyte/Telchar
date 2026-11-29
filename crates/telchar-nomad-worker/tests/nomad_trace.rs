@@ -367,6 +367,9 @@ uri = "{worker_store_uri}"
             8388608,
         ),
     );
+    let registry = Arc::new(registry);
+    let build_key = request.shared_build_key();
+    let _leader = registry.acquire(&build_key);
     let mut callback_service = telchar::nomad::callback_service::NomadCallbackService::start(
         callback,
         config.nomad_callback().unwrap().clone(),
@@ -374,7 +377,7 @@ uri = "{worker_store_uri}"
         config.nomad_backends().to_vec(),
         endpoint.clone(),
         Duration::from_secs(60),
-        Arc::new(registry),
+        Arc::clone(&registry),
         Some(hook_delivery_store.clone()),
         telchar::service::transfer_limits::ObjectAdmissionState::new(&Default::default()),
     )

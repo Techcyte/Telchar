@@ -659,6 +659,22 @@ pub fn serve_connection(
     if attempt.attempt_id != attempt_id {
         return Err(io::Error::other("Nomad output retention attempt mismatch"));
     }
+    if crate::persistence::read_provisional_prerequisites(database, derivation_path)
+        .map_err(io::Error::other)?
+        != crate::persistence::PrerequisiteState::Succeeded
+    {
+        crate::persistence::defer_shared_build_success(
+            database,
+            derivation_path,
+            &serde_json::json!({
+                "status": if matches!(outcome, BuildCollectionOutcome::AlreadyValid) { "already-valid" } else { "built" },
+                "outputs": build_request.expected_outputs().iter().map(|(name, path)| serde_json::json!({
+                    "name": String::from_utf8_lossy(name), "path": String::from_utf8_lossy(path),
+                })).collect::<Vec<_>>(),
+            }),
+        ).map_err(io::Error::other)?;
+        return Ok(());
+    }
     outputs.retain_outputs(database, &build, output_retention)?;
     crate::persistence::complete_shared_build_execution(
         database,
@@ -850,6 +866,32 @@ fn receive_build_outputs<S: io::Read + io::Write>(
                     );
                 }
             }
+            FrameKind::OutputClosure => {
+                let paths: Vec<PathManifestEntry> =
+                    decode_metadata(frame.metadata(), limits.maximum_frame_metadata_bytes())?;
+                session.accept(Direction::WorkerToGateway, frame)?;
+                let closure = paths
+                    .into_iter()
+                    .map(|path| crate::store::closure::ClosurePath {
+                        store_path: path.path,
+                        nar_hash: path.nar_hash,
+                        nar_size: path.nar_size,
+                        references: path.references,
+                        deriver: path.deriver,
+                        content_address: path.content_address,
+                    })
+                    .collect::<Vec<_>>();
+                if build_request.expected_outputs().iter().any(|(_, root)| {
+                    !closure
+                        .iter()
+                        .any(|path| path.store_path.as_bytes() == root)
+                }) {
+                    return Err(io::Error::other(
+                        "worker output closure omits expected output",
+                    ));
+                }
+                shared_builds.record_worker_outputs(shared_build_key, attempt_id, closure)?;
+            }
             FrameKind::OutputMetadata => {
                 deadline.start()?;
                 if current.is_some() {
@@ -905,7 +947,14 @@ fn receive_build_outputs<S: io::Read + io::Write>(
                 session.accept(Direction::WorkerToGateway, frame)?;
                 if metadata.final_chunk {
                     let receipt = import.finish()?;
-                    if database.post_build_hooks_enabled() {
+                    if database.post_build_hooks_enabled()
+                        && crate::persistence::read_provisional_prerequisites(
+                            database,
+                            derivation_path,
+                        )
+                        .map_err(io::Error::other)?
+                            == crate::persistence::PrerequisiteState::Succeeded
+                    {
                         let mut retention = hook_delivery_store
                             .ok_or_else(|| {
                                 io::Error::other("hook delivery retention is unavailable")

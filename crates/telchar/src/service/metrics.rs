@@ -113,7 +113,8 @@ impl GaugeState {
             crate::persistence::SharedBuildState::Running => {
                 self.shared_build_active = self.shared_build_active.saturating_sub(1);
             }
-            crate::persistence::SharedBuildState::Collecting => {
+            crate::persistence::SharedBuildState::Collecting
+            | crate::persistence::SharedBuildState::Provisional => {
                 self.shared_build_collecting = self.shared_build_collecting.saturating_sub(1);
             }
             crate::persistence::SharedBuildState::Claimed

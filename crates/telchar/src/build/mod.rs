@@ -207,6 +207,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
     builds: Vec<BuildRequest>,
+    provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
@@ -355,13 +356,16 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     .iter()
                     .find(|(candidate, _, _, _)| candidate == &name)
                     .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
-                self.roots.retain(output)?;
+                if (self.provisional_output)(output)? {
+                    missing = true;
+                    continue;
+                }
                 let output = std::path::Path::new(
                     std::str::from_utf8(output)
                         .map_err(|_| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?,
                 );
                 match self.backend.query_path_info(output) {
-                    Ok(_) => {}
+                    Ok(_) => self.roots.retain(output.as_os_str().as_encoded_bytes())?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
                     Err(error) => return Err(error),
                 }
@@ -502,6 +506,7 @@ impl BuildRequest {
             visiting: BTreeSet::new(),
             completed: BTreeSet::new(),
             builds: Vec::new(),
+            provisional_output: &mut |_| Ok(false),
         }
         .load(derivation_paths)
     }
@@ -512,6 +517,7 @@ impl BuildRequest {
         roots: &mut dyn crate::store::export::TemporaryRoots,
         backends: &[BackendTarget],
         limits: StoredBuildLimits,
+        provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
     ) -> io::Result<(Vec<Self>, StoredRealizations)> {
         let mut loader = StoredBuilds {
             backend,
@@ -524,6 +530,7 @@ impl BuildRequest {
             visiting: BTreeSet::new(),
             completed: BTreeSet::new(),
             builds: Vec::new(),
+            provisional_output,
         };
         let builds = loader.load(derivation_paths)?;
         let mut realizations = std::collections::BTreeMap::new();

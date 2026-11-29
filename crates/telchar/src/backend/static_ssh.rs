@@ -170,6 +170,8 @@ pub(super) fn verify_backend(config: &StaticSshBackendConfig, timeout: Duration)
 }
 
 pub struct StaticSshBackend {
+    database: Option<crate::persistence::Database>,
+    shared_builds: Option<std::sync::Arc<crate::shared_build::SharedBuildRegistry>>,
     connections: ConnectionPool,
     config: StaticSshBackendConfig,
     gateway: GatewayStoreEndpoint,
@@ -193,11 +195,23 @@ impl StaticSshBackend {
         connections: ConnectionPool,
     ) -> Self {
         Self {
+            database: None,
+            shared_builds: None,
             config,
             gateway,
             object_admission,
             connections,
         }
+    }
+
+    pub(crate) fn with_database(
+        mut self,
+        database: crate::persistence::Database,
+        shared_builds: std::sync::Arc<crate::shared_build::SharedBuildRegistry>,
+    ) -> Self {
+        self.database = Some(database);
+        self.shared_builds = Some(shared_builds);
+        self
     }
 
     fn execute_request(
@@ -268,6 +282,18 @@ impl StaticSshBackend {
         let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
         let gateway = self.gateway.clone();
         let object_admission = self.object_admission.clone();
+        let collecting = self
+            .database
+            .as_ref()
+            .map(|database| {
+                let path = std::str::from_utf8(execution.build().derivation_path())
+                    .map_err(io::Error::other)?;
+                let attempt = crate::persistence::read_shared_build_attempt(database, path)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| io::Error::other("SSH build attempt is unavailable"))?;
+                Ok::<_, io::Error>((database, path, attempt.attempt_id))
+            })
+            .transpose()?;
 
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -281,6 +307,25 @@ impl StaticSshBackend {
                         execution,
                         &log_sender,
                         &object_admission,
+                        &mut |paths| {
+                            if let Some((database, path, attempt)) = collecting {
+                                self.shared_builds
+                                    .as_ref()
+                                    .ok_or_else(|| {
+                                        io::Error::other("missing shared build registry")
+                                    })?
+                                    .record_worker_outputs(
+                                        &execution.build().shared_build_key(),
+                                        attempt,
+                                        paths,
+                                    )?;
+                                crate::persistence::collect_shared_build_execution(
+                                    database, path, attempt,
+                                )
+                                .map_err(io::Error::other)?;
+                            }
+                            Ok(())
+                        },
                     )
                 })();
                 let _ = result_sender.send(result);
@@ -348,6 +393,7 @@ impl BuildBackend for StaticSshBackend {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_remote_build(
     lease: &mut pool::Lease,
     config: &StaticSshBackendConfig,
@@ -356,6 +402,7 @@ fn execute_remote_build(
     execution: &BuildExecution<'_>,
     logs: &std::sync::mpsc::SyncSender<Vec<u8>>,
     object_admission: &crate::service::transfer_limits::ObjectAdmissionState,
+    collecting: &mut dyn FnMut(Vec<crate::store::closure::ClosurePath>) -> io::Result<()>,
 ) -> io::Result<BuildResult> {
     let build = execution.build();
     let roots = build.input_sources().to_vec();
@@ -386,6 +433,15 @@ fn execute_remote_build(
         .remote
         .as_mut()
         .expect("connected worker");
+    if inputs.iter().any(|path| {
+        execution
+            .store_local_inputs()
+            .contains(path.store_path.as_bytes())
+    }) {
+        return Err(io::Error::other(
+            "speculative input is unavailable on the producing store",
+        ));
+    }
     tracing::debug!(
         event = "backend.static_ssh.inputs.selected",
         closure_path_count = closure_paths.len(),
@@ -547,6 +603,14 @@ fn execute_remote_build(
         ));
     }
 
+    let worker_closure = remote_output_closure(
+        remote,
+        &expected_outputs
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    collecting(worker_closure)?;
     let _permit = object_admission.admit_inbound()?;
     let mut remote_outputs = Vec::with_capacity(expected_outputs.len());
     for (_, path) in &expected_outputs {
@@ -651,6 +715,63 @@ fn select_remote_inputs(
         });
     }
     Ok(inputs)
+}
+
+fn remote_output_closure(
+    remote: &mut WorkerClient<WorkerStream>,
+    roots: &[Vec<u8>],
+) -> io::Result<Vec<crate::store::closure::ClosurePath>> {
+    let mut pending = roots
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut paths = std::collections::BTreeMap::new();
+    let mut bytes = 0_usize;
+    while let Some(path) = pending.pop_first() {
+        if paths.contains_key(&path) {
+            continue;
+        }
+        bytes = bytes
+            .checked_add(path.len())
+            .filter(|bytes| *bytes <= 1024 * 1024)
+            .ok_or_else(|| io::Error::other("remote output closure exceeds byte limit"))?;
+        if paths.len() >= nix_worker_protocol::MAXIMUM_BUILD_DERIVATION_INPUT_SOURCES {
+            return Err(io::Error::other("remote output closure exceeds path limit"));
+        }
+        let info = remote
+            .query_path_info(&path)?
+            .ok_or_else(|| io::Error::other("remote output closure path is unavailable"))?;
+        pending.extend(
+            info.references()
+                .iter()
+                .filter(|reference| !paths.contains_key(*reference))
+                .cloned(),
+        );
+        paths.insert(
+            path.clone(),
+            crate::store::closure::ClosurePath {
+                store_path: String::from_utf8(path).map_err(io::Error::other)?,
+                nar_hash: info.nar_hash_hex().to_owned(),
+                nar_size: info.nar_size(),
+                references: info
+                    .references()
+                    .iter()
+                    .map(|path| String::from_utf8(path.clone()).map_err(io::Error::other))
+                    .collect::<io::Result<_>>()?,
+                deriver: info
+                    .deriver()
+                    .map(|path| String::from_utf8(path.to_vec()).map_err(io::Error::other))
+                    .transpose()?,
+                content_address: info
+                    .content_address()
+                    .map(|value| String::from_utf8(value.to_vec()).map_err(io::Error::other))
+                    .transpose()?,
+            },
+        );
+    }
+    let paths = paths.into_values().collect::<Vec<_>>();
+    crate::store::closure::validate_input_closure(roots, &paths, false)?;
+    Ok(paths)
 }
 
 fn select_missing_inputs(
