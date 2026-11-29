@@ -310,7 +310,7 @@ Delivery is at least once: a crash between upload and acknowledgement can repeat
 
 When multiple gateways share a cache, configure `narinfo-cache-negative-ttl = 0` (or a short value) on each gateway's Nix daemon. A cached miss can otherwise hide another gateway's cache publication until its negative cache entry expires.
 
-Configure hooks only through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol.
+Configure hooks only through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol. The [direct-store example](../examples/direct-store/README.md) includes a JSON-consuming publication script, client copy-back signing requirements, and graph admission log interpretation. Gateway signing keys belong in protected files outside the Nix store; configure `secret-key-files` on the gateway Nix daemon and `trusted-public-keys` on clients, not in Telchar TOML.
 
 ## Read-only operator CLI
 

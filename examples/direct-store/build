@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+copy_back=false
+if [[ ${1-} == --copy-back ]]; then
+    copy_back=true
+    shift
+fi
+if [[ $# -lt 2 || $1 != ssh-ng://* ]]; then
+    printf 'Usage: %s [--copy-back] ssh-ng://USER@HOST INSTALLABLE...\n' "$0" >&2
+    exit 2
+fi
+store=$1
+shift
+
+outputs=$(nix build --eval-store auto --store "$store" --no-link --print-out-paths "$@")
+if [[ $copy_back == true && -n $outputs ]]; then
+    mapfile -t paths <<< "$outputs"
+    nix copy --from "$store" -- "${paths[@]}"
+fi
+if [[ -n $outputs ]]; then
+    printf '%s\n' "$outputs"
+fi

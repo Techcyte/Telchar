@@ -19,6 +19,8 @@ Telchar daemon
 
 Nix evaluates expressions and submits build operations. Telchar does not evaluate flakes or act as a CI scheduler. Direct-store requests can require a bounded dependency graph; ordinary remote-builder requests arrive as individual builds.
 
+The [direct-store example](../examples/direct-store/README.md) keeps evaluation on the client and outputs in the gateway store. Copy-back is a separate Nix trust boundary: clients need trusted output signatures or explicit local trusted-user authority. Optional cache-hook publication is asynchronous and is not a prerequisite for build success.
+
 Telchar owns requester identity, quotas, fair queues, coalescing, backend execution, transfers, output validation, durable results, recovery, and bounded live logs. OpenSSH authenticates connections; PostgreSQL stores coordination state; Nix stores hold content. Infrastructure placement and autoscaling remain external.
 
 ## Process model

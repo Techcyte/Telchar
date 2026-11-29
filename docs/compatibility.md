@@ -85,6 +85,11 @@ fixed-output derivations are supported. The `nixos-direct-store-dependencies` co
 separate x86 gateway/builder stores and ARM platform labels with x86 executables;
 it qualifies routing, not native ARM execution.
 
+The [direct-store example](../examples/direct-store/README.md) uses client-side
+evaluation and optional signature-enforced copy-back. Its dedicated
+`nixos-direct-store-example` VM contract exercises the actual wrapper with
+independent stores; it does not qualify additional client versions or platforms.
+
 ## Gateway Nix daemon
 
 The Rust store client advertises protocol 1.38. It requires major version 1, daemon protocol 1.35 or later, and Telchar's bounded operations and trust result. The implemented window is 1.35–1.38: scripted fixtures cover 1.35, 1.37, and 1.38; real-daemon tests use pinned nixpkgs. Older daemons, another major version, malformed negotiation, or unsupported semantics fail closed.
