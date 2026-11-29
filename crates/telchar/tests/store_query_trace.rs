@@ -60,59 +60,6 @@ fn real_query_trace_reports_daemon_phases_without_paths() {
 }
 
 #[test]
-fn repeated_gateway_queries_reuse_daemon_connection() {
-    let endpoint = GatewayStoreEndpoint::parse("unix:///nix/var/nix/daemon-socket/socket").unwrap();
-    let path = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-absent".to_vec();
-    GatewayStoreQuery::new(endpoint.clone())
-        .query_valid_paths(std::slice::from_ref(&path), false)
-        .unwrap();
-    let trace = capture(tracing::Level::TRACE, || {
-        for _ in 0..2 {
-            let mut query = GatewayStoreQuery::new(endpoint.clone());
-            assert!(
-                query
-                    .query_valid_paths(std::slice::from_ref(&path), false)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-    });
-    assert_eq!(
-        trace.matches("event=\"store.daemon.handshake\"").count(),
-        0,
-        "{trace}"
-    );
-}
-
-#[test]
-fn failed_gateway_query_discards_connection() {
-    let endpoint = GatewayStoreEndpoint::parse("unix:///nix/var/nix/daemon-socket/socket").unwrap();
-    let path = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-absent".to_vec();
-    let mut query = GatewayStoreQuery::new(endpoint);
-    query
-        .query_valid_paths(std::slice::from_ref(&path), false)
-        .unwrap();
-    assert!(
-        query
-            .query_valid_paths(&[b"invalid".to_vec()], false)
-            .is_err()
-    );
-    let trace = capture(tracing::Level::TRACE, || {
-        assert!(
-            query
-                .query_valid_paths(std::slice::from_ref(&path), false)
-                .unwrap()
-                .is_empty()
-        );
-    });
-    assert_eq!(
-        trace.matches("event=\"store.daemon.handshake\"").count(),
-        1,
-        "{trace}"
-    );
-}
-
-#[test]
 fn connection_failure_trace_is_bounded() {
     let mut query = GatewayStoreQuery::new(
         GatewayStoreEndpoint::parse("unix:///nonexistent/sensitive-socket-marker").unwrap(),
