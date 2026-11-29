@@ -56,6 +56,7 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub requested_system: &'a [u8],
     /// Only single-node requests record a request-level execution error here.
     pub request_started: Option<std::time::Instant>,
+    pub preparation: Option<crate::shared_build::scheduler::ReadyNodePreparation<'a>>,
 }
 
 pub(super) enum NodeOutcome {
@@ -90,6 +91,14 @@ impl NodeSessionFatal {
 impl From<io::Error> for NodeSessionFatal {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+fn check_cancelled(cancelled: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<()> {
+    if cancelled()? {
+        Err(io::Error::new(io::ErrorKind::ConnectionAborted, "build cancelled"))
+    } else {
+        Ok(())
     }
 }
 
@@ -129,6 +138,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         build_mode,
         requested_system,
         request_started,
+        mut preparation,
     } = context;
     let cached_build = crate::persistence::read_shared_build(
         database,
@@ -552,6 +562,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 }
             };
             if durable_claim.ownership == crate::persistence::SharedBuildOwnership::Joined {
+                drop(preparation.take());
                 match durable_claim.build.state {
                     crate::persistence::SharedBuildState::Succeeded => {
                         crate::service::metrics::shared_build_reused_result();
@@ -657,9 +668,13 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                     io::Error::other(shared_build_error_message(&error))
                 })
                 .and_then(|_| {
+                    drop(preparation.take());
                     shared_build_scheduler.capacity_changed();
                     crate::service::activity::run("queue", || {
-                        shared_build_scheduler.wait_for_admission(derivation_path)
+                        shared_build_scheduler.wait_for_admission_with_cancellation(
+                            derivation_path,
+                            node_io.cancelled,
+                        )
                     })
                     .map_err(|error| {
                         tracing::warn!(
@@ -688,6 +703,14 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                     let _ = leader.complete(Err(
                         crate::shared_build::SharedBuildTerminalFailure::Internal,
                     ));
+                    release_attached_request_leases(
+                        store_retention, database, session_id, &request_id,
+                    ).map_err(|error| NodeSessionFatal::reject(
+                        "request-lease-release", release_error_message(&error),
+                    ))?;
+                    if error.kind() == io::ErrorKind::ConnectionAborted {
+                        return Err(NodeSessionFatal::Detached);
+                    }
                     return Err(NodeSessionFatal::reject(
                         "shared-build-scheduling",
                         "shared build scheduling failed",
@@ -703,12 +726,14 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 );
                 let substitution_started = std::time::Instant::now();
                 let result = match crate::service::activity::run("substitute", || {
+                    check_cancelled(node_io.cancelled)?;
                     Ok(substitute_build_outputs(
                         store_substitution,
                         admitted.expected_outputs(),
                     ))
-                })? {
-                    Some(result) => {
+                }) {
+                    Err(error) => Err(error),
+                    Ok(Some(result)) => {
                         crate::service::metrics::cache_substitution_finished(
                             substitution_started.elapsed(),
                             "hit",
@@ -720,7 +745,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                         );
                         Ok(result)
                     }
-                    None => {
+                    Ok(None) => {
                         crate::service::metrics::cache_substitution_finished(
                             substitution_started.elapsed(),
                             "miss",
@@ -730,6 +755,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                         // return would leave the shared build unfinished, and later
                         // requests for the derivation would wait on it until they time out.
                         (|| -> io::Result<_> {
+                            check_cancelled(node_io.cancelled)?;
                             execution.set_producers(crate::persistence::read_output_producers(
                                 database,
                                 execution.input_closure().ok_or_else(|| {
@@ -741,6 +767,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                 .ok_or_else(|| {
                                     io::Error::other("backend capacity reservation is unavailable")
                                 })?;
+                            check_cancelled(node_io.cancelled)?;
                             let selected_target = permit.target().clone();
                             execution.set_target_name(selected_target.name())?;
                             let backend_execution_id = build_executor
@@ -767,6 +794,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                 "shared build assigned available backend capacity"
                             );
                             crate::service::activity::run("execute", || {
+                                check_cancelled(node_io.cancelled)?;
                                 build_executor.execute_reserved(
                                     &execution,
                                     permit,
@@ -851,6 +879,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             }
         }
         crate::shared_build::SharedBuildAccess::Follower(follower) => (|| {
+            drop(preparation.take());
             if let Ok(Some(attempt)) =
                 crate::persistence::read_shared_build_attempt(database, derivation_path)
             {
@@ -1358,6 +1387,15 @@ mod tests {
         unavailable: bool,
         detached: bool,
     ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
+        run_node_with_cancellation(available_bytes, unavailable, detached, usize::MAX)
+    }
+
+    fn run_node_with_cancellation(
+        available_bytes: u64,
+        unavailable: bool,
+        detached: bool,
+        cancel_at: usize,
+    ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
         let fixture = telchar_test_support::postgres::PostgresFixture::start();
         crate::persistence::migrate(fixture.url()).unwrap();
         let database = crate::persistence::Database::connect(fixture.url()).unwrap();
@@ -1389,6 +1427,10 @@ mod tests {
             })
             .unwrap();
         let registry = crate::shared_build::SharedBuildRegistry::new();
+        let preparation = scheduler.stage_ready_nodes(&[
+            std::str::from_utf8(request.derivation_path()).unwrap(),
+        ]).unwrap().pop();
+        let mut cancellation_checks = 0;
         let mut logs = Vec::new();
         let outcome = execute_admitted_node(
             NodeContext {
@@ -1414,6 +1456,7 @@ mod tests {
                 build_mode: 0,
                 requested_system: b"x86_64-linux",
                 request_started: None,
+                preparation,
             },
             &mut request,
             NodeIo {
@@ -1424,7 +1467,10 @@ mod tests {
                     };
                     Ok(())
                 },
-                cancelled: &mut || Ok(false),
+                cancelled: &mut || {
+                    cancellation_checks += 1;
+                    Ok(cancellation_checks >= cancel_at)
+                },
                 detached: &|| detached,
             },
         );
@@ -1454,6 +1500,18 @@ mod tests {
             );
         }
         (outcome, backend.calls, logs, requests, attached)
+    }
+
+    #[test]
+    fn execute_admitted_node_cancellation_cleans_up_before_substitution_or_dispatch() {
+        // Queue wait, substitution, before/after permit reservation, and dispatch.
+        for cancel_at in 1..=5 {
+            let (outcome, calls, logs, requests, attached) =
+                run_node_with_cancellation(2, false, false, cancel_at);
+            assert!(matches!(outcome, NodeOutcome::SessionFatal(NodeSessionFatal::Detached)));
+            assert_eq!((calls, requests, attached), (0, 1, 0), "checkpoint {cancel_at}");
+            assert!(logs.is_empty());
+        }
     }
 
     #[test]
