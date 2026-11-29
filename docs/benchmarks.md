@@ -96,6 +96,52 @@ evidence, not a fresh timing sample; use a fresh fixture namespace/source varian
 when collecting independent runs. Workload pin variations belong only to fixtures,
 not product version authorities.
 
+### Repeatable improvement comparisons
+
+Use the runner from each checkout being measured (Linux x86-64 with KVM, Nix,
+Python 3 and Jujutsu). Evidence directories must be outside the repository and
+must not already exist:
+
+```sh
+python3 scripts/benchmark.py run --label baseline --samples 3 \
+  --output "$HOME/.local/state/telchar-benchmarks/baseline"
+# Check out the improvement, then run the same command with a distinct label/path.
+python3 scripts/benchmark.py run --label candidate --samples 3 \
+  --output "$HOME/.local/state/telchar-benchmarks/candidate"
+python3 scripts/benchmark.py compare \
+  "$HOME/.local/state/telchar-benchmarks/baseline" \
+  "$HOME/.local/state/telchar-benchmarks/candidate"
+```
+
+The default matrix runs remote-builder slots 2/8 and direct-store graph
+concurrency 2/8/16, with executor capacity two. `--suite contract` instead runs
+all four modes with single, overlapping and gated-witness scenarios. The runner
+uses a unique test-derivation attribute per sample to force fresh VM execution,
+including when source is unchanged; it never treats a cached timing result as a
+fresh sample. Every outer build disables remote builders explicitly. Five VMs
+use 2 GiB RAM each; the two-slot remote-builder cell can take several minutes.
+Run competing revisions sequentially and avoid other host activity when possible.
+
+Each run retains source commit, working-copy patch, lockfile, host details, raw
+JSON, driver log, packet captures and client/cache diagnostics. Summary reports
+per-cell median/min/max largest-client duration, median SSH/cache frame bytes and
+sample count. Largest-client duration is **not synchronized pair makespan**;
+gated witnesses include gate delays. Comparison rejects mismatched cells/workload
+sizes and reports median timing changes, not confidence intervals. Keep workload,
+Nix pin, machine resources and host conditions comparable; cell equality alone
+does not prove equivalent environments.
+
+For a single cached correctness contract without the runner:
+
+```sh
+nix build -L --no-link --builders '' \
+  .#checks.x86_64-linux.nixos-daemon-benchmark-matrix
+```
+
+No pooling implementation is required: run against whatever product revision is
+checked out. Query-reuse prototype below remains only historical experimental
+evidence. Runner/report behavioral tests: `python3 scripts/test-benchmark.py`.
+
 ## Results
 
 Run 09 completed all 12 scenarios on 2026-11-29, source `ad062a88`

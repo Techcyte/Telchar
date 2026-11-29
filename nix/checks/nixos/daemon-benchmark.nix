@@ -2,6 +2,7 @@
 {
   pkgs,
   telchar,
+  matrix ? false,
   ...
 }:
 let
@@ -25,7 +26,7 @@ let
   );
 in
 harness.mkStaticSshBuildTest {
-  name = "telchar-daemon-benchmark";
+  name = "telchar-daemon-benchmark${pkgs.lib.optionalString matrix "-matrix"}";
   backendCapacity = 2;
   gatewayConfig.environment.etc."telchar/telchar.toml".text = pkgs.lib.mkForce ''
     [[backends.ssh]]
@@ -78,7 +79,9 @@ harness.mkStaticSshBuildTest {
     benchmark.run_benchmark(
         [stock_client, second_client], gateway, builder, cache,
         "${../../../scripts/daemon-benchmark-workload.nix}", "${pkgs.runtimeShell}",
-        "${pkgs.stdenv.hostPlatform.system}", driver.out_dir, "${revision}",
+        "${pkgs.stdenv.hostPlatform.system}", driver.out_dir, "${revision}", matrix=${
+          if matrix then "True" else "False"
+        },
     )
   '';
 }
