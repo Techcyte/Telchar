@@ -117,7 +117,8 @@ jobs:
           NIXPKGS_ALLOW_UNFREE: "1"
         run: |
           nix develop -c cargo fmt --all -- --check
-          nix flake check --impure --no-build
+          python3 scripts/test-check-flake.py -v
+          python3 scripts/check-flake.py
 
       - name: Check VM acceleration
         if: github.event_name != 'pull_request'
@@ -190,7 +191,9 @@ jobs:
           gc-max-store-size-linux: 3G
 
       - name: Evaluate flake checks
-        run: nix flake check --impure --no-build
+        run: |
+          python3 scripts/test-check-flake.py -v
+          python3 scripts/check-flake.py
 
       - name: Build Telchar
         run: nix build --impure --out-link "$RUNNER_TEMP/telchar" .#telchar

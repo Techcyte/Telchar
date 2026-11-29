@@ -20,6 +20,7 @@ fn completes_only_after_every_exact_output_is_received_and_accepted() {
 
     session
         .declare(PathManifestEntry {
+            signatures: Vec::new(),
             path: first.clone(),
             nar_hash: HASH.to_owned(),
             nar_size: 10,
@@ -49,6 +50,7 @@ fn completes_only_after_every_exact_output_is_received_and_accepted() {
 
     session
         .declare(PathManifestEntry {
+            signatures: Vec::new(),
             path: second.clone(),
             nar_hash: HASH.to_owned(),
             nar_size: 20,
@@ -89,6 +91,7 @@ fn accepts_bounded_output_references_independent_of_output_count() {
 
     session
         .declare(PathManifestEntry {
+            signatures: Vec::new(),
             path: expected,
             nar_hash: HASH.to_owned(),
             nar_size: 10,
@@ -100,6 +103,31 @@ fn accepts_bounded_output_references_independent_of_output_count() {
 }
 
 #[test]
+fn rejects_unbounded_output_signatures() {
+    let path = output("signed");
+    for signatures in [
+        vec!["signature".to_owned(); 257],
+        vec!["s".repeat(4097)],
+        vec!["signer:bad\0signature".to_owned()],
+    ] {
+        let mut session =
+            OutputTransferSession::new(vec![path.clone()], 3, 1024, 1024, 256).unwrap();
+        let error = session
+            .declare(PathManifestEntry {
+                signatures,
+                path: path.clone(),
+                nar_hash: HASH.to_owned(),
+                nar_size: 10,
+                references: vec![],
+                deriver: None,
+                content_address: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Nomad transfer signatures exceed limit");
+    }
+}
+
+#[test]
 fn rejects_foreign_duplicate_oversized_and_out_of_order_outputs() {
     let expected = output("expected");
     let mut session =
@@ -107,6 +135,7 @@ fn rejects_foreign_duplicate_oversized_and_out_of_order_outputs() {
     assert!(
         session
             .declare(PathManifestEntry {
+                signatures: Vec::new(),
                 path: output("foreign"),
                 nar_hash: HASH.to_owned(),
                 nar_size: 1,
@@ -120,6 +149,7 @@ fn rejects_foreign_duplicate_oversized_and_out_of_order_outputs() {
     assert!(
         session
             .declare(PathManifestEntry {
+                signatures: Vec::new(),
                 path: expected.clone(),
                 nar_hash: HASH.to_owned(),
                 nar_size: 17,
@@ -132,6 +162,7 @@ fn rejects_foreign_duplicate_oversized_and_out_of_order_outputs() {
 
     session
         .declare(PathManifestEntry {
+            signatures: Vec::new(),
             path: expected.clone(),
             nar_hash: HASH.to_owned(),
             nar_size: 16,
@@ -143,6 +174,7 @@ fn rejects_foreign_duplicate_oversized_and_out_of_order_outputs() {
     assert!(
         session
             .declare(PathManifestEntry {
+                signatures: Vec::new(),
                 path: expected.clone(),
                 nar_hash: HASH.to_owned(),
                 nar_size: 16,

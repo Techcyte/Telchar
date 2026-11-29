@@ -58,6 +58,11 @@ fn registered_path_info() -> RegisteredPathInfo {
         references: declared.references,
         deriver: declared.deriver,
         content_address: declared.content_address,
+        signatures: declared
+            .signatures
+            .into_iter()
+            .map(String::into_bytes)
+            .collect(),
     }
 }
 

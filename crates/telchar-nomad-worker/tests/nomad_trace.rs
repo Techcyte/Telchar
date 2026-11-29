@@ -24,20 +24,25 @@ const TEST: &str = "rendered_environment_connects_real_worker_and_callback";
 
 #[test]
 fn rendered_environment_connects_real_worker_and_callback() {
-    connected_callback(None);
+    connected_callback(None, "zstd");
 }
 
 #[test]
 fn admitted_predecessor_output_cannot_complete_successor() {
-    connected_callback(Some(false));
+    connected_callback(Some(false), "zstd");
 }
 
 #[test]
 fn admitted_predecessor_failure_cannot_fail_successor() {
-    connected_callback(Some(true));
+    connected_callback(Some(true), "zstd");
 }
 
-fn connected_callback(failed_build: Option<bool>) {
+#[test]
+fn rendered_environment_connects_uncompressed_real_worker_and_callback() {
+    connected_callback(None, "none");
+}
+
+fn connected_callback(failed_build: Option<bool>, compression: &str) {
     let stale = failed_build.is_some();
     if std::env::var_os("TELCHAR_WORKER_TEST_STORE_URI").is_none() {
         let database = telchar_test_support::postgres::PostgresFixture::start();
@@ -61,6 +66,7 @@ fn connected_callback(failed_build: Option<bool>) {
                     Some(false) => {
                         "admitted_predecessor_output_cannot_complete_successor"
                     }
+                    None if compression == "none" => "rendered_environment_connects_uncompressed_real_worker_and_callback",
                     None => TEST,
                 },
                 "--nocapture",
@@ -194,6 +200,7 @@ job_name_scope = "trace-test"
 poll_interval_seconds = 1
 runtime_limit_seconds = 60
 transfer_endpoint = "ws://{callback_address}/callback"
+transfer_compression = "{compression}"
 
 [backends.nomad.trace-test.driver_config]
 command = "/bin/true"

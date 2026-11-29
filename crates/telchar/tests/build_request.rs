@@ -259,6 +259,7 @@ fn loads_registered_derivation_through_store_export() {
             references: Vec::new(),
             deriver: None,
             content_address: None,
+            signatures: Vec::new(),
         },
         nar,
     };
@@ -333,6 +334,7 @@ fn loads_selected_input_derivation_outputs() {
                 .get(path)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing fixture path"))?;
             Ok(RegisteredPathInfo {
+                signatures: Vec::new(),
                 path: path.to_path_buf(),
                 nar_hash: sha2::Sha256::digest(nar).into(),
                 nar_size: nar.len() as u64,
@@ -477,6 +479,7 @@ fn classifies_missing_dependency_without_backend_payload() {
                 io::Error::new(io::ErrorKind::NotFound, "sensitive fixture payload")
             })?;
             Ok(RegisteredPathInfo {
+                signatures: Vec::new(),
                 path: path.to_path_buf(),
                 nar_hash: sha2::Sha256::digest(nar).into(),
                 nar_size: nar.len() as u64,

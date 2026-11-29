@@ -16,6 +16,10 @@ use telchar::nomad::protocol::{
     OutputReceipt, PathManifestEntry, PathSet, ProtocolLimits, ProtocolSession, decode_metadata,
     encode_metadata, read_frame, write_frame,
 };
+use telchar::nomad::transfer_codec::{
+    CAPABILITY, CAPABILITY_HEADER, NarDecoder, NarEncoder, TransferCompression, decode_offer,
+    encode_offer, maximum_encoded_chunk,
+};
 use telchar::store::daemon::{GatewayStoreConnection, GatewayStoreEndpoint};
 use tungstenite::client::IntoClientRequest;
 use url::Url;
@@ -45,6 +49,7 @@ type WorkerSocket =
 
 pub struct WorkerSession {
     socket: WorkerSocket,
+    compression: TransferCompression,
     manifest: InputManifest,
     protocol: ProtocolSession,
     inputs: InputTransferSession,
@@ -262,6 +267,14 @@ impl WorkerSession {
         for (index, (_, path, info)) in outputs.into_iter().enumerate() {
             self.ensure_connection_active()?;
             let metadata = PathManifestEntry {
+                signatures: info
+                    .signatures()
+                    .iter()
+                    .map(|signature| {
+                        String::from_utf8(signature.clone())
+                            .map_err(|_| invalid("worker output signature is invalid"))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?,
                 path: String::from_utf8(path.clone())
                     .map_err(|_| invalid("worker build output path is invalid"))?,
                 nar_hash: info.nar_hash_hex().to_owned(),
@@ -296,7 +309,8 @@ impl WorkerSession {
                 &mut self.protocol,
                 metadata.clone(),
                 self.transfer_chunk_bytes,
-            );
+                self.compression,
+            )?;
             store
                 .nar_from_path(&path, metadata.nar_size, &mut sink)
                 .map_err(|_| io::Error::other("worker output export failed"))?;
@@ -381,6 +395,7 @@ impl WorkerSession {
                 &mut self.inputs,
                 entry,
             );
+            source.decoder = NarDecoder::new(self.compression, self.transfer_chunk_bytes)?;
             if let Err(error) = store.add_to_store_nar(&info, &mut source, false, true) {
                 tracing::error!(event = "worker.input.failed", index, reader_stage = ?source.failure_stage());
                 return Err(io::Error::other(format!(
@@ -468,6 +483,7 @@ struct OutputNarWriter<'a> {
     offset: u64,
     buffered: Vec<u8>,
     chunk_bytes: usize,
+    encoder: NarEncoder,
 }
 
 impl<'a> OutputNarWriter<'a> {
@@ -476,15 +492,17 @@ impl<'a> OutputNarWriter<'a> {
         protocol: &'a mut ProtocolSession,
         metadata: PathManifestEntry,
         chunk_bytes: usize,
-    ) -> Self {
-        Self {
+        compression: TransferCompression,
+    ) -> io::Result<Self> {
+        Ok(Self {
             socket,
             protocol,
             metadata,
             offset: 0,
             buffered: Vec::with_capacity(chunk_bytes),
             chunk_bytes,
-        }
+            encoder: NarEncoder::new(compression)?,
+        })
     }
 
     fn send_chunk(&mut self, final_chunk: bool) -> io::Result<()> {
@@ -506,18 +524,25 @@ impl<'a> OutputNarWriter<'a> {
         );
         self.protocol
             .accept(Direction::WorkerToGateway, FrameKind::OutputNar)?;
+        let raw_length = frame.payload().len();
+        let frame = self
+            .encoder
+            .encode(frame, MAXIMUM_MANIFEST_METADATA_BYTES)?;
         let mut body = Vec::new();
         write_frame(
             &mut body,
             &frame,
-            ProtocolLimits::new(MAXIMUM_MANIFEST_METADATA_BYTES, self.chunk_bytes),
+            ProtocolLimits::new(
+                MAXIMUM_MANIFEST_METADATA_BYTES,
+                maximum_encoded_chunk(self.chunk_bytes),
+            ),
         )?;
         self.socket
             .send(tungstenite::Message::Binary(body.into()))
             .map_err(|_| io::Error::other("worker output NAR send failed"))?;
         self.offset = self
             .offset
-            .checked_add(frame.payload().len() as u64)
+            .checked_add(raw_length as u64)
             .ok_or_else(|| invalid("worker output NAR offset overflow"))?;
         self.buffered = Vec::with_capacity(self.chunk_bytes);
         Ok(())
@@ -565,6 +590,7 @@ pub struct WorkerConfig {
     maximum_connection_lifetime: std::time::Duration,
     maximum_diagnostic_bytes: usize,
     authentication: Authentication,
+    transfer_compression: TransferCompression,
     trace_context: telchar_telemetry::TraceContext,
 }
 
@@ -710,7 +736,16 @@ impl WorkerConfig {
             _ => return Err(invalid("worker transfer authentication mode is invalid")),
         };
 
+        let transfer_compression = match lookup("TELCHAR_TRANSFER_COMPRESSION")
+            .as_deref()
+            .unwrap_or("zstd")
+        {
+            "zstd" => TransferCompression::Zstd,
+            "none" => TransferCompression::None,
+            _ => return Err(invalid("worker transfer compression is invalid")),
+        };
         Ok(Self {
+            transfer_compression,
             endpoint,
             store_uri,
             transfer_chunk_bytes,
@@ -779,6 +814,12 @@ impl WorkerConfig {
 }
 
 pub fn connect(config: &WorkerConfig) -> io::Result<WorkerSocket> {
+    connect_negotiated(config).map(|(socket, _)| socket)
+}
+
+fn connect_negotiated(
+    config: &WorkerConfig,
+) -> io::Result<(WorkerSocket, Option<TransferCompression>)> {
     let deadline = std::time::Instant::now()
         .checked_add(config.setup_timeout())
         .ok_or_else(|| invalid("worker setup timeout is invalid"))?;
@@ -805,17 +846,10 @@ pub fn connect(config: &WorkerConfig) -> io::Result<WorkerSocket> {
     }
 }
 
-fn connect_once(config: &WorkerConfig, deadline: Instant) -> io::Result<WorkerSocket> {
-    let metadata = encode_metadata(
-        config.authentication(),
-        MAXIMUM_AUTHENTICATION_METADATA_BYTES,
-    )?;
-    let mut body = Vec::with_capacity(metadata.len() + 16);
-    write_frame(
-        &mut body,
-        &Frame::new(FrameKind::Authenticate, metadata, Vec::new()),
-        ProtocolLimits::new(MAXIMUM_AUTHENTICATION_METADATA_BYTES, 0),
-    )?;
+fn connect_once(
+    config: &WorkerConfig,
+    deadline: Instant,
+) -> io::Result<(WorkerSocket, Option<TransferCompression>)> {
     let mut request = config
         .endpoint()
         .as_str()
@@ -859,6 +893,25 @@ fn connect_once(config: &WorkerConfig, deadline: Instant) -> io::Result<WorkerSo
     {
         return Err(io::Error::other("worker callback protocol was rejected"));
     }
+    if response.headers().get_all(CAPABILITY_HEADER).iter().count() > 1 {
+        return Err(invalid("worker callback capability is ambiguous"));
+    }
+    let offered = match response.headers().get(CAPABILITY_HEADER) {
+        None => None,
+        Some(value) if value == CAPABILITY => Some(config.transfer_compression),
+        Some(_) => return Err(invalid("worker callback capability is invalid")),
+    };
+    let metadata = encode_offer(
+        config.authentication(),
+        offered,
+        MAXIMUM_AUTHENTICATION_METADATA_BYTES,
+    )?;
+    let mut body = Vec::new();
+    write_frame(
+        &mut body,
+        &Frame::new(FrameKind::Authenticate, metadata, Vec::new()),
+        ProtocolLimits::new(MAXIMUM_AUTHENTICATION_METADATA_BYTES, 0),
+    )?;
     socket
         .send(tungstenite::Message::Binary(body.into()))
         .map_err(|_| io::Error::other("worker callback authentication failed"))?;
@@ -866,7 +919,7 @@ fn connect_once(config: &WorkerConfig, deadline: Instant) -> io::Result<WorkerSo
     set_socket_timeouts(&mut socket, config.transfer_idle_timeout())?;
     drop(monitor);
     callback_connection::remaining(deadline)?;
-    Ok(socket)
+    Ok((socket, offered))
 }
 
 fn set_socket_timeouts(socket: &mut WorkerSocket, timeout: std::time::Duration) -> io::Result<()> {
@@ -954,9 +1007,11 @@ fn read_transfer_frame(
 }
 
 pub fn receive_manifest(config: &WorkerConfig) -> io::Result<WorkerSession> {
-    let socket = connect(config).map_err(|error| startup_error("connect", error))?;
-    let mut session = receive_authenticated_manifest(
+    let (socket, offered) =
+        connect_negotiated(config).map_err(|error| startup_error("connect", error))?;
+    let mut session = receive_negotiated_manifest(
         socket,
+        offered,
         config.maximum_manifest_bytes(),
         config.transfer_chunk_bytes(),
         config.maximum_connection_lifetime(),
@@ -969,7 +1024,23 @@ pub fn receive_manifest(config: &WorkerConfig) -> io::Result<WorkerSession> {
 
 /// Receives the admitted build after the caller authenticates the execution connection.
 pub fn receive_authenticated_manifest(
+    socket: WorkerSocket,
+    maximum_manifest_bytes: usize,
+    transfer_chunk_bytes: usize,
+    maximum_connection_lifetime: std::time::Duration,
+) -> io::Result<WorkerSession> {
+    receive_negotiated_manifest(
+        socket,
+        None,
+        maximum_manifest_bytes,
+        transfer_chunk_bytes,
+        maximum_connection_lifetime,
+    )
+}
+
+fn receive_negotiated_manifest(
     mut socket: WorkerSocket,
+    offered: Option<TransferCompression>,
     maximum_manifest_bytes: usize,
     transfer_chunk_bytes: usize,
     maximum_connection_lifetime: std::time::Duration,
@@ -999,8 +1070,15 @@ pub fn receive_authenticated_manifest(
             invalid("worker manifest frame is invalid"),
         ));
     }
-    let manifest: InputManifest = decode_metadata(frame.metadata(), maximum_manifest_bytes)
-        .map_err(|error| startup_error("metadata", error))?;
+    let (manifest, selected): (InputManifest, _) =
+        decode_offer(frame.metadata(), maximum_manifest_bytes)
+            .map_err(|error| startup_error("metadata", error))?;
+    let compression = selected.unwrap_or(TransferCompression::None);
+    if (selected.is_some() && offered.is_none())
+        || (compression == TransferCompression::Zstd && offered != Some(TransferCompression::Zstd))
+    {
+        return Err(invalid("gateway selected unoffered compression"));
+    }
     manifest
         .validate(MAXIMUM_MANIFEST_PATHS, MAXIMUM_INPUT_NAR_BYTES)
         .map_err(|error| startup_error("validation", error))?;
@@ -1022,6 +1100,7 @@ pub fn receive_authenticated_manifest(
         .map_err(|error| startup_error("manifest-phase", error))?;
     Ok(WorkerSession {
         socket,
+        compression,
         manifest,
         protocol,
         inputs,
@@ -1053,6 +1132,7 @@ struct InputNarReader<'a> {
     chunk: std::io::Cursor<Vec<u8>>,
     complete: bool,
     failure_stage: Option<InputNarFailureStage>,
+    decoder: NarDecoder,
 }
 
 impl<'a> InputNarReader<'a> {
@@ -1070,6 +1150,8 @@ impl<'a> InputNarReader<'a> {
             chunk: std::io::Cursor::new(Vec::new()),
             complete: false,
             failure_stage: None,
+            decoder: NarDecoder::new(TransferCompression::None, MAXIMUM_NAR_CHUNK_BYTES)
+                .expect("nonzero chunk budget"),
         }
     }
 
@@ -1120,7 +1202,7 @@ impl<'a> InputNarReader<'a> {
             &mut input,
             ProtocolLimits::new(
                 MAXIMUM_MANIFEST_METADATA_BYTES,
-                MAXIMUM_MANIFEST_METADATA_BYTES,
+                maximum_encoded_chunk(MAXIMUM_NAR_CHUNK_BYTES),
             ),
         )
         .map_err(|error| self.fail(InputNarFailureStage::Frame, error))?;
@@ -1130,6 +1212,9 @@ impl<'a> InputNarReader<'a> {
                 invalid("worker input NAR frame is invalid"),
             ));
         }
+        let frame = self
+            .decoder
+            .decode(frame, MAXIMUM_MANIFEST_METADATA_BYTES)?;
         let metadata: NarMetadata =
             decode_metadata(frame.metadata(), MAXIMUM_MANIFEST_METADATA_BYTES)
                 .map_err(|error| self.fail(InputNarFailureStage::Metadata, error))?;
@@ -1318,6 +1403,7 @@ mod tests {
 
     fn entry(path: &str, references: &[&str]) -> PathManifestEntry {
         PathManifestEntry {
+            signatures: Vec::new(),
             path: path.to_owned(),
             nar_hash: "0".repeat(64),
             nar_size: 1,
@@ -1513,6 +1599,112 @@ mod tests {
         assert_eq!(reader.failure_stage(), None);
         reader.finish().expect("NAR finishes");
         server.join().expect("server joins");
+    }
+
+    #[test]
+    fn compressed_output_writer_and_input_reader_roundtrip_or_fail_closed() {
+        use std::io::{Read as _, Write as _};
+        for codec in [TransferCompression::None, TransferCompression::Zstd] {
+            for corrupt in [false, true] {
+                if codec == TransferCompression::None && corrupt {
+                    continue;
+                }
+                let all = vec![42; 8192];
+                let path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-input";
+                let mut manifest = input_reader_manifest(path, all.len() as u64);
+                manifest.paths[0].nar_hash = Sha256::digest(&all)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let entry = manifest.paths[0].clone();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+                let expected = all.clone();
+                let server = thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    let socket = tungstenite::accept(stream).unwrap();
+                    let mut socket = tungstenite::WebSocket::from_raw_socket(
+                        tungstenite::stream::MaybeTlsStream::Plain(socket.into_inner()),
+                        tungstenite::protocol::Role::Server,
+                        None,
+                    );
+                    // Exercise the production output writer, relay its frames into
+                    // the production input reader (the codec is direction-neutral).
+                    let mut protocol = input_reader_protocol();
+                    protocol
+                        .accept(Direction::WorkerToGateway, FrameKind::BuildStarted)
+                        .unwrap();
+                    protocol
+                        .accept(Direction::WorkerToGateway, FrameKind::OutputMetadata)
+                        .unwrap();
+                    let mut writer =
+                        OutputNarWriter::new(&mut socket, &mut protocol, entry, 1024, codec)
+                            .unwrap();
+                    writer.write_all(&expected).unwrap();
+                    writer.finish().unwrap();
+                });
+                let (socket, _) = tungstenite::connect(endpoint).unwrap();
+                let mut relay = socket;
+                let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let relay_endpoint = format!("ws://{}", relay_listener.local_addr().unwrap());
+                let relay_thread = thread::spawn(move || {
+                    let (stream, _) = relay_listener.accept().unwrap();
+                    let mut socket = tungstenite::accept(stream).unwrap();
+                    loop {
+                        let tungstenite::Message::Binary(body) = relay.read().unwrap() else {
+                            panic!("binary NAR");
+                        };
+                        let frame =
+                            read_frame(&mut body.as_ref(), ProtocolLimits::new(65536, 4096))
+                                .unwrap();
+                        let final_chunk =
+                            serde_json::from_slice::<serde_json::Value>(frame.metadata()).unwrap()
+                                ["final_chunk"]
+                                .as_bool()
+                                .unwrap();
+                        let mut payload = frame.payload().to_vec();
+                        if corrupt && final_chunk {
+                            let last = payload.len() - 1;
+                            payload[last] ^= 1;
+                        }
+                        let frame =
+                            Frame::new(FrameKind::InputNar, frame.metadata().to_vec(), payload);
+                        let mut body = Vec::new();
+                        write_frame(&mut body, &frame, ProtocolLimits::new(65536, 4096)).unwrap();
+                        socket
+                            .send(tungstenite::Message::Binary(body.into()))
+                            .unwrap();
+                        if final_chunk {
+                            break;
+                        }
+                    }
+                });
+                let (mut socket, _) = tungstenite::connect(relay_endpoint).unwrap();
+                let mut protocol = input_reader_protocol();
+                let mut inputs = requested_input_session(&manifest);
+                let mut reader = InputNarReader::new(
+                    &mut socket,
+                    &mut protocol,
+                    &mut inputs,
+                    &manifest.paths[0],
+                );
+                reader.decoder = NarDecoder::new(codec, 1024).unwrap();
+                let mut actual = Vec::new();
+                let result = reader
+                    .read_to_end(&mut actual)
+                    .and_then(|_| reader.finish());
+                if corrupt {
+                    assert!(result.is_err());
+                    assert!(inputs.ready_to_build().is_err());
+                } else {
+                    result.unwrap();
+                    assert_eq!(actual, all);
+                    inputs.ready_to_build().unwrap();
+                }
+                relay_thread.join().unwrap();
+                server.join().unwrap();
+            }
+        }
     }
 
     #[test]

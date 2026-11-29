@@ -17,6 +17,9 @@ use crate::store::daemon::{GatewayStoreConnection, GatewayStoreEndpoint};
 
 #[path = "static_ssh/health.rs"]
 mod health;
+mod pool;
+
+pub(crate) use pool::ConnectionPool;
 
 pub use health::{StaticSshHealth, StaticSshHealthCounts, StaticSshHealthState};
 
@@ -167,6 +170,7 @@ pub(super) fn verify_backend(config: &StaticSshBackendConfig, timeout: Duration)
 }
 
 pub struct StaticSshBackend {
+    connections: ConnectionPool,
     config: StaticSshBackendConfig,
     gateway: GatewayStoreEndpoint,
     object_admission: crate::service::transfer_limits::ObjectAdmissionState,
@@ -178,10 +182,21 @@ impl StaticSshBackend {
         gateway: GatewayStoreEndpoint,
         object_admission: crate::service::transfer_limits::ObjectAdmissionState,
     ) -> Self {
+        let connections = ConnectionPool::new(config.maximum_connections());
+        Self::with_connections(config, gateway, object_admission, connections)
+    }
+
+    pub(crate) fn with_connections(
+        config: StaticSshBackendConfig,
+        gateway: GatewayStoreEndpoint,
+        object_admission: crate::service::transfer_limits::ObjectAdmissionState,
+        connections: ConnectionPool,
+    ) -> Self {
         Self {
             config,
             gateway,
             object_admission,
+            connections,
         }
     }
 
@@ -245,47 +260,42 @@ impl StaticSshBackend {
             backend_name = self.config.target().name(),
             "static SSH transport operation started"
         );
-        let mut command = ssh_command(&self.config);
-        let mut child = ChildGuard::new(command.spawn()?);
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("static SSH stdin is unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("static SSH stdout is unavailable"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("static SSH stderr is unavailable"))?;
+        let deadline = Instant::now() + execution.timeout();
+        let mut lease = self.connections.acquire(deadline, cancelled)?;
+        let active = std::sync::Mutex::new(pool::ActiveConnection::default());
         let (log_sender, log_receiver) =
             std::sync::mpsc::sync_channel(MAXIMUM_QUEUED_BUILD_LOG_CHUNKS);
-        let (error_sender, error_receiver) = std::sync::mpsc::channel();
-        let stderr_reader = spawn_log_reader(stderr, log_sender.clone(), error_sender);
         let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
         let gateway = self.gateway.clone();
         let object_admission = self.object_admission.clone();
 
-        let deadline = Instant::now() + execution.timeout();
-
         let result = std::thread::scope(|scope| {
-            let worker = scope.spawn(move || {
-                let result = execute_remote_build(
-                    WorkerStream { stdin, stdout },
-                    &gateway,
-                    execution,
-                    &log_sender,
-                    &object_admission,
-                );
+            let worker = scope.spawn(|| {
+                let result = (|| {
+                    pool::Connection::prepare(&mut lease, &self.config, &active)?;
+                    execute_remote_build(
+                        lease
+                            .connection
+                            .as_mut()
+                            .expect("prepared connection")
+                            .remote
+                            .as_mut()
+                            .expect("connected worker"),
+                        &gateway,
+                        execution,
+                        &log_sender,
+                        &object_admission,
+                    )
+                })();
                 let _ = result_sender.send(result);
             });
             let result = (|| {
                 loop {
                     let logs_pending = forward_logs(&log_receiver, logs)?;
-                    if let Ok(error) = error_receiver.try_recv() {
-                        return Err(error);
-                    }
+                    active
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .forward_diagnostic(logs)?;
                     if let Ok(result) = result_receiver.try_recv() {
                         forward_logs(&log_receiver, logs)?;
                         return result;
@@ -304,16 +314,21 @@ impl StaticSshBackend {
                     }
                 }
             })();
-            child.kill_and_reap();
+            if result.is_err() {
+                active.lock().unwrap_or_else(|p| p.into_inner()).stop();
+            }
             drop(log_receiver);
             worker
                 .join()
                 .map_err(|_| io::Error::other("static SSH worker failed"))?;
             result
         });
-        let reader_result = join_log_reader(stderr_reader);
+        active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forward_diagnostic(logs)?;
         let result = result?;
-        reader_result?;
+        lease.recycle();
         tracing::trace!(
             event = "backend.static_ssh.transport.completed",
             operation = "execute",
@@ -338,21 +353,13 @@ impl BuildBackend for StaticSshBackend {
 }
 
 fn execute_remote_build(
-    stream: WorkerStream,
+    remote: &mut WorkerClient<WorkerStream>,
     gateway: &GatewayStoreEndpoint,
     execution: &BuildExecution<'_>,
     logs: &std::sync::mpsc::SyncSender<Vec<u8>>,
     object_admission: &crate::service::transfer_limits::ObjectAdmissionState,
 ) -> io::Result<BuildResult> {
     let build = execution.build();
-    let connected_started = Instant::now();
-    let mut remote = WorkerClient::connect(stream)
-        .map_err(|_| io::Error::other("static SSH worker protocol failed"))?;
-    tracing::trace!(
-        event = "backend.static_ssh.protocol.connected",
-        duration_ms = connected_started.elapsed().as_millis(),
-        "static SSH worker protocol connected"
-    );
     let roots = build.input_sources().to_vec();
     let mut closure = GatewayStoreClosureBackend::new(gateway.clone());
     let closure_started = Instant::now();
@@ -389,9 +396,80 @@ fn execute_remote_build(
     )?;
     let input_count = inputs.len();
     let mut source = GatewayStoreConnection::connect(gateway)?;
-    for path in inputs {
-        let _permit = object_admission.admit_outbound()?;
-        copy_gateway_path_to_remote(&mut source, &mut remote, &path, object_admission.rates())?;
+    if !inputs.is_empty() {
+        let references = inputs
+            .iter()
+            .map(|path| {
+                path.references
+                    .iter()
+                    .map(|value| value.as_bytes().to_vec())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let metadata = inputs
+            .iter()
+            .zip(&references)
+            .map(|(path, references)| AddToStoreNarInfo {
+                path: path.store_path.as_bytes(),
+                deriver: path.deriver.as_deref().map(str::as_bytes),
+                nar_hash_hex: &path.nar_hash,
+                references,
+                registration_time: 0,
+                nar_size: path.nar_size,
+                ultimate: false,
+                signatures: &[],
+                content_address: path.content_address.as_deref().map(str::as_bytes),
+            })
+            .collect::<Vec<_>>();
+        remote.add_multiple_to_store(
+            &metadata,
+            |index, sink| {
+                let path = &inputs[index];
+                let _permit = object_admission.admit_outbound()?;
+                let started = Instant::now();
+                crate::service::metrics::transfer_started("outbound", "build_input", "static_ssh");
+                let result = (|| {
+                    let _reservation = reserve_staging(path.nar_size)?;
+                    let mut nar = create_staging_file()?;
+                    let mut limited = crate::service::transfer_limits::RateWriter::new(
+                        &mut nar,
+                        object_admission.rates(),
+                        false,
+                    );
+                    source.nar_from_path(
+                        path.store_path.as_bytes(),
+                        path.nar_size,
+                        &mut limited,
+                    )?;
+                    nar.rewind()?;
+                    let mut observed = telchar_telemetry::TransferIo::new(
+                        &mut nar,
+                        telchar_telemetry::TransferSide::Source,
+                    );
+                    std::io::copy(&mut observed, sink)?;
+                    Ok(())
+                })();
+                match &result {
+                    Ok(()) => crate::service::metrics::transfer_finished(
+                        "outbound",
+                        "build_input",
+                        "static_ssh",
+                        path.nar_size,
+                        started.elapsed(),
+                    ),
+                    Err(error) => crate::service::metrics::transfer_failed(
+                        "outbound",
+                        "build_input",
+                        "static_ssh",
+                        crate::service::metrics::io_failure_class(error),
+                        started.elapsed(),
+                    ),
+                }
+                result
+            },
+            false,
+            true,
+        )?;
     }
 
     tracing::debug!(
@@ -471,7 +549,7 @@ fn execute_remote_build(
         true,
     )?;
     for (path, info) in order_remote_outputs_by_references(remote_outputs)? {
-        copy_remote_path_to_gateway(&mut remote, gateway, &path, &info, object_admission.rates())?;
+        copy_remote_path_to_gateway(remote, gateway, &path, &info, object_admission.rates())?;
         let mut verification = GatewayStoreConnection::connect(gateway)?;
         if verification.query_path_info(&path)?.is_none() {
             return Err(io::Error::new(
@@ -565,59 +643,6 @@ fn validate_transfer_sizes(
         }
     }
     Ok(())
-}
-
-fn copy_gateway_path_to_remote(
-    gateway: &mut GatewayStoreConnection,
-    remote: &mut WorkerClient<WorkerStream>,
-    path: &crate::store::closure::ClosurePath,
-    rates: crate::service::transfer_limits::RateAdmissionState,
-) -> io::Result<()> {
-    let started = Instant::now();
-    crate::service::metrics::transfer_started("outbound", "build_input", "static_ssh");
-    let references = path
-        .references
-        .iter()
-        .map(|value| value.as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    let metadata = AddToStoreNarInfo {
-        path: path.store_path.as_bytes(),
-        deriver: path.deriver.as_ref().map(|value| value.as_bytes()),
-        nar_hash_hex: &path.nar_hash,
-        references: &references,
-        registration_time: 0,
-        nar_size: path.nar_size,
-        ultimate: false,
-        signatures: &[],
-        content_address: path.content_address.as_ref().map(|value| value.as_bytes()),
-    };
-    let result = (|| {
-        let _reservation = reserve_staging(path.nar_size)?;
-        let mut nar = create_staging_file()?;
-        let mut sink = crate::service::transfer_limits::RateWriter::new(&mut nar, rates, false);
-        gateway.nar_from_path(path.store_path.as_bytes(), path.nar_size, &mut sink)?;
-        nar.rewind()?;
-        let mut source =
-            telchar_telemetry::TransferIo::new(&mut nar, telchar_telemetry::TransferSide::Source);
-        remote.add_to_store_nar(&metadata, &mut source, false, true)
-    })();
-    match &result {
-        Ok(()) => crate::service::metrics::transfer_finished(
-            "outbound",
-            "build_input",
-            "static_ssh",
-            path.nar_size,
-            started.elapsed(),
-        ),
-        Err(error) => crate::service::metrics::transfer_failed(
-            "outbound",
-            "build_input",
-            "static_ssh",
-            crate::service::metrics::io_failure_class(error),
-            started.elapsed(),
-        ),
-    }
-    result
 }
 
 type RemoteBuildOutput = (Vec<u8>, WorkerPathInfo);
@@ -865,39 +890,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_log_reader(
-    mut source: impl Read + Send + 'static,
-    sender: std::sync::mpsc::SyncSender<Vec<u8>>,
-    error_sender: std::sync::mpsc::Sender<io::Error>,
-) -> std::thread::JoinHandle<io::Result<()>> {
-    std::thread::spawn(move || {
-        let mut buffer = [0_u8; MAXIMUM_BUILD_LOG_CHUNK_BYTES];
-        loop {
-            match source.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {
-                    if sender
-                        .send(b"static SSH transport diagnostic\n".to_vec())
-                        .is_err()
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(error) => {
-                    let _ = error_sender.send(io::Error::new(error.kind(), error.to_string()));
-                    return Err(error);
-                }
-            }
-        }
-    })
-}
-
-fn join_log_reader(reader: std::thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
-    reader
-        .join()
-        .map_err(|_| io::Error::other("static SSH stderr reader panicked"))?
-}
-
 fn ssh_command(config: &StaticSshBackendConfig) -> std::process::Command {
     let mut command = std::process::Command::new(config.ssh_program());
     configure_child_lifecycle(&mut command);
@@ -906,6 +898,10 @@ fn ssh_command(config: &StaticSshBackendConfig) -> std::process::Command {
             "-T",
             "-o",
             "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
             "-o",
             "ClearAllForwardings=yes",
             "-o",

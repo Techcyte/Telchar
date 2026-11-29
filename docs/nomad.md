@@ -27,6 +27,41 @@ With `callback_connect`, Telchar adds bridge networking and a Consul Connect sid
 
 The allocation initiates; Telchar never discovers client addresses or dials allocations. TLNW defines authentication and transfer state over WebSocket. The first binary message must be `Authenticate`; text, wrong subprotocols, invalid phases, and oversized messages fail closed.
 
+Output transfer preserves every Nix-daemon signature through gateway import; gateway path queries also return signatures added by the gateway daemon. Path metadata requires the bounded `signatures` array described in [transfer messages](ipc-and-transfer-messages.md). Run matching gateway/worker schema versions together; mismatched strict metadata fails closed. Signature retention does not enable upload-signature enforcement.
+
+## Per-NAR transfer compression
+
+`transfer_compression = "zstd"` (default) or `"none"` can be configured on each
+Nomad backend, inheriting the Nomad group setting unless overridden. The worker
+receives the generated `TELCHAR_TRANSFER_COMPRESSION` policy; older workers ignore
+it. Compression is fixed at zstd level 3, independently restarted for each input
+and output NAR. Logs and metadata are not compressed; outputs are not batched.
+
+The v1 WebSocket subprotocol and frame version remain unchanged. A new gateway
+advertises `telchar-transfer-capabilities: nar-zstd-v1` in its HTTP upgrade response.
+Only after that advertisement does a new worker include the optional
+`transfer_compression` offer in `Authenticate`. The gateway selects zstd only when
+both backend policy and offer permit it, and confirms the selection in the optional
+`transfer_compression` field of `InputManifest`, emitted only to an offering worker.
+Absent advertisement, offer, or selection means uncompressed legacy transfer. Thus
+new workers interoperate with old gateways without sending unknown authentication
+fields; old workers receive the original strict manifest. Either side can decline.
+Proxies may strip the capability (safe uncompressed fallback), but must not synthesize
+it. There is no codec downgrade/retry after a transfer failure. Identity proofs and
+replay checks are unchanged; negotiation is not authentication or confidentiality.
+
+Negotiated NAR frames retain raw offsets, exact raw sizes and SHA256 hashes and add
+an independent `encoded_offset`. One zstd frame spans a NAR's bounded chunks, with
+a flush at each chunk and an exact end marker on its final chunk. Both directions
+limit expansion to the configured raw chunk budget (and the declared remaining
+NAR size), zstd windows to 8 MiB, and encoded chunks to twice that budget plus
+1024 bytes. Checked cumulative encoded accounting permits at most 1026 times the
+raw size (the conservative bound for one-byte raw chunks). Corrupt, truncated,
+concatenated, skippable, excessive-window, reordered and wrong-size/hash streams
+fail closed. Existing raw admission totals, deadlines, rate limits, output spool
+reservation, NAR/content-address validation, import verification and receipts remain
+authoritative; compression does not change substitution behavior.
+
 ## Authentication
 
 Every transfer is authenticated, including on trusted plaintext networks.

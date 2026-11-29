@@ -151,6 +151,11 @@ pub(super) fn validate_ssh_backends(
                 .maximum_concurrent_builds
                 .or(group.maximum_concurrent_builds)
                 .unwrap_or(1);
+            let maximum_connections = pool
+                .maximum_connections
+                .or(group.maximum_connections)
+                .unwrap_or(2);
+            validate_ssh_connections(maximum_connections)?;
             let selection_priority = pool
                 .selection_priority
                 .or(group.selection_priority)
@@ -196,6 +201,9 @@ pub(super) fn validate_ssh_backends(
                         let host_features =
                             host.supported_features.unwrap_or_else(|| features.clone());
                         let host_capacity = host.maximum_concurrent_builds.unwrap_or(capacity);
+                        let host_connections =
+                            host.maximum_connections.unwrap_or(maximum_connections);
+                        validate_ssh_connections(host_connections)?;
                         let host_selection_priority =
                             host.selection_priority.unwrap_or(selection_priority);
                         let host_user = host.ssh_user.unwrap_or_else(|| ssh_user.clone());
@@ -242,6 +250,7 @@ pub(super) fn validate_ssh_backends(
                             )?
                             .with_selection_priority(host_selection_priority)?,
                             maximum_concurrent_builds: host_capacity,
+                            maximum_connections: host_connections,
                             ready_check_interval: Duration::from_secs(ready),
                             unavailable_check_interval: Duration::from_secs(unavailable),
                             check_timeout: Duration::from_secs(timeout),
@@ -296,6 +305,7 @@ pub(super) fn validate_ssh_backends(
                         system,
                         supported_features: features,
                         maximum_concurrent_builds_per_instance: capacity,
+                        maximum_connections,
                         selection_priority,
                         endpoint,
                         service: validate_subject(service, "Consul SSH service is invalid")?,
@@ -409,6 +419,7 @@ pub(super) fn validate_ssh_backends(
                             )?
                             .with_selection_priority(selection_priority)?,
                             maximum_concurrent_builds: capacity,
+                            maximum_connections,
                             ready_check_interval: Duration::from_secs(ready),
                             unavailable_check_interval: Duration::from_secs(unavailable),
                             check_timeout: Duration::from_secs(check),
@@ -437,6 +448,13 @@ pub(super) fn validate_ssh_backends(
         return Err(invalid("SSH backend count exceeds limit"));
     }
     Ok((static_backends, consul_sources, ec2_sources))
+}
+
+fn validate_ssh_connections(maximum: usize) -> io::Result<()> {
+    if maximum == 0 || maximum > MAXIMUM_BACKEND_CONCURRENT_BUILDS {
+        return Err(invalid("static SSH connection limit is invalid"));
+    }
+    Ok(())
 }
 
 fn validate_ssh_leaf(
@@ -700,6 +718,10 @@ pub(super) fn validate_nomad_backends(
                 cleanup_timeout: Duration::from_secs(cleanup_timeout_seconds),
                 constraints,
                 transfer_endpoint,
+                transfer_compression: backend
+                    .transfer_compression
+                    .or(group.transfer_compression)
+                    .unwrap_or_default(),
                 callback_connect,
                 transfer_authentication,
                 store,

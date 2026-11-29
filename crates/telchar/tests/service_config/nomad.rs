@@ -118,7 +118,48 @@ output_collection_timeout_seconds = 900
     assert_eq!(secondary.stream_buffer_bytes(), 131_072);
     assert_eq!(secondary.output_collection_timeout().as_secs(), 900);
     assert_eq!(config.nomad_backends()[0].cleanup_timeout().as_secs(), 30);
+    use telchar::nomad::transfer_codec::TransferCompression;
+    assert!(
+        config
+            .nomad_backends()
+            .iter()
+            .all(|backend| backend.transfer_compression() == TransferCompression::Zstd)
+    );
     let source = fs::read_to_string(&config_path).unwrap();
+    for (group, backend, expected) in [
+        ("none", "zstd", TransferCompression::Zstd),
+        ("zstd", "none", TransferCompression::None),
+    ] {
+        let text = source
+            .replace(
+                "[[backends.nomad]]",
+                &format!("[[backends.nomad]]\ntransfer_compression = \"{group}\""),
+            )
+            .replace(
+                "[backends.nomad.secondary]",
+                &format!("[backends.nomad.secondary]\ntransfer_compression = \"{backend}\""),
+            );
+        fs::write(&config_path, text).unwrap();
+        let configured = load(&environment).unwrap();
+        assert_eq!(
+            configured
+                .nomad_backends()
+                .iter()
+                .find(|backend| backend.target().name() == "secondary")
+                .unwrap()
+                .transfer_compression(),
+            expected
+        );
+    }
+    fs::write(
+        &config_path,
+        source.replace(
+            "[[backends.nomad]]",
+            "[[backends.nomad]]\ntransfer_compression = \"gzip\"",
+        ),
+    )
+    .unwrap();
+    assert!(load(&environment).is_err());
     for seconds in [1, 120] {
         fs::write(
             &config_path,

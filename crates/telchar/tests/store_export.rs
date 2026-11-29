@@ -86,6 +86,7 @@ fn loads_one_bounded_registered_derivation() {
     let contents = b"Derive([],[],[],\"x86_64-linux\",\"/bin/sh\",[],[])";
     let metadata = RegisteredPathInfo {
         path: PathBuf::from("/nix/store/00000000000000000000000000000000-contract.drv"),
+        signatures: Vec::new(),
         nar_hash: sha2::Sha256::digest(regular_nar(contents)).into(),
         nar_size: regular_nar(contents).len() as u64,
         references: Vec::new(),
@@ -111,6 +112,7 @@ fn rejects_stored_derivation_hash_mismatch() {
     let nar = regular_nar(contents);
     let metadata = RegisteredPathInfo {
         path: PathBuf::from("/nix/store/00000000000000000000000000000000-contract.drv"),
+        signatures: Vec::new(),
         nar_hash: [0; 32],
         nar_size: nar.len() as u64,
         references: Vec::new(),
@@ -574,6 +576,7 @@ fn sri_sha256(value: &str) -> [u8; 32] {
 
 fn registered_path_info() -> RegisteredPathInfo {
     RegisteredPathInfo {
+        signatures: Vec::new(),
         path: PathBuf::from(PATH),
         nar_hash: NAR_HASH,
         nar_size: 136,

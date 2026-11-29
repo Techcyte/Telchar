@@ -13,8 +13,7 @@ use crate::nomad::authentication::{
 };
 use crate::nomad::backend::NomadClient;
 use crate::nomad::protocol::{
-    Authentication, Direction, FrameKind, ProtocolLimits, ProtocolSession, decode_metadata,
-    read_frame,
+    Authentication, Direction, FrameKind, ProtocolLimits, ProtocolSession, read_frame,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -456,9 +455,24 @@ pub fn decode_authentication(
     if frame.kind() != FrameKind::Authenticate || !frame.payload().is_empty() {
         return Err(invalid("Nomad callback authentication frame is invalid"));
     }
-    decode_metadata::<Authentication>(frame.metadata(), maximum_metadata_bytes)
+    super::transfer_codec::decode_offer::<Authentication>(frame.metadata(), maximum_metadata_bytes)
+        .map(|(authentication, _)| authentication)
 }
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Reads the negotiated offer without changing the signed legacy identity/proof.
+pub fn decode_compression_offer(
+    body: &[u8],
+    maximum_metadata_bytes: usize,
+) -> io::Result<Option<super::transfer_codec::TransferCompression>> {
+    let mut input = Cursor::new(body);
+    let frame = read_frame(&mut input, ProtocolLimits::new(maximum_metadata_bytes, 0))?;
+    let (_, offer) = super::transfer_codec::decode_offer::<Authentication>(
+        frame.metadata(),
+        maximum_metadata_bytes,
+    )?;
+    Ok(offer)
 }

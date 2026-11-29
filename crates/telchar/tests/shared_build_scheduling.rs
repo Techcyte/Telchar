@@ -381,3 +381,59 @@ fn coalesced_follower_cannot_replace_the_quota_owner() {
         "alice"
     );
 }
+
+#[test]
+fn subject_queue_read_and_registered_state_batches_include_collecting_not_terminal() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let paths = [
+        "/nix/store/11111111111111111111111111111111-ready.drv",
+        "/nix/store/22222222222222222222222222222222-running.drv",
+        "/nix/store/33333333333333333333333333333333-collecting.drv",
+        "/nix/store/44444444444444444444444444444444-terminal.drv",
+        "/nix/store/55555555555555555555555555555555-other.drv",
+    ];
+    for (index, path) in paths.iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(
+            fixture.url(),
+            path,
+            if index == 4 { "bob" } else { "alice" },
+            8,
+        )
+        .unwrap();
+        if (1..4).contains(&index) {
+            telchar::persistence::start_queued_shared_build(fixture.url(), path, 8).unwrap();
+        }
+    }
+    telchar::persistence::collect_shared_build(fixture.url(), paths[2]).unwrap();
+    telchar::persistence::complete_shared_build_failure(
+        fixture.url(),
+        paths[3],
+        "fixture",
+        &serde_json::json!({}),
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let queue =
+        telchar::persistence::read_subject_queued_shared_builds(fixture.url(), "alice", 8).unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].derivation_path, paths[0]);
+    let states =
+        telchar::persistence::read_shared_build_scheduling_states(fixture.url(), &paths[..4])
+            .unwrap();
+    assert_eq!(states.len(), 3);
+    assert!(states.iter().any(|(path, state, _)| path == paths[2]
+        && *state == telchar::persistence::SharedBuildState::Collecting));
+    assert!(
+        telchar::persistence::read_shared_build_scheduling_states(
+            fixture.url(),
+            &vec![paths[0]; 257]
+        )
+        .is_err()
+    );
+    assert!(
+        telchar::persistence::read_subject_queued_shared_builds(fixture.url(), "alice", 65_537)
+            .is_err()
+    );
+}

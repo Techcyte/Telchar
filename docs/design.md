@@ -19,6 +19,8 @@ Telchar daemon
 
 Nix evaluates expressions and submits build operations. Telchar does not evaluate flakes or act as a CI scheduler. Direct-store requests can require a bounded dependency graph; ordinary remote-builder requests arrive as individual builds.
 
+The [direct-store example](../examples/direct-store/README.md) keeps evaluation on the client and outputs in the gateway store. Copy-back is a separate Nix trust boundary: clients need trusted output signatures or explicit local trusted-user authority. Optional cache-hook publication is asynchronous and is not a prerequisite for build success.
+
 Telchar owns requester identity, quotas, fair queues, coalescing, backend execution, transfers, output validation, durable results, recovery, and bounded live logs. OpenSSH authenticates connections; PostgreSQL stores coordination state; Nix stores hold content. Infrastructure placement and autoscaling remain external.
 
 ## Process model
@@ -36,8 +38,8 @@ This is single-active exclusion, not high availability. A standby also needs cal
 1. Authenticate ingress, negotiate the protocol, and validate the request.
 2. Check system, features, quotas, transfer limits, and disk reserve; make inputs valid in the gateway store.
 3. Join or lead an equivalent durable shared build.
-4. Admit leaders round-robin across subjects, FIFO within each subject.
-5. Acquire compatible backend capacity, ordered by priority, dependency-producer locality, then configuration order.
+4. Admit leaders round-robin across subjects; within a subject prefer the request with the fewest running builds, FIFO on ties, then its highest-priority ready node.
+5. Acquire compatible backend capacity, ordered by configured priority, completed nodes of the same request, dependency-producer bytes, then configuration order.
 6. Execute independently of requester attachment.
 7. Return, validate, import, and confirm every declared output in the gateway store.
 8. Record the terminal result and reply through the Nix worker protocol.
@@ -48,12 +50,49 @@ The first requester owns quota until completion. Followers consume no extra exec
 
 Scheduling examines at most 256 entries per pass and retains its cursor across quota-saturated pages. Waiters share a 250 ms recheck bound. Enqueue and completion notifications wake scheduling; periodic checks cover missed notifications. Subject fairness does not promise backend FIFO order or locality.
 
-Within a priority tier, locality ranks backends by retained input NAR bytes attributed to their producers. Scores saturate at `u64::MAX`; missing records contribute nothing and ties keep configuration order. Sizes come from the current input closure, without additional durable producer state. Backend hints remain advisory: Nomad uses soft node affinity; SSH prefers a matching ready builder with capacity. Neither can migrate accepted execution.
+Within a priority tier, locality first favors the backend that completed the most nodes of the same direct-store request, then ranks retained input NAR bytes attributed to their producers. Same-request completion history is process-local; it does not create new durable state or override available capacity. Scores saturate at `u64::MAX`; missing records contribute nothing and ties keep configuration order. Sizes come from the current input closure, without additional durable producer state. Backend hints remain advisory: Nomad uses soft node affinity; SSH prefers a matching ready builder with capacity. Neither can migrate accepted execution.
+
+### Direct-store graph execution
+
+The session admits a bounded graph before execution and owns its readiness state
+and client connection. `std::thread::scope` runs at most
+`direct_store_max_concurrent_nodes` node threads per request (default `8`,
+positive, restart-required); outcomes arrive over a channel and only the session
+thread writes protocol responses. Node transactions retain the normal durable
+shared-build, lease, retention, disk-reserve and validation lifecycle. They do not
+hold a parent backend slot while waiting for prerequisites.
+
+At graph admission, priority is the longest path from an unbuilt node to any
+requested root, counting unbuilt nodes; valid outputs contribute zero. Dispatch
+ready nodes by descending chain length, then derivation path. Coalesced nodes use
+the highest priority of any needing request. A dependency becomes ready only after
+its prerequisites succeed with validated gateway outputs. Failed prerequisites
+give dependents dependency-failure results rather than executing them. An exact
+ready cohort finishes cache, follower or durable-queue preparation before any of
+its queued nodes are admitted, so preparation timing cannot invert chain priority.
+Unrelated requests remain admissible during preparation. Cohort guards release on
+all exits; unready dependencies never participate in this barrier.
+
+Concurrent logs use bounded `STDERR_NEXT` relay messages with
+`[<derivation name>]` prefixes. Single-target, single-node protocol bytes remain
+unchanged. Keep-going off returns on the first failure without waiting for running
+siblings; running nodes obey disconnect policy, and independent unstarted nodes
+continue only when `direct_store_continue_after_failure` and `detach-and-finish`
+allow it. Exactly one response is sent; an early reply closes the connection.
+
+The longest-chain and per-request slot-sharing ideas are adapted from
+[Mic92's nix-grpc-store](https://github.com/Mic92/nix-grpc-store),
+[`docs/farm.md`](https://github.com/Mic92/nix-grpc-store/blob/main/docs/farm.md)
+(MIT). Telchar retains its own subject fairness, bounded protocol, durable node
+lifecycle and exact-target recovery; this is not a farm scheduler transplant.
 
 Disconnect policy is operator-owned:
 
 - `detach-and-finish` (default): admitted work continues.
-- `cancel-running`: cancel and reap the owned execution.
+- `cancel-running`: cancel and reap the owned execution. Queued node admission
+  observes cancellation without waiting for subject capacity. Backend permit
+  acquisition remains bounded by its configured timeout; cancellation is checked
+  before and after acquisition, before dispatch.
 
 A later equivalent request can join work or reuse outputs, but cannot resume the disconnected byte stream or replay logs. Optional [attempt-log archives](operations.md#stores-and-retention) are separate from live client delivery; PostgreSQL holds only their metadata and references.
 
@@ -69,7 +108,7 @@ Recovery checks exact expected gateway outputs first. Valid outputs win regardle
 - **Static SSH:** reconnect only to the exact target; import and validate every expected output.
 - **Nomad:** adopt only the persisted backend name and deterministic job identity. Do not change that name's endpoint or namespace while work is in flight.
 
-Backends are interchangeable only before dispatch. Recovery never migrates active work or blindly resubmits it.
+Backends are interchangeable only before dispatch. Recovery never migrates active work or blindly resubmits it. Direct-store graph readiness, priorities, and unstarted nodes are process-local: restart recovers running nodes through the same durable identities but drops unstarted nodes. Resubmission reconstructs the graph and priorities and joins or reuses existing work; no migration or retry mechanism is added.
 
 ## Gateway store
 

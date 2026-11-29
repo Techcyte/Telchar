@@ -364,9 +364,7 @@ pub fn map_members(
             maximum_concurrent_builds,
             destination,
             entry.service.port,
-            config.identity_file().to_owned(),
-            config.known_hosts_file().to_owned(),
-            config.ssh_program().to_owned(),
+            config,
         ));
     }
     backends.sort_by(|left, right| left.target().name().cmp(right.target().name()));

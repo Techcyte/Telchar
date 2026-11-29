@@ -386,3 +386,477 @@ fn ownership_recovery_blocks_queued_dispatch_even_after_database_returns() {
     );
     drop(renewal);
 }
+
+#[test]
+fn request_chain_priority_overrides_subject_node_fifo() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let low = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-low.drv";
+    let high = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-high.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _low = scheduler.register_request_node("graph", low, 1).unwrap();
+    let _high = scheduler.register_request_node("graph", high, 5).unwrap();
+    for (index, path) in [low, high].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 8).unwrap();
+    }
+    // Waiting on an already-admitted node triggers examination without a hung
+    // waiter if the wrong queued node wins.
+    let trigger = "/nix/store/cccccccccccccccccccccccccccccccc-trigger.drv";
+    claim(&fixture, trigger, 3);
+    telchar::persistence::enqueue_shared_build(fixture.url(), trigger, "bob", 8).unwrap();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), high)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), low)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn request_with_fewer_running_nodes_wins_even_over_older_request_priority() {
+    request_ranking_case(true);
+}
+
+#[test]
+fn equally_busy_requests_use_fifo_before_chain_priority() {
+    request_ranking_case(false);
+}
+
+fn request_ranking_case(with_running: bool) {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let active = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-active.drv";
+    let older = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-older.drv";
+    let newer = "/nix/store/cccccccccccccccccccccccccccccccc-newer.drv";
+    let trigger = "/nix/store/dddddddddddddddddddddddddddddddd-trigger.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        move |_| SchedulingLimits::new(8, if with_running { 2 } else { 1 }).unwrap(),
+    )
+    .unwrap();
+    let _active = scheduler.register_request_node("older", active, 1).unwrap();
+    let _older = scheduler
+        .register_request_node("older", older, if with_running { 99 } else { 1 })
+        .unwrap();
+    let _newer = scheduler
+        .register_request_node("newer", newer, if with_running { 1 } else { 99 })
+        .unwrap();
+    if with_running {
+        claim(&fixture, active, 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), active, "alice", 8).unwrap();
+        telchar::persistence::start_queued_shared_build(fixture.url(), active, 2).unwrap();
+        // Collecting nodes still occupy a slot and must count for request fairness.
+        telchar::persistence::collect_shared_build(fixture.url(), active).unwrap();
+    }
+    for (index, path) in [older, newer, trigger].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 2);
+        telchar::persistence::enqueue_shared_build(
+            fixture.url(),
+            path,
+            if *path == trigger { "bob" } else { "alice" },
+            8,
+        )
+        .unwrap();
+    }
+    scheduler.wait_for_admission(trigger).unwrap();
+    let expected = if with_running { newer } else { older };
+    let other = if with_running { older } else { newer };
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), expected)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), other)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn coalesced_node_uses_maximum_needing_request_priority_and_drop_removes_it() {
+    coalesced_priority(false);
+    coalesced_priority(true);
+}
+
+fn coalesced_priority(drop_follower: bool) {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let own = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-own.drv";
+    let shared = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-shared.drv";
+    let trigger = "/nix/store/cccccccccccccccccccccccccccccccc-trigger.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _own = scheduler.register_request_node("older", own, 5).unwrap();
+    let _shared = scheduler.register_request_node("older", shared, 1).unwrap();
+    let follower = scheduler
+        .register_request_node("follower", shared, 9)
+        .unwrap();
+    let follower = if drop_follower {
+        drop(follower);
+        None
+    } else {
+        Some(follower)
+    };
+    for (index, path) in [own, shared, trigger].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(
+            fixture.url(),
+            path,
+            if *path == trigger { "bob" } else { "alice" },
+            8,
+        )
+        .unwrap();
+    }
+    scheduler.wait_for_admission(trigger).unwrap();
+    let expected = if drop_follower { own } else { shared };
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), expected)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    drop(follower);
+}
+
+#[test]
+fn registered_unready_high_priority_node_does_not_block_queued_node() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let ready = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ready.drv";
+    let unready = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-unready.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _ready = scheduler.register_request_node("graph", ready, 1).unwrap();
+    let _unready = scheduler
+        .register_request_node("graph", unready, 99)
+        .unwrap();
+    claim(&fixture, unready, 1);
+    claim(&fixture, ready, 2);
+    telchar::persistence::enqueue_shared_build(fixture.url(), ready, "alice", 8).unwrap();
+    assert_eq!(
+        scheduler.wait_for_admission(ready).unwrap().derivation_path,
+        ready
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), unready)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn coalesced_running_node_counts_for_needing_request_even_when_other_subject_owns_it() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let shared = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shared.drv";
+    let older = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-older.drv";
+    let newer = "/nix/store/cccccccccccccccccccccccccccccccc-newer.drv";
+    let trigger = "/nix/store/dddddddddddddddddddddddddddddddd-trigger.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _shared = scheduler.register_request_node("older", shared, 1).unwrap();
+    let _older = scheduler.register_request_node("older", older, 99).unwrap();
+    let _newer = scheduler.register_request_node("newer", newer, 1).unwrap();
+    for (index, path) in [shared, older, newer, trigger].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        let subject = if *path == shared {
+            "producer"
+        } else if *path == trigger {
+            "bob"
+        } else {
+            "alice"
+        };
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, subject, 8).unwrap();
+    }
+    telchar::persistence::start_queued_shared_build(fixture.url(), shared, 1).unwrap();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), newer)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), older)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn request_fifo_remains_stable_after_its_first_node_finishes() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let first = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first.drv";
+    let newer = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-newer.drv";
+    let next = "/nix/store/cccccccccccccccccccccccccccccccc-next.drv";
+    let trigger = "/nix/store/dddddddddddddddddddddddddddddddd-trigger.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _first = scheduler.register_request_node("older", first, 1).unwrap();
+    let _next = scheduler.register_request_node("older", next, 1).unwrap();
+    let _newer = scheduler.register_request_node("newer", newer, 99).unwrap();
+    for (index, path) in [first, newer, next].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 8).unwrap();
+    }
+    scheduler.wait_for_admission(first).unwrap();
+    telchar::persistence::complete_shared_build_failure(
+        fixture.url(),
+        first,
+        "fixture",
+        &serde_json::json!({}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    claim(&fixture, trigger, 4);
+    telchar::persistence::enqueue_shared_build(fixture.url(), trigger, "bob", 8).unwrap();
+    scheduler.capacity_changed();
+    scheduler.wait_for_admission(trigger).unwrap();
+    // Rotation stopped after Bob; force the next examination before inspecting Alice.
+    scheduler.capacity_changed();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), next)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), newer)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn ready_cohort_priority_survives_inverted_preparation_order() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let low = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-low.drv";
+    let high = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-high.drv";
+    let trigger = "/nix/store/cccccccccccccccccccccccccccccccc-trigger.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let _low = scheduler.register_request_node("graph", low, 1).unwrap();
+    let _high = scheduler.register_request_node("graph", high, 5).unwrap();
+    claim(&fixture, low, 1);
+    claim(&fixture, high, 2);
+    claim(&fixture, trigger, 3);
+    let mut preparations = scheduler.stage_ready_nodes(&[low, high]).unwrap();
+    let high_preparation = preparations.pop().unwrap();
+    let low_preparation = preparations.pop().unwrap();
+    // The lower-priority worker finishes preparing while the higher-priority
+    // worker is still retaining inputs. An independent subject drives admission.
+    telchar::persistence::enqueue_shared_build(fixture.url(), low, "alice", 8).unwrap();
+    drop(low_preparation);
+    telchar::persistence::enqueue_shared_build(fixture.url(), trigger, "bob", 8).unwrap();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), low)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed,
+        "a partially prepared ready cohort must not consume its sole slot"
+    );
+    telchar::persistence::enqueue_shared_build(fixture.url(), high, "alice", 8).unwrap();
+    drop(high_preparation);
+    scheduler.capacity_changed();
+    scheduler.wait_for_admission(trigger).unwrap();
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), high)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), low)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}
+
+#[test]
+fn saturated_admission_observes_request_cancellation() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let active = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-active.drv";
+    let queued = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-queued.drv";
+    for (index, path) in [active, queued].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 8).unwrap();
+    }
+    telchar::persistence::start_queued_shared_build(fixture.url(), active, 1).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let (cancel, cancellation) = std::sync::mpsc::channel();
+    let (checking, checked) = std::sync::mpsc::sync_channel(1);
+    let (finished, completion) = std::sync::mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let scheduler = &scheduler;
+        let waiter = scope.spawn(move || {
+            let result = scheduler.wait_for_admission_with_cancellation(queued, &mut || {
+                let cancelled = cancellation.try_recv().is_ok();
+                let _ = checking.try_send(());
+                Ok(cancelled)
+            });
+            finished.send(()).unwrap();
+            result
+        });
+        checked.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.send(()).unwrap();
+        let stopped = completion.recv_timeout(Duration::from_secs(2)).is_ok();
+        // Always terminate a broken waiter so this regression fails, not hangs.
+        telchar::persistence::complete_shared_build_failure(
+            fixture.url(),
+            queued,
+            "fixture-stop",
+            &serde_json::json!({}),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        scheduler.capacity_changed();
+        let result = waiter.join().unwrap();
+        assert!(
+            stopped,
+            "cancelled saturated admission must stop without capacity release"
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+    });
+}
+
+#[test]
+fn partial_ready_cohort_does_not_block_unrelated_request_or_subject() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let staged = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-staged.drv";
+    let preparing = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-preparing.drv";
+    let unrelated = "/nix/store/cccccccccccccccccccccccccccccccc-unrelated.drv";
+    let other_subject = "/nix/store/dddddddddddddddddddddddddddddddd-other.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let preparations = scheduler.stage_ready_nodes(&[staged, preparing]).unwrap();
+    for (index, path) in [staged, unrelated, other_subject].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(
+            fixture.url(),
+            path,
+            if *path == other_subject {
+                "bob"
+            } else {
+                "alice"
+            },
+            8,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        scheduler
+            .wait_for_admission(unrelated)
+            .unwrap()
+            .derivation_path,
+        unrelated
+    );
+    assert_eq!(
+        scheduler
+            .wait_for_admission(other_subject)
+            .unwrap()
+            .derivation_path,
+        other_subject
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), staged)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+    drop(preparations);
+}
+
+#[test]
+fn overlapping_ready_cohorts_release_on_follower_and_failed_preparation_drop() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let shared = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shared.drv";
+    let failed = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-failed.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(8, 1).unwrap(),
+    )
+    .unwrap();
+    let mut leader = scheduler.stage_ready_nodes(&[shared]).unwrap();
+    let mut follower = scheduler.stage_ready_nodes(&[shared, failed]).unwrap();
+    claim(&fixture, shared, 1);
+    telchar::persistence::enqueue_shared_build(fixture.url(), shared, "alice", 8).unwrap();
+    drop(leader.pop()); // leader queued
+    let failed_preparation = follower.pop().unwrap();
+    drop(follower.pop()); // follower must not wait for shared completion while staging
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _preparation = failed_preparation;
+        panic!("fixture resource setup failed");
+    }));
+    assert_eq!(
+        scheduler
+            .wait_for_admission(shared)
+            .unwrap()
+            .derivation_path,
+        shared
+    );
+}

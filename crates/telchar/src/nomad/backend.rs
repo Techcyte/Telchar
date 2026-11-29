@@ -1450,6 +1450,7 @@ fn render_job_at<S: AsRef<str>>(
         "Resources": render_resources(profile.resources()),
         "Env": {
             "TELCHAR_TRANSFER_ENDPOINT": config.transfer_endpoint(),
+            "TELCHAR_TRANSFER_COMPRESSION": config.transfer_compression().as_str(),
             "TELCHAR_NIX_STORE_URI": config.store().uri(),
             "TELCHAR_TRANSFER_CHUNK_BYTES": config.transfer_limits().stream_buffer_bytes().to_string(),
             "TELCHAR_MAXIMUM_MANIFEST_BYTES": config.transfer_limits().maximum_manifest_bytes().to_string(),

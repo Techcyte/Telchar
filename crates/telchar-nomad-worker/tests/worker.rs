@@ -689,6 +689,7 @@ fn manifest() -> InputManifest {
             ],
         },
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: input,
             nar_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
             nar_size: 42,
@@ -710,6 +711,7 @@ fn receives_exact_bounded_manifest_after_authentication() {
     let mut expected = manifest();
     for index in 0..2_534 {
         expected.paths.push(PathManifestEntry {
+            signatures: Vec::new(),
             path: format!("/nix/store/00000000000000000000000000000000-input-{index}"),
             nar_hash: "0".repeat(64),
             nar_size: 1,
@@ -1085,4 +1087,66 @@ fn resolve_inputs_rejects_foreign_valid_path() {
 fn resolve_inputs_rejects_duplicate_valid_path() {
     let path = b"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-input-0".to_vec();
     resolve_inputs_with_daemon(3, &[], Some(vec![path.clone(), path]));
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn capability_gates_auth_offer_and_backend_can_decline() {
+    use telchar::nomad::transfer_codec::{
+        CAPABILITY, CAPABILITY_HEADER, TransferCompression, decode_offer, encode_offer,
+    };
+    for advertised in [false, true] {
+        for policy in ["none", "zstd"] {
+            for selected in [TransferCompression::None, TransferCompression::Zstd] {
+                if !advertised && selected == TransferCompression::Zstd {
+                    continue;
+                }
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let endpoint = format!("ws://{}/callback", listener.local_addr().unwrap());
+                let mut environment = workload_environment(&endpoint);
+                environment.insert("TELCHAR_TRANSFER_COMPRESSION".into(), policy.into());
+                let config =
+                    WorkerConfig::from_lookup(|name| environment.get(name).cloned()).unwrap();
+                let expected = manifest();
+                let sent = expected.clone();
+                let server = thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut socket = tungstenite::accept_hdr(stream, |request: &tungstenite::handshake::server::Request, response: tungstenite::handshake::server::Response| {
+                        let mut response = select_protocol(request, response)?;
+                        if advertised { response.headers_mut().insert(CAPABILITY_HEADER, tungstenite::http::HeaderValue::from_static(CAPABILITY)); }
+                        Ok(response)
+                    }).unwrap();
+                    let tungstenite::Message::Binary(body) = socket.read().unwrap() else {
+                        panic!("binary auth");
+                    };
+                    let frame =
+                        read_frame(&mut body.as_ref(), ProtocolLimits::new(4096, 0)).unwrap();
+                    let (_, offer): (Authentication, _) =
+                        decode_offer(frame.metadata(), 4096).unwrap();
+                    if advertised {
+                        assert_eq!(offer.unwrap().as_str(), policy);
+                    } else {
+                        assert_eq!(offer, None);
+                        // Frozen strict old-gateway parser must accept the real worker's auth.
+                        decode_metadata::<Authentication>(frame.metadata(), 4096).unwrap();
+                    }
+                    let metadata =
+                        encode_offer(&sent, advertised.then_some(selected), 65536).unwrap();
+                    let frame = Frame::new(FrameKind::InputManifest, metadata, vec![]);
+                    let mut body = Vec::new();
+                    write_frame(&mut body, &frame, ProtocolLimits::new(65536, 0)).unwrap();
+                    socket
+                        .send(tungstenite::Message::Binary(body.into()))
+                        .unwrap();
+                });
+                let result = receive_manifest(&config);
+                if selected == TransferCompression::Zstd && policy == "none" {
+                    assert!(result.is_err(), "reject unoffered selection");
+                } else {
+                    assert_eq!(result.unwrap().manifest(), &expected);
+                }
+                server.join().unwrap();
+            }
+        }
+    }
 }
