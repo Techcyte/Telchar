@@ -44,6 +44,7 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub audit_subject: &'a str,
     pub quota_subject: &'a str,
     pub output_retention: crate::service::deployment::OutputRetention,
+    pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
     pub disk_reserve: crate::service::disk_reserve::DiskReserve,
     pub disk_probe: &'a dyn crate::service::disk_reserve::DiskReserveProbe,
@@ -110,7 +111,51 @@ pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
     admitted: &mut BuildRequest,
     node_io: NodeIo<'_>,
 ) -> NodeOutcome {
-    execute_node(context, admitted, node_io).unwrap_or_else(NodeOutcome::SessionFatal)
+    let policy = context.publication_policy;
+    let database = context.database;
+    let outcome = execute_node(
+        context,
+        admitted,
+        NodeIo {
+            log: node_io.log,
+            cancelled: node_io.cancelled,
+            detached: node_io.detached,
+        },
+    )
+    .unwrap_or_else(NodeOutcome::SessionFatal);
+    if !policy.wait || !matches!(outcome, NodeOutcome::Succeeded { .. }) {
+        return outcome;
+    }
+    let result = crate::service::hook_delivery::wait_for_publication(
+        database,
+        std::str::from_utf8(admitted.derivation_path()).expect("admitted derivation path"),
+        policy.timeout,
+        node_io.cancelled,
+    );
+    match result {
+        Ok(()) => outcome,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+            NodeOutcome::SessionFatal(NodeSessionFatal::Detached)
+        }
+        Err(error) => {
+            crate::service::metrics::publication_wait_failed(policy.on_failure);
+            match policy.on_failure {
+                crate::service::hook_delivery::PublicationFailure::Warn => {
+                    let message = format!("warning: {error}\n");
+                    match (node_io.log)(NodeLog::Chunk(message.as_bytes())) {
+                        Ok(()) => outcome,
+                        Err(error) => NodeOutcome::SessionFatal(NodeSessionFatal::Io(error)),
+                    }
+                }
+                crate::service::hook_delivery::PublicationFailure::Fail => {
+                    NodeOutcome::Failed(crate::backend::BuildFailure {
+                        status: 9,
+                        message: error.to_string(),
+                    })
+                }
+            }
+        }
+    }
 }
 
 fn execute_node<Q: QueryValidPathsStore + ?Sized>(
@@ -130,6 +175,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         audit_subject,
         quota_subject,
         output_retention,
+        publication_policy: _,
         maximum_retained_input_bytes,
         disk_reserve,
         disk_probe,
@@ -1457,6 +1503,7 @@ mod tests {
                 audit_subject: "audit",
                 quota_subject: "quota",
                 output_retention: crate::service::deployment::OutputRetention::default(),
+                publication_policy: Default::default(),
                 maximum_retained_input_bytes: u64::MAX,
                 disk_reserve: crate::service::disk_reserve::DiskReserve::parse("1").unwrap(),
                 disk_probe: &Probe(available_bytes),

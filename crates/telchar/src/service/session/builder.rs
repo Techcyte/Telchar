@@ -13,6 +13,7 @@ pub struct SessionBuilder<'a> {
     backend_targets: Option<&'a [crate::backend::BackendTarget]>,
     running_disconnect_policy: Option<crate::service::deployment::RunningDisconnectPolicy>,
     output_retention: Option<crate::service::deployment::OutputRetention>,
+    publication_policy: crate::service::hook_delivery::PublicationPolicy,
     maximum_retained_input_bytes: Option<u64>,
     stored_build_limits: Option<crate::build::StoredBuildLimits>,
     direct_store_keep_going: bool,
@@ -48,6 +49,7 @@ pub(super) struct SessionContext<'a> {
     pub backend_targets: &'a [crate::backend::BackendTarget],
     pub running_disconnect_policy: crate::service::deployment::RunningDisconnectPolicy,
     pub output_retention: crate::service::deployment::OutputRetention,
+    pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
     pub stored_build_limits: crate::build::StoredBuildLimits,
     pub direct_store_keep_going: bool,
@@ -89,6 +91,7 @@ impl<'a> SessionBuilder<'a> {
             backend_targets: None,
             running_disconnect_policy: None,
             output_retention: None,
+            publication_policy: Default::default(),
             maximum_retained_input_bytes: None,
             stored_build_limits: None,
             direct_store_keep_going: false,
@@ -131,6 +134,14 @@ impl<'a> SessionBuilder<'a> {
             backends,
             shared_builds,
         });
+        self
+    }
+
+    pub fn publication_policy(
+        mut self,
+        value: crate::service::hook_delivery::PublicationPolicy,
+    ) -> Self {
+        self.publication_policy = value;
         self
     }
 
@@ -260,6 +271,7 @@ impl<'a> SessionBuilder<'a> {
             backend_targets: self.backend_targets.ok_or_else(missing)?,
             running_disconnect_policy: self.running_disconnect_policy.ok_or_else(missing)?,
             output_retention: self.output_retention.ok_or_else(missing)?,
+            publication_policy: self.publication_policy.validate()?,
             maximum_retained_input_bytes: self.maximum_retained_input_bytes.ok_or_else(missing)?,
             stored_build_limits: self.stored_build_limits.ok_or_else(missing)?,
             direct_store_keep_going: self.direct_store_keep_going,

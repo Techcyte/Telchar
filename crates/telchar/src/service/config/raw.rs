@@ -68,6 +68,9 @@ pub(super) struct HistoryS3Section {
 #[serde(deny_unknown_fields)]
 pub(super) struct PostBuildHookSection {
     pub(super) executable: PathBuf,
+    pub(super) wait: Option<bool>,
+    pub(super) wait_timeout_seconds: Option<u64>,
+    pub(super) on_failure: Option<crate::service::hook_delivery::PublicationFailure>,
     #[serde(default)]
     pub(super) arguments: Vec<String>,
     pub(super) timeout_seconds: Option<u64>,

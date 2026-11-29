@@ -19,7 +19,7 @@ Telchar daemon
 
 Nix evaluates expressions and submits build operations. Telchar does not evaluate flakes or act as a CI scheduler. Direct-store requests can require a bounded dependency graph; ordinary remote-builder requests arrive as individual builds.
 
-The [direct-store example](../examples/direct-store/README.md) keeps evaluation on the client and outputs in the gateway store. Copy-back is a separate Nix trust boundary: clients need trusted output signatures or explicit local trusted-user authority. Optional cache-hook publication is asynchronous and is not a prerequisite for build success.
+The [direct-store example](../examples/direct-store/README.md) keeps evaluation on the client and outputs in the gateway store. Copy-back is a separate Nix trust boundary: clients need trusted output signatures or explicit local trusted-user authority. Optional cache-hook publication defaults to asynchronous delivery. Operators can require a bounded publication acknowledgement before client success; gateway output validation remains authoritative.
 
 Telchar owns requester identity, quotas, fair queues, coalescing, backend execution, transfers, output validation, durable results, recovery, and bounded live logs. OpenSSH authenticates connections; PostgreSQL stores coordination state; Nix stores hold content. Infrastructure placement and autoscaling remain external.
 
@@ -129,7 +129,7 @@ Input-addressed validation establishes transport/store consistency with a truste
 
 After leadership and subject admission, gateway `EnsurePath` substitution can satisfy expected outputs without backend capacity. Hits use the same validation and retention path; misses execute normally.
 
-With a post-build hook configured, each durable success records an attempt-scoped delivery obligation and immutable output set. A bounded worker claims delivery across restarts, retries with capped backoff, and protects pending outputs with dedicated roots. Delivery is at least once and cannot change the build result.
+With a post-build hook configured, each durable success records an attempt-scoped delivery obligation and immutable output set. A bounded worker claims delivery across restarts, retries with capped backoff, and protects pending outputs with dedicated roots. Delivery is at least once. Optional `post_build_hook.wait` gates client-facing success on that same outbox acknowledgement, shared by followers; it does not reverse durable execution success or gateway output validation. Timeout and publication failure use operator-selected warning or failed response policy. The acknowledged-publication design references Mic92's [nix-grpc-store](https://github.com/Mic92/nix-grpc-store/blob/master/src/daemon/push.hh) (MIT).
 
 ## Backends
 

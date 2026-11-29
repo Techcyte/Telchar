@@ -47,6 +47,7 @@ struct Instruments {
     configuration_reload_static_ssh_removed: Histogram<u64>,
     cache_substitutions: Counter<u64>,
     cache_substitution_duration: Histogram<f64>,
+    publication_wait_failures: Counter<u64>,
     post_build_hook_runs: Counter<u64>,
     post_build_hook_duration: Histogram<f64>,
     hook_delivery_pending: Gauge<u64>,
@@ -276,6 +277,10 @@ fn instruments() -> &'static Instruments {
             cache_substitution_duration: meter
                 .f64_histogram("telchar.cache.substitution.duration")
                 .with_unit("s")
+                .build(),
+            publication_wait_failures: meter
+                .u64_counter("telchar.post_build_hook.wait_failures")
+                .with_unit("{request}")
                 .build(),
             post_build_hook_runs: meter
                 .u64_counter("telchar.post_build_hook.runs")
@@ -795,6 +800,16 @@ pub fn cache_substitution_finished(duration: Duration, outcome: &str) {
     instruments()
         .cache_substitution_duration
         .record(seconds(duration), &attributes);
+}
+
+pub fn publication_wait_failed(policy: crate::service::hook_delivery::PublicationFailure) {
+    let outcome = match policy {
+        crate::service::hook_delivery::PublicationFailure::Warn => "warn",
+        crate::service::hook_delivery::PublicationFailure::Fail => "fail",
+    };
+    instruments()
+        .publication_wait_failures
+        .add(1, &[KeyValue::new("outcome", outcome)]);
 }
 
 pub fn post_build_hook_finished(duration: Duration, outcome: &str) {

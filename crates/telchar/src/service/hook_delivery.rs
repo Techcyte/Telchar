@@ -5,6 +5,43 @@ use std::io;
 use crate::persistence::{self, DatabaseSource, PostBuildHookRoot};
 use crate::store::retention::{ReleasedRetentionEntry, RetentionEntry, StoreRetentionBackend};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PublicationFailure {
+    #[default]
+    Warn,
+    Fail,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublicationPolicy {
+    pub wait: bool,
+    pub timeout: std::time::Duration,
+    pub on_failure: PublicationFailure,
+}
+
+impl Default for PublicationPolicy {
+    fn default() -> Self {
+        Self {
+            wait: false,
+            timeout: std::time::Duration::from_secs(300),
+            on_failure: PublicationFailure::Warn,
+        }
+    }
+}
+
+impl PublicationPolicy {
+    pub fn validate(self) -> io::Result<Self> {
+        if self.timeout.is_zero() || self.timeout.as_secs() > 86_400 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid publication wait timeout",
+            ));
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HookDeliveryPolicy {
     pub concurrency: usize,
@@ -42,6 +79,61 @@ impl HookDeliveryPolicy {
             ));
         }
         Ok(self)
+    }
+}
+
+/// Waits on the existing durable delivery obligation, never invokes a hook.
+/// Acknowledged publication before response follows Mic92's nix-grpc-store
+/// (MIT), src/daemon/push.hh; Telchar uses its durable outbox acknowledgement.
+pub fn wait_for_publication(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+    timeout: std::time::Duration,
+    cancelled: &mut dyn FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    let database = database
+        .database()
+        .map_err(|_| io::Error::other("publication status unavailable"))?
+        .for_request(
+            started + timeout,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+    loop {
+        if cancelled()? {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "publication wait cancelled",
+            ));
+        }
+        if started.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "post-build publication timed out",
+            ));
+        }
+        match persistence::post_build_hook_status(&database, derivation_path).map_err(|_| {
+            if started.elapsed() >= timeout {
+                io::Error::new(io::ErrorKind::TimedOut, "post-build publication timed out")
+            } else {
+                io::Error::other("publication status unavailable")
+            }
+        })? {
+            None => return Ok(()),
+            Some(persistence::PublicationStatus::Succeeded) => return Ok(()),
+            Some(persistence::PublicationStatus::Failed) => {
+                return Err(io::Error::other("post-build publication failed"));
+            }
+            _ => {}
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "post-build publication timed out",
+            ));
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
     }
 }
 

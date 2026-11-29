@@ -124,6 +124,7 @@ Reload metrics never contain configuration paths, backend names, destinations, c
 | --- | --- | --- | --- |
 | `telchar.cache.substitutions` | counter | `{attempt}` | Gateway substitution attempts by `hit` or `miss`; the current implementation classifies `EnsurePath` errors as misses. |
 | `telchar.cache.substitution.duration` | histogram | `s` | Complete substitution attempt duration. |
+| `telchar.post_build_hook.wait_failures` | counter | `{request}` | Publication waits ending in warning or failed response, by bounded `outcome` (`warn`, `fail`); includes timeout and unavailable status. |
 | `telchar.post_build_hook.runs` | counter | `{attempt}` | Post-build hook attempts by outcome. |
 | `telchar.post_build_hook.duration` | histogram | `s` | Post-build hook runtime. |
 | `telchar.post_build_hook.pending` | gauge | `{hook}` | Durable pending hook delivery rows, including claimed work and delayed retries. |

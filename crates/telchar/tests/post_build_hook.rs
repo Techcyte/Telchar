@@ -60,6 +60,38 @@ fn hook_delivery_configuration_validates_worker_and_retry_bounds() {
     }
 }
 
+#[test]
+fn publication_wait_configuration_accepts_policy_and_rejects_invalid_bounds() {
+    use telchar::service::config::ServiceConfig;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("telchar.toml");
+    for settings in [
+        "wait = true\nwait_timeout_seconds = 5\non_failure = \"warn\"",
+        "wait = false\non_failure = \"fail\"",
+    ] {
+        fs::write(
+            &path,
+            format!("[post_build_hook]\nexecutable = \"/bin/true\"\n{settings}\n"),
+        )
+        .unwrap();
+        assert!(
+            ServiceConfig::load_from_default(&path).is_ok(),
+            "{settings}"
+        );
+    }
+    for settings in ["wait_timeout_seconds = 0", "on_failure = \"ignore\""] {
+        fs::write(
+            &path,
+            format!("[post_build_hook]\nexecutable = \"/bin/true\"\n{settings}\n"),
+        )
+        .unwrap();
+        assert!(
+            ServiceConfig::load_from_default(&path).is_err(),
+            "{settings}"
+        );
+    }
+}
+
 #[derive(Clone, Default)]
 struct LogOutput(Arc<Mutex<Vec<u8>>>);
 

@@ -22,6 +22,7 @@ pub(super) struct GraphContext<'a> {
     pub audit_subject: &'a str,
     pub quota_subject: &'a str,
     pub output_retention: crate::service::deployment::OutputRetention,
+    pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
     pub disk_reserve: crate::service::disk_reserve::DiskReserve,
     pub disk_probe: &'a dyn crate::service::disk_reserve::DiskReserveProbe,
@@ -207,6 +208,7 @@ pub(super) fn execute_graph(
                                     audit_subject: context.audit_subject,
                                     quota_subject: context.quota_subject,
                                     output_retention: context.output_retention,
+                                    publication_policy: context.publication_policy,
                                     maximum_retained_input_bytes: context
                                         .maximum_retained_input_bytes,
                                     disk_reserve: context.disk_reserve,
