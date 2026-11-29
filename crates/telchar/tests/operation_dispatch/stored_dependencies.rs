@@ -322,7 +322,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
         let continues = keep_going || (continuation && !cancel_running);
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config.toml");
-        fs::write(&config, format!("direct_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
+        fs::write(&config, format!("direct_store_max_concurrent_nodes = 1\ndirect_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
         let name = format!(
             "{operation}-{}-{dependency_failure}-{default_keep_going}-{continuation}-{cancel_running}",
             options
@@ -333,7 +333,8 @@ fn multiple_target_failures_obey_connection_keep_going() {
             r#"let
           failed = derivation {{ name = "multiple-failed-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "exit 7" ]; }};
           dependent = derivation {{ name = "multiple-dependent-{name}"; inherit failed; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf dependent > $out" ]; }};
-          unrelated = derivation {{ name = "multiple-unrelated-{name}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
+          candidates = builtins.genList (index: derivation {{ name = "multiple-unrelated-{name}-${{toString index}}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }}) 64;
+          unrelated = builtins.head (builtins.filter (candidate: builtins.lessThan failed.drvPath candidate.drvPath) candidates);
         in [ failed dependent unrelated ]"#
         );
         let expression = if dependency_failure {
@@ -416,13 +417,13 @@ fn multiple_target_failures_obey_connection_keep_going() {
             assert_eq!(read_integer(&mut output), 0);
             assert_eq!(read_integer(&mut output), 0);
         } else {
-            // Serial execution cannot finish an independent goal ahead of a failed prerequisite.
+            // A one-node session cap keeps the independent goal pending at first failure.
             let statuses = if dependency_failure {
                 if keep_going { vec![10, 0] } else { vec![10] }
             } else if keep_going {
                 vec![3, 10, 0]
             } else {
-                vec![3]
+                vec![3, 10]
             };
             assert_eq!(read_integer(&mut output), statuses.len() as u64);
             for (target, status) in targets.iter().zip(statuses) {
@@ -761,7 +762,8 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
         let expression = format!(
             r#"let
           failed = derivation {{ name = "disconnected-failure-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; exit 7" ]; }};
-          unrelated = derivation {{ name = "disconnected-unrelated-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
+          candidates = builtins.genList (index: derivation {{ name = "disconnected-unrelated-{continuation}-${{toString index}}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }}) 64;
+          unrelated = builtins.head (builtins.filter (candidate: builtins.lessThan failed.drvPath candidate.drvPath) candidates);
         in [ failed unrelated ]"#,
             started.display(),
             release.display()
@@ -777,7 +779,7 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let config = root.path().join("config.toml");
-        fs::write(&config, format!("direct_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
+        fs::write(&config, format!("direct_store_max_concurrent_nodes = 1\ndirect_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
         let mut fixture = FrontendFixture::spawn_multi_with_store(
             "unix:///nix/var/nix/daemon-socket/socket",
             [("TELCHAR_CONFIG", config.display().to_string())],
@@ -1286,7 +1288,7 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
         .unwrap()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    fs::write(&config, "direct_store_max_concurrent_nodes = 1\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],
