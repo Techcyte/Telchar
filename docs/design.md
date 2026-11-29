@@ -65,7 +65,11 @@ requested root, counting unbuilt nodes; valid outputs contribute zero. Dispatch
 ready nodes by descending chain length, then derivation path. Coalesced nodes use
 the highest priority of any needing request. A dependency becomes ready only after
 its prerequisites succeed with validated gateway outputs. Failed prerequisites
-give dependents dependency-failure results rather than executing them.
+give dependents dependency-failure results rather than executing them. An exact
+ready cohort finishes cache, follower or durable-queue preparation before any of
+its queued nodes are admitted, so preparation timing cannot invert chain priority.
+Unrelated requests remain admissible during preparation. Cohort guards release on
+all exits; unready dependencies never participate in this barrier.
 
 Concurrent logs use bounded `STDERR_NEXT` relay messages with
 `[<derivation name>]` prefixes. Single-target, single-node protocol bytes remain
@@ -83,7 +87,10 @@ lifecycle and exact-target recovery; this is not a farm scheduler transplant.
 Disconnect policy is operator-owned:
 
 - `detach-and-finish` (default): admitted work continues.
-- `cancel-running`: cancel and reap the owned execution.
+- `cancel-running`: cancel and reap the owned execution. Queued node admission
+  observes cancellation without waiting for subject capacity. Backend permit
+  acquisition remains bounded by its configured timeout; cancellation is checked
+  before and after acquisition, before dispatch.
 
 A later equivalent request can join work or reuse outputs, but cannot resume the disconnected byte stream or replay logs. Optional [attempt-log archives](operations.md#stores-and-retention) are separate from live client delivery; PostgreSQL holds only their metadata and references.
 
