@@ -1,5 +1,6 @@
 //! Owns the callback listener and drives authenticated input, build, log, output, and completion sessions.
 
+use super::transfer_codec::{encode_offer, maximum_encoded_chunk};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -454,10 +455,11 @@ pub fn serve_connection(
         stream_buffer_bytes = limits.stream_buffer_bytes(),
         "Nomad build callback connected"
     );
-    socket.set_maximum_message_bytes(
-        (limits.maximum_manifest_bytes() as usize)
-            .max(limits.maximum_frame_metadata_bytes() + limits.stream_buffer_bytes()),
-    );
+    socket.set_maximum_message_bytes((limits.maximum_manifest_bytes() as usize).max(
+        limits.maximum_frame_metadata_bytes()
+            + maximum_encoded_chunk(limits.stream_buffer_bytes())
+            + 16,
+    ));
     let connection_deadline = phase_deadline(
         Instant::now(),
         limits.maximum_connection_lifetime(),
@@ -483,6 +485,9 @@ pub fn serve_connection(
         &authentication.job_id,
         attempt_id,
     );
+    let offer =
+        super::callback::decode_compression_offer(&body, limits.maximum_frame_metadata_bytes())?;
+    let compression = backend.transfer_compression().select(offer);
     let manifest = input_manifest(
         build_request,
         &mut closure,
@@ -507,9 +512,14 @@ pub fn serve_connection(
         limits.maximum_live_log_chunk_bytes(),
         limits.maximum_frame_metadata_bytes(),
     )?;
+    session.set_compression(compression, limits.stream_buffer_bytes())?;
     let frame = Frame::new(
         FrameKind::InputManifest,
-        encode_metadata(&manifest, limits.maximum_manifest_bytes() as usize)?,
+        encode_offer(
+            &manifest,
+            offer.map(|_| compression),
+            limits.maximum_manifest_bytes() as usize,
+        )?,
         Vec::new(),
     );
     let mut message = Vec::new();
@@ -809,9 +819,14 @@ fn receive_build_outputs<S: io::Read + io::Write>(
             socket,
             ProtocolLimits::new(
                 limits.maximum_frame_metadata_bytes(),
-                limits.stream_buffer_bytes(),
+                maximum_encoded_chunk(limits.stream_buffer_bytes()),
             ),
         )?;
+        let frame = if frame.kind() == FrameKind::OutputNar {
+            session.decode_nar(frame)?
+        } else {
+            frame
+        };
         match frame.kind() {
             FrameKind::BuildStarted => {
                 session.accept(Direction::WorkerToGateway, frame)?;
@@ -1192,6 +1207,7 @@ impl<S: io::Read + io::Write> InputNarSink<'_, S> {
                 self.failure_stage = Some(InputNarSinkFailureStage::Session);
                 io::Error::other("Nomad input NAR session validation failed")
             })?;
+        let frame = self.session.encode_nar(frame)?;
         let mut message = Vec::new();
         write_frame(
             &mut message,
@@ -1379,6 +1395,12 @@ impl OutputImport {
             .iter()
             .map(|reference| reference.as_bytes().to_vec())
             .collect::<Vec<_>>();
+        let signatures = self
+            .metadata
+            .signatures
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect::<Vec<_>>();
         let info = nix_worker_protocol::AddToStoreNarInfo {
             path: self.metadata.path.as_bytes(),
             deriver: self.metadata.deriver.as_deref().map(str::as_bytes),
@@ -1387,7 +1409,7 @@ impl OutputImport {
             registration_time: 0,
             nar_size: self.metadata.nar_size,
             ultimate: false,
-            signatures: &[],
+            signatures: &signatures,
             content_address: self.metadata.content_address.as_deref().map(str::as_bytes),
         };
         self.store
@@ -1444,6 +1466,7 @@ fn input_manifest(
     let paths = closure_paths
         .iter()
         .map(|path| PathManifestEntry {
+            signatures: Vec::new(),
             path: path.store_path.clone(),
             nar_hash: path.nar_hash.clone(),
             nar_size: path.nar_size,
@@ -1557,8 +1580,34 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let expected = "fixed:sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
-        for wrong in [true, false] {
+        for (wrong, codec) in [
+            (
+                true,
+                crate::nomad::transfer_codec::TransferCompression::Zstd,
+            ),
+            (
+                false,
+                crate::nomad::transfer_codec::TransferCompression::Zstd,
+            ),
+            (
+                false,
+                crate::nomad::transfer_codec::TransferCompression::None,
+            ),
+        ] {
             let metadata = PathManifestEntry {
+                signatures: {
+                    use base64::Engine;
+                    vec![
+                        format!(
+                            "builder.test-1:{}",
+                            base64::engine::general_purpose::STANDARD.encode([0; 64])
+                        ),
+                        format!(
+                            "gateway.test-1:{}",
+                            base64::engine::general_purpose::STANDARD.encode([1; 64])
+                        ),
+                    ]
+                },
                 path: format!(
                     "/nix/store/{}-callback-output",
                     if wrong {
@@ -1587,8 +1636,31 @@ mod tests {
                 4096,
             )
             .unwrap();
-            std::io::Write::write_all(&mut import.temporary, &nar).unwrap();
-            import.received = nar.len() as u64;
+            let mut encoder = crate::nomad::transfer_codec::NarEncoder::new(codec).unwrap();
+            let mut decoder = crate::nomad::transfer_codec::NarDecoder::new(codec, 4096).unwrap();
+            let raw_metadata = crate::nomad::protocol::NarMetadata {
+                path: metadata.path.clone(),
+                nar_hash: metadata.nar_hash.clone(),
+                nar_size: metadata.nar_size,
+                offset: 0,
+                final_chunk: true,
+            };
+            let frame = crate::nomad::protocol::Frame::new(
+                crate::nomad::protocol::FrameKind::OutputNar,
+                crate::nomad::protocol::encode_metadata(&raw_metadata, 4096).unwrap(),
+                nar.clone(),
+            );
+            let wire = encoder.encode(frame, 4096).unwrap();
+            let raw = decoder.decode(wire, 4096).unwrap();
+            import
+                .receive(
+                    &raw_metadata,
+                    raw.payload(),
+                    crate::service::transfer_limits::RateAdmissionState::new(
+                        &crate::service::transfer_limits::TransferLimits::default(),
+                    ),
+                )
+                .unwrap();
             let result = import.finish();
             let mut store =
                 crate::store::daemon::GatewayStoreConnection::connect(&endpoint).unwrap();
@@ -1601,6 +1673,20 @@ mod tests {
             } else {
                 assert!(result.unwrap().accepted);
                 assert!(store.is_valid_path(metadata.path.as_bytes()).unwrap());
+                let registered = store
+                    .query_path_info(metadata.path.as_bytes())
+                    .unwrap()
+                    .unwrap();
+                let mut signatures = registered.signatures().to_vec();
+                signatures.sort();
+                assert_eq!(
+                    signatures,
+                    metadata
+                        .signatures
+                        .iter()
+                        .map(|value| value.as_bytes().to_vec())
+                        .collect::<Vec<_>>()
+                );
             }
         }
     }
@@ -1614,6 +1700,7 @@ mod tests {
         }))
         .unwrap();
         let mut metadata = PathManifestEntry {
+            signatures: Vec::new(),
             path: path.into(),
             nar_hash: "0".repeat(64),
             nar_size: 128,
@@ -2345,6 +2432,7 @@ maximum_diagnostic_bytes = 1024
     fn input_transfer_summary_counts_only_requested_paths() {
         let manifest_paths = vec![
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/00000000000000000000000000000000-present".to_owned(),
                 nar_hash: "sha256:00".to_owned(),
                 nar_size: 100,
@@ -2353,6 +2441,7 @@ maximum_diagnostic_bytes = 1024
                 content_address: None,
             },
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/11111111111111111111111111111111-missing".to_owned(),
                 nar_hash: "sha256:11".to_owned(),
                 nar_size: 250,
@@ -2378,6 +2467,7 @@ maximum_diagnostic_bytes = 1024
     fn input_transfer_summary_rejects_size_overflow() {
         let manifest_paths = vec![
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/00000000000000000000000000000000-first".to_owned(),
                 nar_hash: "sha256:00".to_owned(),
                 nar_size: u64::MAX,
@@ -2386,6 +2476,7 @@ maximum_diagnostic_bytes = 1024
                 content_address: None,
             },
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/11111111111111111111111111111111-second".to_owned(),
                 nar_hash: "sha256:11".to_owned(),
                 nar_size: 1,

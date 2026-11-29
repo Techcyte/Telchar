@@ -46,6 +46,7 @@ fn structured_fixed_output_manifest_without_metadata_environment_is_valid() {
         derivation_path: derivation.to_owned(),
         build,
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: input.to_owned(),
             nar_hash: "0".repeat(64),
             nar_size: 1,
@@ -74,6 +75,7 @@ fn manifest_preserves_fixed_output_authority() {
         derivation_path: derivation.to_owned(),
         build,
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: input.to_owned(),
             nar_hash: "0".repeat(64),
             nar_size: 1,
@@ -110,6 +112,7 @@ fn manifest_uses_its_dedicated_metadata_limit() {
     };
     for index in 0..1024 {
         manifest.paths.push(PathManifestEntry {
+            signatures: Vec::new(),
             path: format!("/nix/store/{:032x}-input-{index}", index),
             nar_hash: "0".repeat(64),
             nar_size: 1,
@@ -199,6 +202,7 @@ fn round_trips_exact_transfer_metadata_contracts() {
         derivation_path: derivation_path.clone(),
         build: build_specification(&derivation_path, &input, &output),
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: input,
             nar_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
             nar_size: 42,
@@ -278,6 +282,7 @@ fn rejects_invalid_manifest_and_path_metadata() {
         derivation_path: derivation_path.clone(),
         build: build_specification(&derivation_path, &input, &output),
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: input.clone(),
             nar_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
             nar_size: 42,

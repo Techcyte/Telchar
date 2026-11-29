@@ -24,6 +24,7 @@ fn loads_multiple_named_ssh_pools_with_cascading_static_host_overrides() {
 [[backends.ssh]]
 system = "x86_64-linux"
 maximum_concurrent_builds = 1
+maximum_connections = 3
 ssh_user = "telchar"
 identity_file = "{}"
 known_hosts_file = "{}"
@@ -31,10 +32,12 @@ ssh_program = "{}"
 
 [backends.ssh.consul]
 source = "static"
+maximum_connections = 4
 supported_features = ["kvm"]
 
 [backends.ssh.consul.host_1]
 address = "builder-1.example"
+maximum_connections = 1
 selection_priority = 9
 
 [backends.ssh.consul.host_2]
@@ -72,6 +75,26 @@ address = "builder-3.example"
     assert_eq!(backends[1].maximum_concurrent_builds(), 4);
     assert_eq!(backends[1].target().selection_priority(), 1);
     assert_eq!(backends[2].target().name(), "other.host");
+    assert_eq!(backends[0].maximum_connections(), 1);
+    assert_eq!(backends[1].maximum_connections(), 4);
+    assert_eq!(backends[2].maximum_connections(), 3);
+    let valid = fs::read_to_string(&config_path).unwrap();
+    for limit in [0, 65_537] {
+        for inherited in [1, 3, 4] {
+            fs::write(
+                &config_path,
+                valid.replace(
+                    &format!("maximum_connections = {inherited}"),
+                    &format!("maximum_connections = {limit}"),
+                ),
+            )
+            .unwrap();
+            assert!(
+                load(&environment).is_err(),
+                "invalid connection limit at every inheritance level"
+            );
+        }
+    }
 
     fs::remove_dir_all(root).expect("fixture removes");
 }
@@ -163,6 +186,7 @@ address = "builder.example"
     assert_eq!(backend.target().system(), "aarch64-darwin");
     assert_eq!(backend.target().features(), ["apple-virt", "big-parallel"]);
     assert_eq!(backend.maximum_concurrent_builds(), 4);
+    assert_eq!(backend.maximum_connections(), 2);
     assert_eq!(backend.ready_check_interval().as_secs(), 600);
     assert_eq!(backend.unavailable_check_interval().as_secs(), 30);
     assert_eq!(backend.destination(), "telchar-builder@builder.example");

@@ -38,6 +38,7 @@ fn manifest() -> InputManifest {
             ],
         },
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: path('b', "input"),
             nar_hash: HASH.to_owned(),
             nar_size: 10,
@@ -95,6 +96,7 @@ fn rejects_manifest_when_exact_build_specification_disagrees() {
 fn input_request_accepts_exact_unresolved_permutation_only() {
     let mut manifest = manifest();
     manifest.paths.push(PathManifestEntry {
+        signatures: Vec::new(),
         path: path('d', "second-input"),
         nar_hash: HASH.to_owned(),
         nar_size: 10,
@@ -217,6 +219,7 @@ fn validates_complete_selective_transfer_sequence() {
             frame(
                 FrameKind::OutputMetadata,
                 &PathManifestEntry {
+                    signatures: Vec::new(),
                     path: output.clone(),
                     nar_hash: HASH.to_owned(),
                     nar_size: 12,

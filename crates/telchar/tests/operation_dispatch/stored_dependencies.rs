@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn read_result_tail(output: &mut impl Read, expected_outputs: usize) {
+pub(super) fn read_result_tail(output: &mut impl Read, expected_outputs: usize) {
     for _ in 0..6 {
         assert_eq!(read_integer(output), 0);
     }
@@ -83,6 +83,116 @@ fn direct_store_results_select_requested_outputs() {
     drop(output);
     assert!(fixture.frontend.wait().unwrap().success());
     fixture.finish();
+}
+
+#[test]
+fn independent_stored_nodes_run_before_either_is_released() {
+    stored_node_concurrency(2, 2);
+}
+
+#[test]
+fn ready_stored_nodes_respect_session_cap() {
+    stored_node_concurrency(3, 2);
+}
+
+fn stored_node_concurrency(leaves: usize, cap: usize) {
+    let root = tempfile::tempdir().unwrap();
+    let release = root.path().join("release");
+    let expression = format!(
+        r#"let
+          make = name: derivation {{ inherit name; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}/$name; while [ ! -e {} ]; do :; done; printf ready > $out" ]; }};
+          leaves = builtins.genList (index: make "parallel-leaf-${{toString index}}") {leaves};
+        in derivation {{ name = "parallel-root"; inherit leaves; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "for leaf in $leaves; do read value < $leaf; done; printf complete > $out" ]; }}"#,
+        root.path().display(),
+        release.display()
+    );
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", &expression])
+        .output()
+        .unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let target = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let config = root.path().join("config.toml");
+    fs::write(&config, format!("direct_store_max_concurrent_nodes = {cap}\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 4\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 4\n")).unwrap();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [("TELCHAR_CONFIG", config.display().to_string())],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 46);
+    write_integer(&mut input, 1);
+    write_string(&mut input, format!("{target}!out").as_bytes());
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut observed_parallel = false;
+    let mut exceeded_cap = false;
+    while Instant::now() < deadline {
+        let mut database = fixture.database.connect();
+        let running = database.query_one(
+            "SELECT count(*) FROM shared_builds WHERE state = 'running' AND derivation_path LIKE '%-parallel-leaf-%.drv'", &[]
+        ).unwrap().get::<_, i64>(0);
+        let started = fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("parallel-leaf-")
+            })
+            .count();
+        if running > cap as i64 || started > cap {
+            exceeded_cap = true;
+            break;
+        }
+        if running == cap as i64 && started == cap {
+            assert_eq!(
+                database
+                    .query_one(
+                        "SELECT count(*) FROM shared_builds WHERE derivation_path = $1",
+                        &[&target]
+                    )
+                    .unwrap()
+                    .get::<_, i64>(0),
+                0
+            );
+            observed_parallel = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&release, b"release").unwrap();
+    loop {
+        let frame = read_integer(&mut output);
+        if frame == nix_worker_protocol::STDERR_NEXT {
+            read_string(&mut output);
+        } else {
+            assert_eq!(frame, STDERR_LAST);
+            break;
+        }
+    }
+    assert_eq!(read_integer(&mut output), 1);
+    assert_eq!(read_string(&mut output), format!("{target}!out"));
+    let status = read_integer(&mut output);
+    let message = read_string(&mut output);
+    assert_eq!(status, 0, "{message}");
+    assert!(message.is_empty());
+    read_result_tail(&mut output, 1);
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    fixture.finish();
+    assert!(!exceeded_cap, "session node cap exceeded before release");
+    assert!(
+        observed_parallel,
+        "independent graph nodes did not run concurrently before release"
+    );
 }
 
 #[test]
@@ -212,7 +322,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
         let continues = keep_going || (continuation && !cancel_running);
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config.toml");
-        fs::write(&config, format!("direct_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
+        fs::write(&config, format!("direct_store_max_concurrent_nodes = 1\ndirect_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
         let name = format!(
             "{operation}-{}-{dependency_failure}-{default_keep_going}-{continuation}-{cancel_running}",
             options
@@ -306,13 +416,13 @@ fn multiple_target_failures_obey_connection_keep_going() {
             assert_eq!(read_integer(&mut output), 0);
             assert_eq!(read_integer(&mut output), 0);
         } else {
-            // Serial execution cannot finish an independent goal ahead of a failed prerequisite.
+            // A one-node session cap keeps the independent goal pending at first failure.
             let statuses = if dependency_failure {
                 if keep_going { vec![10, 0] } else { vec![10] }
             } else if keep_going {
                 vec![3, 10, 0]
             } else {
-                vec![3]
+                vec![3, 10]
             };
             assert_eq!(read_integer(&mut output), statuses.len() as u64);
             for (target, status) in targets.iter().zip(statuses) {
@@ -651,8 +761,9 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
         let expression = format!(
             r#"let
           failed = derivation {{ name = "disconnected-failure-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf started > {}; while [ ! -e {} ]; do :; done; exit 7" ]; }};
+          dependent = derivation {{ name = "disconnected-dependent-{continuation}"; inherit failed; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf dependent > $out" ]; }};
           unrelated = derivation {{ name = "disconnected-unrelated-{continuation}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf unrelated > $out" ]; }};
-        in [ failed unrelated ]"#,
+        in [ failed unrelated dependent ]"#,
             started.display(),
             release.display()
         );
@@ -667,7 +778,7 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let config = root.path().join("config.toml");
-        fs::write(&config, format!("direct_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
+        fs::write(&config, format!("direct_store_max_concurrent_nodes = 1\ndirect_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
         let mut fixture = FrontendFixture::spawn_multi_with_store(
             "unix:///nix/var/nix/daemon-socket/socket",
             [("TELCHAR_CONFIG", config.display().to_string())],
@@ -676,7 +787,7 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
         let mut output = fixture.frontend.stdout.take().unwrap();
         complete_handshake(&mut input, &mut output);
         write_integer(&mut input, 46);
-        write_integer(&mut input, 2);
+        write_integer(&mut input, targets.len() as u64);
         for target in &targets {
             write_string(&mut input, format!("{target}!out").as_bytes());
         }
@@ -1176,7 +1287,7 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
         .unwrap()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    fs::write(&config, "direct_store_max_concurrent_nodes = 1\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],

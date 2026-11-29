@@ -549,6 +549,7 @@ args = ["--stdio"]
     assert_eq!(environment["TELCHAR_NAMESPACE"], "telchar");
     assert_eq!(environment["TELCHAR_JOB_ID"], first);
     assert_eq!(environment["TELCHAR_TASK"], "build");
+    assert_eq!(environment["TELCHAR_TRANSFER_COMPRESSION"], "zstd");
     assert_eq!(
         environment["TELCHAR_SHARED_BUILD_DIGEST"],
         URL_SAFE_NO_PAD.encode(Sha256::digest(b"shared-build-key"))

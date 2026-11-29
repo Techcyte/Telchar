@@ -173,6 +173,11 @@ fn assert_preserved(declared: &DeclaredPathInfo, contents: &[u8]) {
             references: declared.references.clone(),
             deriver: declared.deriver.clone(),
             content_address: declared.content_address.clone(),
+            signatures: declared
+                .signatures
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect(),
         }
     );
     assert_eq!(std::fs::read(&declared.path).unwrap(), contents);

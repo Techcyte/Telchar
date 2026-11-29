@@ -613,6 +613,59 @@ impl<S: Read + Write> WorkerClient<S> {
         })
     }
 
+    pub fn add_multiple_to_store(
+        &mut self,
+        paths: &[AddToStoreNarInfo<'_>],
+        mut send: impl FnMut(usize, &mut dyn Write) -> io::Result<()>,
+        repair: bool,
+        dont_check_signatures: bool,
+    ) -> io::Result<()> {
+        if self.profile.version < WorkerVersion::new(1, 32)
+            || paths.len() > MAXIMUM_ADD_MULTIPLE_TO_STORE_OBJECTS
+        {
+            return Err(protocol_client_error());
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for info in paths {
+            validate_add_to_store_nar(info, repair, dont_check_signatures, self.profile.trust)?;
+            if !unique.insert(info.path) {
+                return Err(protocol_client_error());
+            }
+        }
+        write_worker_integer_to(&mut self.stream, WorkerOperation::AddMultipleToStore.code())?;
+        write_worker_integer_to(&mut self.stream, u64::from(repair))?;
+        write_worker_integer_to(&mut self.stream, u64::from(dont_check_signatures))?;
+        let mut framed = UploadFrames {
+            output: &mut self.stream,
+        };
+        write_worker_integer_to(&mut framed, paths.len() as u64)?;
+        for (index, info) in paths.iter().enumerate() {
+            write_worker_byte_string_to(&mut framed, info.path)?;
+            write_worker_byte_string_to(&mut framed, info.deriver.unwrap_or_default())?;
+            write_worker_byte_string_to(&mut framed, info.nar_hash_hex.as_bytes())?;
+            write_byte_string_collection(&mut framed, info.references)?;
+            write_worker_integer_to(&mut framed, info.registration_time)?;
+            write_worker_integer_to(&mut framed, info.nar_size)?;
+            write_worker_integer_to(&mut framed, u64::from(info.ultimate))?;
+            write_byte_string_collection(&mut framed, info.signatures)?;
+            write_worker_byte_string_to(&mut framed, info.content_address.unwrap_or_default())?;
+            let mut body = UploadBody {
+                output: &mut framed,
+                remaining: info.nar_size,
+            };
+            send(index, &mut body)?;
+            if body.remaining != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "bulk upload NAR is truncated",
+                ));
+            }
+        }
+        write_worker_integer_to(&mut self.stream, 0)?;
+        self.stream.flush()?;
+        read_operation_frames(&mut self.stream, self.profile.version)
+    }
+
     pub fn build_paths_with_results(&mut self, targets: &[Vec<u8>]) -> io::Result<()> {
         if targets.is_empty() || targets.len() > MAXIMUM_QUERY_VALID_PATHS {
             return Err(build_paths_error(BuildPathsFailurePhase::Request));
@@ -720,6 +773,46 @@ impl<S: Read + Write> WorkerClient<S> {
             return Err(protocol_client_error());
         }
         Ok(())
+    }
+}
+
+struct UploadFrames<'a, S> {
+    output: &'a mut S,
+}
+
+impl<S: Write> Write for UploadFrames<'_, S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len().min(64 * 1024);
+        if count > 0 {
+            write_worker_integer_to(self.output, count as u64)?;
+            self.output.write_all(&bytes[..count])?;
+        }
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+struct UploadBody<'a, W> {
+    output: &'a mut W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for UploadBody<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bulk upload NAR exceeds declared size",
+            ));
+        }
+        let count = self.output.write(bytes)?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
     }
 }
 

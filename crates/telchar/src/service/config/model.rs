@@ -105,6 +105,7 @@ impl LocalBackendConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticSshBackendConfig {
+    pub(super) maximum_connections: usize,
     pub(super) target: BackendTarget,
     pub(super) maximum_concurrent_builds: usize,
     pub(super) ready_check_interval: Duration,
@@ -118,26 +119,34 @@ pub struct StaticSshBackendConfig {
 }
 
 impl StaticSshBackendConfig {
+    pub fn maximum_connections(&self) -> usize {
+        self.maximum_connections
+    }
+
+    pub(crate) fn validate_transport_files(&self) -> io::Result<()> {
+        super::helpers::validate_identity_file(&self.identity_file)?;
+        super::helpers::validate_known_hosts_file(&self.known_hosts_file)
+    }
+
     pub(crate) fn discovered(
         target: BackendTarget,
         maximum_concurrent_builds: usize,
         destination: String,
         port: u16,
-        identity_file: PathBuf,
-        known_hosts_file: PathBuf,
-        ssh_program: PathBuf,
+        discovery: &StaticSshConsulConfig,
     ) -> Self {
         Self {
             target,
             maximum_concurrent_builds,
+            maximum_connections: discovery.maximum_connections,
             ready_check_interval: Duration::from_secs(300),
             unavailable_check_interval: Duration::from_secs(60),
             check_timeout: Duration::from_secs(10),
             destination,
             port,
-            identity_file,
-            known_hosts_file,
-            ssh_program,
+            identity_file: discovery.identity_file.clone(),
+            known_hosts_file: discovery.known_hosts_file.clone(),
+            ssh_program: discovery.ssh_program.clone(),
         }
     }
 
@@ -256,6 +265,7 @@ impl StaticSshEc2Config {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticSshConsulConfig {
+    pub(super) maximum_connections: usize,
     pub(super) name: String,
     pub(super) system: String,
     pub(super) supported_features: Vec<String>,
@@ -277,6 +287,9 @@ pub struct StaticSshConsulConfig {
 }
 
 impl StaticSshConsulConfig {
+    pub fn maximum_connections(&self) -> usize {
+        self.maximum_connections
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -753,6 +766,7 @@ pub struct NomadBackendConfig {
     pub(super) cleanup_timeout: Duration,
     pub(super) constraints: Vec<NomadConstraint>,
     pub(super) transfer_endpoint: String,
+    pub(super) transfer_compression: crate::nomad::transfer_codec::TransferCompression,
     pub(super) callback_connect: Option<NomadCallbackConnect>,
     pub(super) transfer_authentication: NomadTransferAuthentication,
     pub(super) store: NomadStoreConfig,
@@ -874,6 +888,10 @@ impl NomadBackendConfig {
 
     pub fn constraints(&self) -> &[NomadConstraint] {
         &self.constraints
+    }
+
+    pub fn transfer_compression(&self) -> crate::nomad::transfer_codec::TransferCompression {
+        self.transfer_compression
     }
 
     pub fn transfer_endpoint(&self) -> &str {

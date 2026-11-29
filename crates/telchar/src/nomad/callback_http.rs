@@ -61,6 +61,10 @@ pub fn accept_connection<S: Read + Write>(
             "sec-websocket-protocol",
             HeaderValue::from_static("telchar-nomad-transfer-v1"),
         );
+        response.headers_mut().insert(
+            super::transfer_codec::CAPABILITY_HEADER,
+            HeaderValue::from_static(super::transfer_codec::CAPABILITY),
+        );
         Ok(response)
     }
     let trace_context = std::sync::Mutex::new(telchar_telemetry::TraceContext::default());

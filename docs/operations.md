@@ -159,6 +159,7 @@ Ready hosts are checked every five minutes by default. Unavailable hosts are che
 ready_check_interval_seconds = 300
 unavailable_check_interval_seconds = 60
 check_timeout_seconds = 10
+maximum_connections = 2
 identity_file = "/run/secrets/telchar-builder-key"
 known_hosts_file = "/etc/telchar/ssh-known-hosts"
 
@@ -170,7 +171,13 @@ address = "builder-1.example"
 selection_priority = 10
 ```
 
-`selection_priority` is optional and defaults to `1`. Higher values receive compatible builds first. When every compatible backend at a higher priority is at capacity, selection falls through to available lower-priority local, SSH, or Nomad capacity. Within equal priorities, successful producers of dependency input paths receive preference; ties preserve configuration order. Locality never overrides system/features, SSH readiness, or available capacity. Missing, stale, or busy producers fall back to ordinary selection without waiting for their location. Cached or already-valid outputs do not create a producer record. This setting is distinct from Nomad's allocation `priority` range. Consul-discovered SSH services may override their pool default with scalar service metadata `telchar_priority`.
+`selection_priority` is optional and defaults to `1`. Higher values receive compatible builds first. When every compatible backend at a higher priority is at capacity, selection falls through to available lower-priority local, SSH, or Nomad capacity. Within equal priorities, prefer the backend that has completed the most nodes of the same direct-store request, then rank successful producers of dependency inputs by retained NAR bytes; ties preserve configuration order. Locality never overrides system/features, SSH readiness, or available capacity. Missing, stale, or busy producers fall back to ordinary selection without waiting for their location. Cached or already-valid outputs do not create a producer record. This setting is distinct from Nomad's allocation `priority` range. Consul-discovered SSH services may override their pool default with scalar service metadata `telchar_priority`.
+
+`maximum_connections` bounds authenticated worker-protocol connections per SSH target (default `2`); like SSH credentials and capacity, it cascades from group to pool to static host. Consul and EC2 members inherit their pool setting. It is separate from `maximum_concurrent_builds`: a build waiting for a connection still holds its backend permit, and the wait counts against its execution timeout and observes cancellation. Idle connections retain their SSH child and negotiated `WorkerClient` across builds; each connection has its own stderr reader and process group. SSH multiplexing is disabled so cleanup cannot terminate an operator-owned shared master.
+
+Missing build inputs are uploaded with stock Nix `AddMultipleToStore`, in dependency order. Each NAR is staged separately under existing disk, object, aggregate and rate limits; the closure is not buffered in memory. An interrupted bulk import may leave valid inputs in the remote store, but never authorizes build replay or bypasses gateway output validation.
+
+On checkout Telchar validates protected identity and known-hosts files again and fingerprints their contents and permissions. Atomically replacing either file retires stale idle sessions on their next checkout; already active work finishes on its exact authenticated connection. Routing reloads create fresh connection pools while existing work retains its generation. A failed read-only idle liveness probe can open a fresh authenticated connection before staging or execution. Any failure after the transaction starts discards only that connection and fails the request: `BuildDerivation` is never silently replayed. Other leased connections are unaffected. Readiness probes and exact-output recovery continue to use independent short-lived connections.
 
 All values must be positive and bounded. Network, host-key, authentication, remote-command, and protocol failures share one `unavailable` state. Static SSH work is never retried or migrated after dispatch; hosts can disappear after a successful check. Recovery remains bound to the assigned target.
 
@@ -203,17 +210,22 @@ Persist GC roots and monitor them with the gateway store, import spool, and disk
 
 `lifecycle_detail_retention_days` defaults to `30`, accepts `1`–`3650`, and requires restart. After root reconciliation, sixty-second maintenance prunes bounded pages of reconciled leases, detached/delivered attachments, and unreferenced closed sessions. Age starts at final closure/reconciliation, including execution cleanup and hook-root release. Unresolved consumers block pruning; request, attempt, result, and ownership audit records remain.
 
-Stored dependency graph admission uses these top-level service TOML settings (daemon restart required):
+Stored dependency graph admission and execution use these top-level service TOML settings (daemon restart required):
 
 ```toml
 direct_store_keep_going = false
 direct_store_continue_after_failure = true
+direct_store_max_concurrent_nodes = 8
 maximum_stored_build_nodes = 4096
 maximum_stored_build_depth = 128
 maximum_stored_build_bytes = 67108864
 ```
 
-`direct_store_keep_going` controls whether direct-store clients wait for all targets after ordinary failure. Explicit connection `SetOptions` wins; stock ssh-ng sends none. With the default `false`, failure is answered immediately and the protocol connection closes. `direct_store_continue_after_failure = true` keeps walking independent nodes only under `detach-and-finish`; `cancel-running` or `false` stops the walk. Both settings require daemon restart and apply to single-target dependency graphs too. Running builds retain normal recovery, but unstarted background nodes are not persisted across daemon restart. No automatic retries. See the [behavior table](compatibility.md#direct-store-target-boundary).
+`direct_store_max_concurrent_nodes` must be positive and bounds in-flight node threads per direct-store request, not total daemon concurrency or graph size. The default is `8`. Actual parallel execution also needs subject admission, backend permits, and executor Nix capacity. No parent execution slot is held while prerequisites run. Ready nodes are ordered by longest remaining unbuilt chain descending, then derivation path. A shared node takes the highest priority among requests needing it. Subjects remain round-robin; within a subject, requests with the fewest running builds go first (FIFO ties), then their highest-priority ready node. These priorities and same-request placement history are process-local, not durable scheduling policy.
+
+`direct_store_keep_going` controls whether direct-store clients wait for all targets after ordinary failure. Explicit connection `SetOptions` wins; stock ssh-ng sends none. With the default `false`, failure is answered immediately and the protocol connection closes without waiting for already-running nodes. Those nodes follow `running_disconnect_policy`: `detach-and-finish` lets them finish; `cancel-running` cancels them. Separately, `direct_store_continue_after_failure = true` starts independent unstarted nodes only under `detach-and-finish`; `false` or `cancel-running` stops new starts. All three direct-store settings require daemon restart and apply to single-target dependency graphs too. Running builds retain normal recovery, but unstarted graph nodes are dropped on daemon restart; resubmission rebuilds priorities. No execution migration or automatic retries. See the [behavior table](compatibility.md#direct-store-target-boundary).
+
+Concurrent live node logs use `STDERR_NEXT` with `[<derivation name>]` prefixes. Delivery remains bounded and may truncate; it is not ordered across nodes or replayable after disconnect. Single-node responses retain their exact existing bytes. Observe [queue, permit and log metrics](metrics.md#shared-build-scheduling) separately when tuning concurrency; a durable `running` count alone does not establish actual executor overlap.
 
 Nodes count distinct visited derivations, including the target; valid selected outputs prune traversal. Depth counts the active dependency chain. Bytes count unique exported derivation contents, not inputs or outputs. Nodes, depth, and bytes must be positive; each derivation is limited to 16 MiB. Depth defaults to 128 and accepts any positive value representable by the configuration integer and platform size. Keep it conservatively bounded: recursive traversal can exhaust the thread stack and terminate the daemon. Depth above 128 emits a startup warning. Node, depth, cycle, and byte rejections have distinct phases identifying the rejected derivation and bounds. Set these through `services.telchar.settings` on NixOS; SIGHUP does not reload them.
 
@@ -310,7 +322,7 @@ Delivery is at least once: a crash between upload and acknowledgement can repeat
 
 When multiple gateways share a cache, configure `narinfo-cache-negative-ttl = 0` (or a short value) on each gateway's Nix daemon. A cached miss can otherwise hide another gateway's cache publication until its negative cache entry expires.
 
-Configure hooks only through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol.
+Configure hooks only through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol. The [direct-store example](../examples/direct-store/README.md) includes a JSON-consuming publication script, client copy-back signing requirements, and graph admission log interpretation. Gateway signing keys belong in protected files outside the Nix store; configure `secret-key-files` on the gateway Nix daemon and `trusted-public-keys` on clients, not in Telchar TOML.
 
 ## Read-only operator CLI
 

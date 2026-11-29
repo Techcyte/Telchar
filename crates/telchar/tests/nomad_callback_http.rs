@@ -79,6 +79,11 @@ fn accepts_bounded_websocket_upgrade_with_exact_subprotocol() {
     socket.set_maximum_message_bytes(8192);
     let stream = socket.into_inner();
     assert!(
+        String::from_utf8_lossy(&stream.output)
+            .to_ascii_lowercase()
+            .contains("telchar-transfer-capabilities: nar-zstd-v1\r\n")
+    );
+    assert!(
         String::from_utf8(stream.output)
             .expect("response is UTF-8")
             .starts_with("HTTP/1.1 101 Switching Protocols\r\n")

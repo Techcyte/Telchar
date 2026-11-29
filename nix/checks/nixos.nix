@@ -44,6 +44,7 @@ import ./nixos/oci.nix {
   nixos-service-boundary = import ./nixos/service-boundary.nix {
     inherit pkgs nixosSystem telcharModule;
   };
+  nixos-direct-store-example = import ./nixos/direct-store-example.nix checkArgs;
   nixos-cached-output = import ./nixos/cached-output.nix checkArgs;
   nixos-export-connections = import ./nixos/export-connections.nix checkArgs;
   nixos-import-connections = import ./nixos/import-connections.nix checkArgs;
@@ -85,3 +86,4 @@ import ./nixos/oci.nix {
   nixos-cascading = import ./nixos/cascading.nix checkArgs;
 }
 // import ./nixos/recovery.nix checkArgs
+// import ./nixos/transfer-benchmark.nix checkArgs

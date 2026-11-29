@@ -147,6 +147,12 @@ pub(super) fn serve_accepted_connection(
             service_config.direct_store_keep_going(),
             service_config.direct_store_continue_after_failure(),
         )
+        .direct_store_execution(
+            service_config.direct_store_max_concurrent_nodes(),
+            gateway_store.clone(),
+            backends.clone(),
+            Arc::clone(shared_builds),
+        )
         .stores(
             &mut store_query,
             store_export.as_mut(),

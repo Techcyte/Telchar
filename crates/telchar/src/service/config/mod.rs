@@ -129,6 +129,7 @@ pub struct ServiceConfig {
     running_disconnect_policy: RunningDisconnectPolicy,
     direct_store_keep_going: bool,
     direct_store_continue_after_failure: bool,
+    direct_store_max_concurrent_nodes: usize,
     output_retention: OutputRetention,
     lifecycle_detail_retention: Duration,
     history_retention: Option<HistoryRetention>,
@@ -192,6 +193,10 @@ impl ServiceConfig {
 
     pub fn direct_store_continue_after_failure(&self) -> bool {
         self.direct_store_continue_after_failure
+    }
+
+    pub fn direct_store_max_concurrent_nodes(&self) -> usize {
+        self.direct_store_max_concurrent_nodes
     }
 
     pub fn output_retention(&self) -> OutputRetention {
@@ -315,6 +320,8 @@ impl ServiceConfig {
         if self.direct_store_keep_going != replacement.direct_store_keep_going
             || self.direct_store_continue_after_failure
                 != replacement.direct_store_continue_after_failure
+            || self.direct_store_max_concurrent_nodes
+                != replacement.direct_store_max_concurrent_nodes
             || self.running_disconnect_policy != replacement.running_disconnect_policy
             || self.output_retention != replacement.output_retention
             || self.lifecycle_detail_retention != replacement.lifecycle_detail_retention
@@ -568,6 +575,10 @@ impl ServiceConfig {
             return Err(invalid("retained input byte limit is invalid"));
         }
 
+        let direct_store_max_concurrent_nodes = raw.direct_store_max_concurrent_nodes.unwrap_or(8);
+        if direct_store_max_concurrent_nodes == 0 {
+            return Err(invalid("direct store concurrency limit is invalid"));
+        }
         let defaults = crate::build::StoredBuildLimits::default();
         let stored_build_limits = crate::build::StoredBuildLimits::new(
             raw.maximum_stored_build_nodes
@@ -717,6 +728,7 @@ impl ServiceConfig {
             direct_store_continue_after_failure: raw
                 .direct_store_continue_after_failure
                 .unwrap_or(true),
+            direct_store_max_concurrent_nodes,
             running_disconnect_policy,
             output_retention,
             lifecycle_detail_retention,

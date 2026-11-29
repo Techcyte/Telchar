@@ -220,6 +220,7 @@ fn worker_build_outcome(
         .unwrap()
         .unwrap();
     let entry = PathManifestEntry {
+        signatures: Vec::new(),
         path: String::from_utf8(build.derivation_path.clone()).unwrap(),
         nar_hash: info.nar_hash_hex().to_owned(),
         nar_size: info.nar_size(),
@@ -343,7 +344,56 @@ fn worker_build_outcome(
         WorkerConfig::from_lookup(|name| values.get(name).map(|value| value.to_string())).unwrap();
     let mut session = receive_manifest(&config).unwrap();
     session.resolve_inputs(uri).unwrap();
+    let mut expected_signatures = Vec::new();
     match (session.build(uri), failure) {
+        (Ok(result), _) if !result.outputs().is_empty() => {
+            let directory = PathBuf::from(std::env::var_os("TELCHAR_EXECUTION_ROOT").unwrap());
+            for name in ["builder", "gateway"] {
+                let key = directory.join(format!("{name}.key"));
+                let public = directory.join(format!("{name}.pub"));
+                command(&[
+                    "nix-store",
+                    "--generate-binary-cache-key",
+                    &format!("{name}.test-1"),
+                    key.to_str().unwrap(),
+                    public.to_str().unwrap(),
+                ]);
+                for (_, path) in result.outputs() {
+                    let output = Command::new("nix")
+                        .args([
+                            "--extra-experimental-features",
+                            "nix-command",
+                            "store",
+                            "sign",
+                            "--store",
+                            uri,
+                            "--key-file",
+                            key.to_str().unwrap(),
+                            std::str::from_utf8(path).unwrap(),
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success(), "{output:?}");
+                    assert!(output.stdout.is_empty(), "{output:?}");
+                    assert_eq!(
+                        String::from_utf8(output.stderr).unwrap(),
+                        "added 1 signatures\n"
+                    );
+                }
+            }
+            let endpoint = GatewayStoreEndpoint::parse(uri).unwrap();
+            expected_signatures =
+                telchar::store::daemon::GatewayStoreConnection::connect(&endpoint)
+                    .unwrap()
+                    .query_path_info(&result.outputs()[0].1)
+                    .unwrap()
+                    .unwrap()
+                    .signatures()
+                    .iter()
+                    .map(|value| String::from_utf8(value.clone()).unwrap())
+                    .collect();
+            session.return_outputs(uri, &result).unwrap();
+        }
         (Ok(result), _) => session.return_outputs(uri, &result).unwrap(),
         (Err(error), Some(_)) => session.report_failure(&error, 65536).unwrap(),
         (result, expected) => {
@@ -369,6 +419,16 @@ fn worker_build_outcome(
     } else {
         assert_eq!(result.outcome, expected);
         let metadata = metadata.unwrap();
+        assert_eq!(metadata.signatures, expected_signatures, "{metadata:?}");
+        for name in ["builder.test-1:", "gateway.test-1:"] {
+            assert!(
+                metadata
+                    .signatures
+                    .iter()
+                    .any(|value| value.starts_with(name)),
+                "{metadata:?}"
+            );
+        }
         assert_eq!(metadata.nar_size, nar.len() as u64);
         use sha2::Digest;
         let hash = sha2::Sha256::digest(&nar)

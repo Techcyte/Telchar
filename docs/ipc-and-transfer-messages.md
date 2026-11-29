@@ -112,6 +112,8 @@ worker  → gateway  BuildResult
 
 `LogChunk` and output pairs repeat as permitted by session state. Invalid reordering or direction is rejected by the transfer state machine.
 
+Path metadata requires a `signatures` array (empty when unsigned), bounded to 256 entries of at most 4096 bytes each, with no NUL bytes. Worker output metadata carries every signature returned by its Nix daemon; the gateway preserves these during import. Gateway `QueryPathInfo` returns all authoritative stored signatures, including gateway-daemon signatures, without selecting a preferred signer. Signatures do not replace output validation or enable upload-signature enforcement. Gateway and allocation workers must use the same transfer schema; deploy matching versions together.
+
 ### Nomad callback authentication
 
 This section is specific to callbacks from `telchar-nomad-worker` running inside a Nomad allocation. `Authenticate` metadata contains:
