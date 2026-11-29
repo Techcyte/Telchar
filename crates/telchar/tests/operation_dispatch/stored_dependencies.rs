@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn read_result_tail(output: &mut impl Read, expected_outputs: usize) {
+pub(super) fn read_result_tail(output: &mut impl Read, expected_outputs: usize) {
     for _ in 0..6 {
         assert_eq!(read_integer(output), 0);
     }

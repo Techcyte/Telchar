@@ -45,6 +45,8 @@ mod detached_completion;
 mod hook_delivery_restart;
 #[path = "operation_dispatch/load.rs"]
 mod load;
+#[path = "operation_dispatch/parallel_failure.rs"]
+mod parallel_failure;
 #[path = "operation_dispatch/protocol.rs"]
 mod protocol;
 #[path = "operation_dispatch/queueing.rs"]
