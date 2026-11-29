@@ -117,6 +117,106 @@ fn frontend_delivers_response_after_request_half_close() {
 }
 
 #[test]
+fn frontend_delivers_complete_rejection_before_client_closes() {
+    rejection_delivery(false);
+}
+
+#[test]
+fn frontend_reports_client_closing_before_rejection_trailer() {
+    rejection_delivery(true);
+}
+
+fn rejection_delivery(close_before_trailer: bool) {
+    let (mut output, response) = UnixStream::pair().unwrap();
+    output
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let root = tempfile::tempdir().expect("frontend fixture directory creates");
+    let socket = root.path().join("daemon.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("fixture daemon socket binds");
+    let mut frontend = Command::new(env!("CARGO_BIN_EXE_telchar"))
+        .arg("serve-stdio")
+        .env("TELCHAR_IPC_SOCKET", &socket)
+        .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(response)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("frontend starts");
+    let mut frame = Vec::new();
+    nix_worker_protocol::write_worker_error(
+        &mut frame,
+        "cached build metadata could not be validated",
+    )
+    .unwrap();
+    // Source-position and trace counts complete the structured error frame.
+    let trailer = frame.split_off(frame.len() - 16);
+    let prefix = frame.clone();
+    let daemon = thread::spawn(move || {
+        let listener = IpcListener::from_listener(listener, rustix::process::getuid().as_raw());
+        let mut connection = listener.accept().expect("authenticated envelope reads");
+        let stream = connection.stream_mut();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(&prefix).unwrap();
+        let mut release = [0];
+        stream.read_exact(&mut release).unwrap();
+        assert_eq!(release, [1]);
+        stream.write_all(&trailer).unwrap();
+    });
+    let mut input = frontend.stdin.take().unwrap();
+    let mut received = vec![0; frame.len()];
+    output.read_exact(&mut received).unwrap();
+    assert_eq!(received, frame);
+    if close_before_trailer {
+        output.shutdown(std::net::Shutdown::Read).unwrap();
+        drop(output);
+        input.write_all(&[1]).unwrap();
+    } else {
+        input.write_all(&[1]).unwrap();
+        received.clear();
+        output.read_to_end(&mut received).unwrap();
+        assert_eq!(received, [0; 16]);
+        drop(output);
+    }
+    drop(input);
+    let status = frontend.wait().unwrap();
+    let mut diagnostics = String::new();
+    frontend
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostics)
+        .unwrap();
+    daemon.join().expect("fixture daemon completes");
+    assert_eq!(
+        status.success(),
+        !close_before_trailer,
+        "{status}: {diagnostics}"
+    );
+    if close_before_trailer {
+        assert!(
+            diagnostics.contains("event=\"ipc.relay.failed\""),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains("phase=\"flush\""), "{diagnostics}");
+        assert!(
+            diagnostics.contains("error_kind=BrokenPipe"),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("event=\"ipc.frontend.failed\""),
+            "{diagnostics}"
+        );
+    } else {
+        assert!(!diagnostics.contains(" WARN "), "{diagnostics}");
+        assert!(!diagnostics.contains(" ERROR "), "{diagnostics}");
+    }
+}
+
+#[test]
 fn frontend_applies_configured_identity_mapping() {
     let fixture = Fixture::start();
     let config = fixture.root.join("frontend.toml");
