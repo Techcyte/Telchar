@@ -73,6 +73,27 @@ impl BuildGraph {
         self.completed.insert(path);
     }
 
+    pub(super) fn speculative_candidates(&self) -> Vec<(BuildRequest, Vec<Vec<u8>>)> {
+        self.pending
+            .iter()
+            .filter_map(|(path, build)| {
+                let unresolved = self.dependencies[path]
+                    .difference(&self.completed)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (!unresolved.is_empty()
+                    && unresolved.iter().all(|path| self.running.contains(path)))
+                .then(|| (build.clone(), unresolved))
+            })
+            .collect()
+    }
+
+    pub(super) fn start_speculative(&mut self, path: &[u8]) -> Option<BuildRequest> {
+        let build = self.pending.remove(path)?;
+        self.running.insert(path.to_vec());
+        Some(build)
+    }
+
     pub(super) fn running(&self) -> usize {
         self.running.len()
     }

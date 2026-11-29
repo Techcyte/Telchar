@@ -86,6 +86,14 @@ fn invalid_nomad_response_logs_cause_at_warn() {
 }
 
 #[test]
+fn placement_withdrawal_is_not_an_execution_failure() {
+    let withdrawn = Err(std::io::Error::other(super::SpeculativePlacementWithdrawn));
+    assert_eq!(super::execution_outcome(&withdrawn), "withdrawn");
+    let failed = Err(std::io::Error::other("cleanup unconfirmed"));
+    assert_eq!(super::execution_outcome(&failed), "failed");
+}
+
+#[test]
 fn exposes_only_bounded_nomad_callback_diagnostics() {
     for diagnostic in [
         "Nomad transfer setup timed out",

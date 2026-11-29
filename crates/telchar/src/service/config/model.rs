@@ -792,6 +792,8 @@ pub struct NomadTaskTemplate {
 pub struct NomadBackendConfig {
     pub(super) input_source: InputSource,
     pub(super) input_substitution_timeout: Duration,
+    pub(super) shared_node_store: bool,
+    pub(super) speculative_placement_timeout: Duration,
     pub(super) target: BackendTarget,
     pub(super) maximum_concurrent_builds: usize,
     pub(super) max_retries: usize,
@@ -830,6 +832,14 @@ impl NomadBackendConfig {
 
     pub fn input_substitution_timeout(&self) -> Duration {
         self.input_substitution_timeout
+    }
+
+    pub fn shared_node_store(&self) -> bool {
+        self.shared_node_store
+    }
+
+    pub fn speculative_placement_timeout(&self) -> Duration {
+        self.speculative_placement_timeout
     }
 
     pub fn target(&self) -> &BackendTarget {

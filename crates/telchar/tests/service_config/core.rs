@@ -100,6 +100,22 @@ fn direct_store_node_limit_is_positive_and_requires_restart() {
 }
 
 #[test]
+fn speculative_dependents_default_enabled_and_require_restart() {
+    let mut environment = Environment::default();
+    let root = fixture_root("speculative-dependents");
+    let path = root.join("telchar.toml");
+    environment.set("TELCHAR_CONFIG", &path);
+    fs::write(&path, "").unwrap();
+    let defaults = load(&environment).unwrap();
+    assert!(defaults.direct_store_speculative_dependents());
+    fs::write(&path, "direct_store_speculative_dependents = false\n").unwrap();
+    let disabled = load(&environment).unwrap();
+    assert!(!disabled.direct_store_speculative_dependents());
+    assert!(defaults.validate_static_ssh_reload(&disabled).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn direct_store_failure_policy_defaults_and_requires_restart() {
     let mut environment = Environment::default();
     let root = fixture_root("direct-store-policy");

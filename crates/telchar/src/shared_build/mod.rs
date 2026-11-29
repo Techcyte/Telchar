@@ -420,6 +420,48 @@ impl SharedBuildRegistry {
             .map(|retained| Arc::clone(&retained.paths))
     }
 
+    pub fn record_worker_outputs(
+        &self,
+        build_key: &str,
+        attempt_id: i64,
+        paths: Vec<crate::store::closure::ClosurePath>,
+    ) -> std::io::Result<()> {
+        let roots = paths
+            .iter()
+            .map(|path| path.store_path.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        crate::store::closure::validate_input_closure(&roots, &paths, true)?;
+        if attempt_id <= 0 {
+            return Err(std::io::Error::other("invalid worker output attempt"));
+        }
+        let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let active = active
+            .get(build_key)
+            .ok_or_else(|| std::io::Error::other("missing active shared build"))?;
+        *active
+            .worker_outputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((attempt_id, Arc::new(paths)));
+        Ok(())
+    }
+
+    pub fn worker_outputs(
+        &self,
+        build_key: &str,
+        attempt_id: i64,
+    ) -> Option<Arc<Vec<crate::store::closure::ClosurePath>>> {
+        let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let active = active.get(build_key)?;
+        let outputs = active
+            .worker_outputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        outputs
+            .as_ref()
+            .filter(|(id, _)| *id == attempt_id)
+            .map(|(_, paths)| Arc::clone(paths))
+    }
+
     pub fn active_build_count(&self) -> usize {
         self.active
             .lock()
@@ -454,6 +496,7 @@ struct ActiveInputClosure {
 struct ActiveBuild {
     state: Mutex<ActiveBuildState>,
     input_closure: Mutex<Option<ActiveInputClosure>>,
+    worker_outputs: Mutex<Option<(i64, Arc<Vec<crate::store::closure::ClosurePath>>)>>,
     completed: Condvar,
     waiting: Mutex<usize>,
     log_subscribers: Mutex<Vec<Weak<SharedBuildLogSubscription>>>,

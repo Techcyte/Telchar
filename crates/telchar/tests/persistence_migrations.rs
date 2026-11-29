@@ -108,6 +108,125 @@ fn unrelated_tls_authority_fails_to_migrate() {
 }
 
 #[test]
+fn provisional_prerequisites_survive_restart_and_fence_stale_owners() {
+    use telchar::backend::BackendKind;
+
+    let mut fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
+    let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+    let child = "/nix/store/22222222222222222222222222222222-child.drv";
+    for (path, digest) in [(parent, 1_u8), (child, 2_u8)] {
+        telchar::persistence::claim_shared_build(
+            fixture.url(),
+            path,
+            &[digest; 32],
+            "ssh",
+            BackendKind::StaticSsh,
+            BackendKind::StaticSsh.capabilities(),
+            None,
+            &["/nix/store/33333333333333333333333333333333-output"],
+        )
+        .expect("build claims");
+        telchar::persistence::start_shared_build(fixture.url(), path).expect("build starts");
+        telchar::persistence::collect_shared_build(fixture.url(), path).expect("build collects");
+    }
+    let mut client = fixture.connect();
+    let attempts = client
+        .query(
+            "SELECT attempt_id FROM shared_build_attempts ORDER BY derivation_path",
+            &[],
+        )
+        .expect("attempt identities read");
+    let parent_attempt: i64 = attempts[0].get(0);
+    let child_attempt: i64 = attempts[1].get(0);
+    client
+        .execute(
+            "INSERT INTO provisional_prerequisites (attempt_id, prerequisite_attempt_id)
+             VALUES ($1, $2)",
+            &[&child_attempt, &parent_attempt],
+        )
+        .expect("exact prerequisite attempt persists");
+    client
+        .execute(
+            "UPDATE shared_builds SET state = 'provisional',
+                 result_metadata = '{\"status\":\"built\"}'::jsonb
+             WHERE derivation_path = $1",
+            &[&child],
+        )
+        .expect("validated child remains nonterminal");
+    drop(client);
+    fixture.restart();
+    let mut client = fixture.connect();
+    let row = client
+        .query_one(
+            "SELECT b.state, b.completed_at IS NULL, b.expires_at IS NULL,
+                    p.prerequisite_attempt_id
+             FROM shared_builds b JOIN shared_build_attempts a USING (derivation_path)
+             JOIN provisional_prerequisites p USING (attempt_id)
+             WHERE b.derivation_path = $1",
+            &[&child],
+        )
+        .expect("provisional identity survives restart");
+    assert_eq!(row.get::<_, String>(0), "provisional");
+    assert!(row.get::<_, bool>(1));
+    assert!(row.get::<_, bool>(2));
+    assert_eq!(row.get::<_, i64>(3), parent_attempt);
+    assert!(
+        client
+            .execute(
+                "INSERT INTO provisional_prerequisites (attempt_id, prerequisite_attempt_id)
+                 VALUES ($1, $1)",
+                &[&child_attempt],
+            )
+            .is_err(),
+        "a build cannot depend on its own attempt"
+    );
+    client
+        .execute(
+            "INSERT INTO speculative_placement_waits (attempt_id) VALUES ($1)",
+            &[&child_attempt],
+        )
+        .expect("placement wait persists");
+    drop(client);
+    fixture.restart();
+    let mut client = fixture.connect();
+    assert_eq!(
+        client
+            .query_one("SELECT attempt_id FROM speculative_placement_waits", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        child_attempt
+    );
+    client
+        .batch_execute(
+            "SET telchar.owner_kind = 'daemon';
+             SET telchar.owner_token = 'expired-owner';
+             SET telchar.owner_generation = '1';",
+        )
+        .expect("stale owner configures");
+    for statement in [
+        "INSERT INTO provisional_prerequisites (attempt_id, prerequisite_attempt_id) VALUES ($1, $2)",
+        "UPDATE provisional_prerequisites SET prerequisite_attempt_id = $2 WHERE attempt_id = $1",
+        "DELETE FROM provisional_prerequisites WHERE attempt_id = $1 AND prerequisite_attempt_id = $2",
+    ] {
+        let error = client
+            .execute(statement, &[&child_attempt, &parent_attempt])
+            .expect_err("stale owner cannot mutate prerequisite links");
+        assert_eq!(error.code().map(|code| code.code()), Some("55000"));
+    }
+    for statement in [
+        "INSERT INTO speculative_placement_waits (attempt_id) VALUES ($1)",
+        "UPDATE speculative_placement_waits SET attempt_id = $1 WHERE attempt_id = $1",
+        "DELETE FROM speculative_placement_waits WHERE attempt_id = $1",
+    ] {
+        let error = client
+            .execute(statement, &[&child_attempt])
+            .expect_err("stale owner cannot mutate placement wait");
+        assert_eq!(error.code().map(|code| code.code()), Some("55000"));
+    }
+}
+
+#[test]
 fn latest_migration_version_matches_resulting_schema() {
     let fixture = PostgresFixture::start();
 
@@ -117,7 +236,7 @@ fn latest_migration_version_matches_resulting_schema() {
         telchar::persistence::latest_migration_version(),
         outcome.resulting_version
     );
-    assert_eq!(outcome.resulting_version, 39);
+    assert_eq!(outcome.resulting_version, 42);
 }
 
 #[test]
@@ -133,7 +252,7 @@ fn empty_database_migrates_to_minimum_lifecycle_schema() {
             &[],
         )
         .expect("migration ledger reads");
-    assert_eq!(ledger.len(), 39);
+    assert_eq!(ledger.len(), 42);
     assert_eq!(ledger[0].get::<_, i64>(0), 1);
     assert_eq!(ledger[0].get::<_, String>(1), "minimum_lifecycle");
     assert_eq!(ledger[0].get::<_, Vec<u8>>(2).len(), 32);
@@ -357,7 +476,7 @@ fn shared_build_attempt_migration_backfills_active_builds() {
     let outcome = telchar::persistence::migrate(fixture.url()).expect("attempt migration applies");
 
     assert_eq!(outcome.previously_applied, 11);
-    assert_eq!(outcome.applied_this_run, 28);
+    assert_eq!(outcome.applied_this_run, 31);
     let attempt = telchar::persistence::read_shared_build_attempt(
         fixture.url(),
         "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-active.drv",
@@ -412,7 +531,7 @@ fn output_retention_migration_backfills_version_one_rows() {
     let outcome = telchar::persistence::migrate(fixture.url()).expect("version two migrates");
 
     assert_eq!(outcome.previously_applied, 1);
-    assert_eq!(outcome.applied_this_run, 38);
+    assert_eq!(outcome.applied_this_run, 41);
     let mut client = fixture.connect();
     let active_seconds = client
         .query_one(
@@ -447,8 +566,8 @@ fn rerunning_an_exact_prefix_is_idempotent() {
     let second = telchar::persistence::migrate(fixture.url()).expect("second migration succeeds");
 
     assert_eq!(first.previously_applied, 0);
-    assert_eq!(first.applied_this_run, 39);
-    assert_eq!(second.previously_applied, 39);
+    assert_eq!(first.applied_this_run, 42);
+    assert_eq!(second.previously_applied, 42);
     assert_eq!(second.applied_this_run, 0);
     assert_eq!(
         fixture
@@ -456,7 +575,7 @@ fn rerunning_an_exact_prefix_is_idempotent() {
             .query_one("SELECT count(*) FROM telchar_schema_migrations", &[])
             .expect("ledger count reads")
             .get::<_, i64>(0),
-        39
+        42
     );
 }
 
@@ -541,7 +660,7 @@ fn schema_and_ledger_survive_a_database_restart() {
     fixture.restart();
 
     let second = telchar::persistence::migrate(fixture.url()).expect("second migration succeeds");
-    assert_eq!(first.applied_this_run, 39);
+    assert_eq!(first.applied_this_run, 42);
     assert_eq!(second.applied_this_run, 0);
     assert_eq!(
         fixture
@@ -549,7 +668,7 @@ fn schema_and_ledger_survive_a_database_restart() {
             .query_one("SELECT count(*) FROM telchar_schema_migrations", &[])
             .expect("ledger count reads")
             .get::<_, i64>(0),
-        39
+        42
     );
 }
 
@@ -577,7 +696,7 @@ fn concurrent_runners_apply_the_migration_once() {
             .iter()
             .map(|outcome| outcome.applied_this_run)
             .sum::<usize>(),
-        39
+        42
     );
     assert_eq!(
         fixture
@@ -585,6 +704,6 @@ fn concurrent_runners_apply_the_migration_once() {
             .query_one("SELECT count(*) FROM telchar_schema_migrations", &[])
             .expect("ledger count reads")
             .get::<_, i64>(0),
-        39
+        42
     );
 }

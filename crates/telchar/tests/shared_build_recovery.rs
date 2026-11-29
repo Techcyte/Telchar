@@ -20,17 +20,39 @@ struct OutputStore {
     valid: BTreeSet<String>,
     checked: Vec<String>,
     validation_failure: bool,
+    expire_on_retention: bool,
+    discarded: Vec<String>,
 }
 
 impl SharedBuildOutputStore for OutputStore {
     fn retain_outputs(
         &mut self,
-        _: &dyn telchar::persistence::DatabaseSource,
-        _: &SharedBuild,
+        database: &dyn telchar::persistence::DatabaseSource,
+        build: &SharedBuild,
         _: Duration,
     ) -> io::Result<()> {
+        if self.expire_on_retention {
+            let attempt =
+                telchar::persistence::read_shared_build_attempt(database, &build.derivation_path)
+                    .unwrap()
+                    .unwrap();
+            let database = database.database().map_err(io::Error::other)?;
+            database.connection().map_err(io::Error::other)?.execute(
+                "UPDATE speculative_deadlines SET deadline = clock_timestamp() - interval '1 second' WHERE attempt_id = $1", &[&attempt.attempt_id],
+            ).map_err(io::Error::other)?;
+        }
         Ok(())
     }
+    fn discard_outputs(
+        &mut self,
+        _: &dyn telchar::persistence::DatabaseSource,
+        build: &SharedBuild,
+    ) -> io::Result<()> {
+        self.discarded
+            .extend(build.expected_outputs.iter().cloned());
+        Ok(())
+    }
+
     fn validate_outputs(&mut self, _: &telchar::build::BuildRequest) -> io::Result<()> {
         if self.validation_failure {
             Err(io::Error::other("output authority rejected"))
@@ -67,6 +89,8 @@ struct Backends {
     recovery_error: Option<io::ErrorKind>,
     adopted: Vec<String>,
     adoption: Option<AdoptedExecution>,
+    cancelled: Vec<String>,
+    cleanup_complete: bool,
 }
 
 impl RecoveryBackend for Backends {
@@ -80,6 +104,12 @@ impl RecoveryBackend for Backends {
             Some(kind) => Err(io::Error::new(kind, "output recovery failed")),
             None => Ok(self.recovery_result),
         }
+    }
+
+    fn cancel(&mut self, build: &SharedBuild) -> io::Result<bool> {
+        self.cancelled
+            .push(build.backend_execution_id.clone().unwrap());
+        Ok(self.cleanup_complete)
     }
 
     fn adopt(&mut self, build: &SharedBuild) -> io::Result<AdoptedExecution> {
@@ -125,6 +155,370 @@ fn claim(
         &request,
     )
     .expect("shared build claims");
+}
+
+#[test]
+fn provisional_recovery_waits_promotes_or_discards_before_retaining_outputs() {
+    for (case, (parent_succeeds, expired)) in
+        [(true, false), (false, false), (true, true), (true, false)]
+            .into_iter()
+            .enumerate()
+    {
+        let mut fixture = PostgresFixture::start();
+        telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
+        let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+        telchar::persistence::claim_shared_build(
+            fixture.url(),
+            parent,
+            &[1; 32],
+            "ssh",
+            BackendKind::StaticSsh,
+            BackendKind::StaticSsh.capabilities(),
+            None,
+            &["/nix/store/22222222222222222222222222222222-parent"],
+        )
+        .unwrap();
+        telchar::persistence::start_shared_build(fixture.url(), parent).unwrap();
+        telchar::persistence::collect_shared_build(fixture.url(), parent).unwrap();
+        claim(&fixture, "ssh", BackendKind::StaticSsh, None);
+        telchar::persistence::start_shared_build(fixture.url(), DERIVATION).unwrap();
+        let child_attempt =
+            telchar::persistence::read_shared_build_attempt(fixture.url(), DERIVATION)
+                .unwrap()
+                .unwrap()
+                .attempt_id;
+        let parent_attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), parent)
+            .unwrap()
+            .unwrap()
+            .attempt_id;
+        telchar::persistence::record_provisional_prerequisites(
+            fixture.url(),
+            child_attempt,
+            &[parent_attempt],
+        )
+        .unwrap();
+        telchar::persistence::record_speculative_deadline(
+            fixture.url(),
+            child_attempt,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        telchar::persistence::collect_shared_build(fixture.url(), DERIVATION).unwrap();
+        let retention = Duration::from_secs(3600);
+        telchar::persistence::complete_shared_build_success(
+            fixture.url(),
+            DERIVATION,
+            &serde_json::json!({"status": "built"}),
+            retention,
+        )
+        .unwrap();
+        fixture.restart();
+        let mut outputs = OutputStore {
+            valid: BTreeSet::from([OUTPUT.to_owned()]),
+            ..Default::default()
+        };
+        let mut backends = Backends::default();
+        let paths = [DERIVATION.to_owned()];
+        let waiting = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+            fixture.url(),
+            retention,
+            &paths,
+            &mut outputs,
+            &mut backends,
+        )
+        .expect("provisional recovery waits");
+        assert_eq!(waiting.monitoring, 1);
+        assert!(
+            outputs.checked.is_empty(),
+            "waiting outputs must not be considered cache success"
+        );
+        if parent_succeeds {
+            telchar::persistence::complete_shared_build_success(
+                fixture.url(),
+                parent,
+                &serde_json::json!({"status": "built"}),
+                retention,
+            )
+            .unwrap();
+        } else {
+            telchar::persistence::complete_shared_build_failure(
+                fixture.url(),
+                parent,
+                "output-validation-failure",
+                &serde_json::json!({}),
+                retention,
+            )
+            .unwrap();
+        }
+        if expired {
+            fixture.connect().execute(
+                "UPDATE speculative_deadlines SET deadline = transaction_timestamp() - interval '1 second' WHERE attempt_id = $1",
+                &[&child_attempt],
+            ).unwrap();
+        }
+        outputs.expire_on_retention = case == 3;
+        let expired = expired || outputs.expire_on_retention;
+        let resolved = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+            fixture.url(),
+            retention,
+            &paths,
+            &mut outputs,
+            &mut backends,
+        )
+        .expect("prerequisite resolves recovery");
+        let build = telchar::persistence::read_shared_build(fixture.url(), DERIVATION)
+            .unwrap()
+            .unwrap();
+        if parent_succeeds && !expired {
+            assert_eq!(resolved.succeeded, 1);
+            assert_eq!(build.state, SharedBuildState::Succeeded);
+        } else {
+            assert_eq!(resolved.failed, 1);
+            assert_eq!(build.state, SharedBuildState::Failed);
+            assert_eq!(
+                build.failure_classification.as_deref(),
+                Some(if expired {
+                    "timeout"
+                } else {
+                    "dependency-failure"
+                })
+            );
+            if case == 3 {
+                assert_eq!(outputs.discarded, [OUTPUT]);
+            } else {
+                assert!(outputs.checked.is_empty());
+            }
+        }
+        assert!(backends.recovered_outputs.is_empty());
+        assert!(backends.adopted.is_empty());
+    }
+}
+
+#[test]
+fn running_dependent_recovery_adopts_exact_job_while_prerequisite_waits() {
+    check_running_dependent_cleanup(false);
+    check_running_dependent_cleanup(true);
+}
+
+#[test]
+fn withdrawn_placement_recovery_never_adopts_placeholder_execution() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    claim(&fixture, "nomad", BackendKind::Nomad, Some("child-job"));
+    telchar::persistence::start_shared_build(fixture.url(), DERIVATION).unwrap();
+    telchar::persistence::retry_shared_build(
+        fixture.url(),
+        DERIVATION,
+        "child-job",
+        "child-placement",
+        "speculative-placement-withdrawn",
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    let mut backends = Backends::default();
+    let mut outputs = OutputStore::default();
+    let result = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+        fixture.url(),
+        Duration::from_secs(3600),
+        &[DERIVATION.into()],
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(result.failed, 1);
+    assert!(backends.adopted.is_empty());
+    assert!(backends.cancelled.is_empty());
+    assert!(outputs.checked.is_empty());
+}
+
+#[test]
+fn withdrawn_placement_waits_after_restart_and_expires_without_backend_access() {
+    let mut fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+    telchar::persistence::claim_shared_build(
+        fixture.url(),
+        parent,
+        &[1; 32],
+        "nomad",
+        BackendKind::Nomad,
+        BackendKind::Nomad.capabilities(),
+        Some("parent-job"),
+        &[OUTPUT],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(fixture.url(), parent).unwrap();
+    telchar::persistence::collect_shared_build(fixture.url(), parent).unwrap();
+    claim(&fixture, "nomad", BackendKind::Nomad, Some("child-job"));
+    telchar::persistence::start_shared_build(fixture.url(), DERIVATION).unwrap();
+    let child = telchar::persistence::read_shared_build_attempt(fixture.url(), DERIVATION)
+        .unwrap()
+        .unwrap();
+    let parent = telchar::persistence::read_shared_build_attempt(fixture.url(), parent)
+        .unwrap()
+        .unwrap();
+    telchar::persistence::record_provisional_prerequisites(
+        fixture.url(),
+        child.attempt_id,
+        &[parent.attempt_id],
+    )
+    .unwrap();
+    telchar::persistence::record_speculative_deadline(
+        fixture.url(),
+        child.attempt_id,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    telchar::persistence::retry_shared_build(
+        fixture.url(),
+        DERIVATION,
+        "child-job",
+        "child-placement",
+        "speculative-placement-withdrawn",
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    fixture.restart();
+    let mut backends = Backends::default();
+    let mut outputs = OutputStore::default();
+    let result = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+        fixture.url(),
+        Duration::from_secs(3600),
+        &[DERIVATION.into()],
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(result.monitoring, 1);
+    assert_eq!(result.failed, 0);
+    assert_eq!(
+        telchar::persistence::read_provisional_prerequisites(fixture.url(), DERIVATION).unwrap(),
+        telchar::persistence::PrerequisiteState::Waiting
+    );
+    fixture.connect().execute("UPDATE speculative_deadlines SET deadline = clock_timestamp() - interval '1 second'
+        WHERE attempt_id IN (SELECT attempt_id FROM shared_build_attempts WHERE derivation_path = $1)", &[&DERIVATION]).unwrap();
+    let result = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+        fixture.url(),
+        Duration::from_secs(3600),
+        &[DERIVATION.into()],
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(result.failed, 1);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), DERIVATION)
+            .unwrap()
+            .unwrap()
+            .failure_classification
+            .as_deref(),
+        Some("timeout")
+    );
+    assert!(backends.adopted.is_empty());
+    assert!(backends.cancelled.is_empty());
+    assert!(outputs.checked.is_empty());
+}
+
+fn check_running_dependent_cleanup(expired: bool) {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+    telchar::persistence::claim_shared_build(
+        fixture.url(),
+        parent,
+        &[1; 32],
+        "nomad",
+        BackendKind::Nomad,
+        BackendKind::Nomad.capabilities(),
+        Some("parent-job"),
+        &[OUTPUT],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(fixture.url(), parent).unwrap();
+    telchar::persistence::collect_shared_build(fixture.url(), parent).unwrap();
+    claim(&fixture, "nomad", BackendKind::Nomad, Some("child-job"));
+    telchar::persistence::start_shared_build(fixture.url(), DERIVATION).unwrap();
+    let child = telchar::persistence::read_shared_build_attempt(fixture.url(), DERIVATION)
+        .unwrap()
+        .unwrap();
+    let parent = telchar::persistence::read_shared_build_attempt(fixture.url(), parent)
+        .unwrap()
+        .unwrap();
+    telchar::persistence::record_provisional_prerequisites(
+        fixture.url(),
+        child.attempt_id,
+        &[parent.attempt_id],
+    )
+    .unwrap();
+    let mut backends = Backends::default();
+    backends.capabilities.insert(
+        "nomad".into(),
+        (BackendKind::Nomad, BackendKind::Nomad.capabilities()),
+    );
+    let mut outputs = OutputStore::default();
+    let result = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+        fixture.url(),
+        Duration::from_secs(3600),
+        &[DERIVATION.into()],
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(backends.adopted, ["child-job"]);
+    assert_eq!(result.monitoring, 1);
+    assert!(outputs.checked.is_empty());
+    if expired {
+        telchar::persistence::record_speculative_deadline(
+            fixture.url(),
+            child.attempt_id,
+            Duration::ZERO,
+        )
+        .unwrap();
+    } else {
+        telchar::persistence::complete_shared_build_failure(
+            fixture.url(),
+            &parent.derivation_path,
+            "output-validation-failure",
+            &serde_json::json!({}),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+    }
+    let result = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+        fixture.url(),
+        Duration::from_secs(3600),
+        &[DERIVATION.into()],
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(result.monitoring, 1);
+    assert_eq!(backends.cancelled, ["child-job"]);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), DERIVATION)
+            .unwrap()
+            .unwrap()
+            .state,
+        SharedBuildState::Running
+    );
+    backends.cleanup_complete = true;
+    let result = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
+        fixture.url(),
+        Duration::from_secs(3600),
+        &[DERIVATION.into()],
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(result.failed, 1);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), DERIVATION)
+            .unwrap()
+            .unwrap()
+            .state,
+        SharedBuildState::Failed
+    );
+    assert!(outputs.checked.is_empty());
 }
 
 #[test]

@@ -148,6 +148,7 @@ pub(super) fn serve_accepted_connection(
             service_config.direct_store_keep_going(),
             service_config.direct_store_continue_after_failure(),
         )
+        .speculative_dependents(service_config.direct_store_speculative_dependents())
         .direct_store_execution(
             service_config.direct_store_max_concurrent_nodes(),
             gateway_store.clone(),

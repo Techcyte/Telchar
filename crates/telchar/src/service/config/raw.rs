@@ -7,6 +7,7 @@ pub(super) struct RawServiceConfig {
     pub(super) local_trivial_backend: Option<String>,
     pub(super) local_trivial_slots: Option<usize>,
     pub(super) running_disconnect_policy: Option<String>,
+    pub(super) direct_store_speculative_dependents: Option<bool>,
     pub(super) direct_store_keep_going: Option<bool>,
     pub(super) direct_store_continue_after_failure: Option<bool>,
     pub(super) direct_store_max_concurrent_nodes: Option<usize>,
@@ -332,6 +333,8 @@ pub(super) struct RawNomadConfig {
 pub(super) struct RawNomadBackendConfig {
     pub(super) input_source: Option<InputSource>,
     pub(super) input_substitution_timeout_seconds: Option<u64>,
+    pub(super) shared_node_store: Option<bool>,
+    pub(super) speculative_placement_timeout_seconds: Option<u64>,
     pub(super) system: Option<String>,
     pub(super) supported_features: Option<Vec<String>>,
     pub(super) maximum_concurrent_builds: Option<usize>,

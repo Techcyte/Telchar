@@ -92,6 +92,28 @@ Before Nomad submission, Telchar durably records the exact attempt's execution o
 
 Cleanup normally requires the exact job to be absent, or the validated job to be stopped with every allocation terminal. Stop requests do not purge evidence. Lost allocations have a bounded-retry exception described in [Nomad recovery](nomad.md#recovery-and-failure). Database or cleanup uncertainty retains obligations and capacity: repair the dependency, not the obligation records.
 
+## Speculative direct-store execution
+
+`direct_store_speculative_dependents` is a gateway boolean, default `true`,
+restart-required. Set `false` to require normal gateway-validated dependency
+readiness. Static SSH early execution requires the exact producing host and an
+immediately free slot. Nomad additionally requires named-backend
+`shared_node_store = true`; its `speculative_placement_timeout_seconds` defaults
+to `5` and accepts `1..120`. See [shared-store Nomad placement](nomad.md#shared-store-speculative-dependents).
+
+`provisional` means output validation finished but prerequisite attempts are not
+all successful. Do not interpret raw store validity as publishable build success.
+Outputs have no result roots, successful follower/client result or hook delivery
+until promotion. A failed prerequisite produces dependency failure; unrooted
+objects can subsequently be collected. Exact attempt links and original deadlines
+survive restart. Keep worker and gateway store persistence consistent with those
+links; never edit attempt identities or placement-wait records to force recovery.
+
+A confirmed withdrawn placement releases backend capacity and dormant subject
+execution capacity. Normal scheduler admission waits for prerequisite validation.
+Unconfirmed cleanup retains execution obligations. Restarted withdrawn waits do
+not blindly submit replacement jobs; see [Nomad limitations](nomad.md#shared-store-speculative-dependents).
+
 ## EC2 SSH discovery
 
 EC2 supplies SSH inventory, not autoscaling. Telchar discovers running instances with `DescribeInstances`; external tooling launches, drains, and terminates them. Grant the gateway role `ec2:DescribeInstances` on resource `*`, with no EC2 write permissions.

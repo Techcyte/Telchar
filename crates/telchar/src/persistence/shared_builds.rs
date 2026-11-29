@@ -47,6 +47,7 @@ pub enum SharedBuildState {
     Claimed,
     Running,
     Collecting,
+    Provisional,
     Succeeded,
     Failed,
 }
@@ -274,7 +275,10 @@ pub fn start_queued_shared_build(
     let active_count: i64 = transaction
         .query_one(
             "SELECT count(*) FROM shared_builds
-             WHERE quota_subject = $1 AND state IN ('running', 'collecting')",
+             WHERE quota_subject = $1 AND state IN ('running', 'collecting')
+               AND NOT EXISTS (SELECT 1 FROM speculative_placement_waits w
+                   JOIN shared_build_attempts a USING (attempt_id)
+                   WHERE a.derivation_path = shared_builds.derivation_path AND a.state = 'running')",
             &[&quota_subject],
         )
         .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
@@ -349,7 +353,13 @@ pub fn read_subject_queued_shared_builds(
     client
         .query(
             "SELECT derivation_path, quota_subject, queue_position, queued_at
-         FROM shared_builds WHERE state = 'claimed' AND quota_subject = $1
+         FROM shared_builds WHERE quota_subject = $1 AND (state = 'claimed' OR (
+             state = 'running' AND EXISTS (SELECT 1 FROM speculative_placement_waits w
+             JOIN shared_build_attempts a USING (attempt_id)
+             WHERE a.derivation_path = shared_builds.derivation_path AND a.state = 'running'
+             AND NOT EXISTS (SELECT 1 FROM provisional_prerequisites p
+                 JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+                 WHERE p.attempt_id = a.attempt_id AND parent.state <> 'succeeded'))))
          ORDER BY queue_position LIMIT $2",
             &[&quota_subject, &limit],
         )
@@ -373,7 +383,10 @@ pub fn read_shared_build_scheduling_states(
         connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
     client
         .query(
-            "SELECT derivation_path, state, queue_position FROM shared_builds
+            "SELECT derivation_path, CASE WHEN state = 'running' AND EXISTS (
+             SELECT 1 FROM speculative_placement_waits w JOIN shared_build_attempts a USING (attempt_id)
+             WHERE a.derivation_path = shared_builds.derivation_path AND a.state = 'running'
+         ) THEN 'claimed' ELSE state END, queue_position FROM shared_builds
          WHERE derivation_path = ANY($1) AND quota_subject IS NOT NULL
            AND state IN ('claimed', 'running', 'collecting')",
             &[&derivation_paths],
@@ -471,7 +484,13 @@ pub fn read_next_queued_shared_build(
         .query_opt(
             "SELECT derivation_path, quota_subject, queue_position, queued_at
              FROM shared_builds
-             WHERE state = 'claimed' AND quota_subject IS NOT NULL
+             WHERE quota_subject IS NOT NULL AND (state = 'claimed' OR (
+                 state = 'running' AND EXISTS (SELECT 1 FROM speculative_placement_waits w
+                 JOIN shared_build_attempts a USING (attempt_id)
+                 WHERE a.derivation_path = shared_builds.derivation_path AND a.state = 'running'
+                 AND NOT EXISTS (SELECT 1 FROM provisional_prerequisites p
+                     JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+                     WHERE p.attempt_id = a.attempt_id AND parent.state <> 'succeeded'))))
              ORDER BY CASE WHEN $1::text IS NULL OR quota_subject > $1 THEN 0 ELSE 1 END,
                       quota_subject, queue_position
              LIMIT 1",
@@ -724,6 +743,29 @@ pub fn read_shared_build_by_execution(
         .transpose()
 }
 
+pub fn provisional_output(
+    database: &(impl DatabaseSource + ?Sized),
+    path: &[u8],
+) -> Result<bool, SharedBuildError> {
+    let path = std::str::from_utf8(path)
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Configuration))?;
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    client
+        .query_one(
+            "SELECT EXISTS (
+             SELECT 1 FROM shared_builds b
+             WHERE $1 = ANY(b.expected_outputs) AND b.state != 'succeeded'
+               AND EXISTS (SELECT 1 FROM provisional_prerequisites p
+                           JOIN shared_build_attempts a USING (attempt_id)
+                           WHERE a.derivation_path = b.derivation_path)
+         )",
+            &[&path],
+        )
+        .map(|row| row.get(0))
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))
+}
+
 pub fn read_shared_build(
     database: &(impl DatabaseSource + ?Sized),
     derivation_path: &str,
@@ -872,7 +914,7 @@ pub fn read_active_shared_builds_after(
                     failure_classification, created_at, started_at, collecting_at,
                     completed_at, expires_at
              FROM shared_builds
-             WHERE state IN ('claimed', 'running', 'collecting')
+             WHERE state IN ('claimed', 'running', 'collecting', 'provisional')
                AND ($2::timestamptz IS NULL OR (created_at, derivation_path) > ($2, $3::text))
              ORDER BY created_at, derivation_path
              LIMIT $1",
@@ -1095,6 +1137,30 @@ pub fn retry_shared_build(
         .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
     let build = decode_shared_build(&row).map_err(SharedBuildError)?;
     let mut attempt = create_shared_build_attempt(&mut transaction, &build)?;
+    if failure_classification == "speculative-placement-withdrawn" {
+        transaction.execute(
+            "UPDATE shared_builds SET queue_position = nextval('shared_build_queue_position_seq'),
+                queued_at = transaction_timestamp() WHERE derivation_path = $1 AND quota_subject IS NOT NULL", &[&derivation_path],
+        ).map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+        transaction
+            .execute(
+                "INSERT INTO speculative_placement_waits (attempt_id) VALUES ($1)",
+                &[&attempt.attempt_id],
+            )
+            .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+        transaction
+            .execute(
+                "INSERT INTO speculative_deadlines (attempt_id, deadline)
+             SELECT $2, deadline FROM speculative_deadlines WHERE attempt_id = $1",
+                &[&attempt_id, &attempt.attempt_id],
+            )
+            .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+        transaction.execute(
+            "INSERT INTO provisional_prerequisites (attempt_id, prerequisite_attempt_id)
+             SELECT $2, prerequisite_attempt_id FROM provisional_prerequisites WHERE attempt_id = $1",
+            &[&attempt_id, &attempt.attempt_id],
+        ).map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    }
     transaction
         .execute(
             "UPDATE shared_build_attempts SET traceparent = $2, tracestate = $3
@@ -1111,6 +1177,79 @@ pub fn retry_shared_build(
         .commit()
         .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
     Ok(attempt)
+}
+
+pub fn shared_build_waits_for_placement(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+) -> Result<bool, SharedBuildError> {
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM speculative_placement_waits w
+        JOIN shared_build_attempts a USING (attempt_id)
+        WHERE a.derivation_path = $1 AND a.state = 'running')",
+            &[&derivation_path],
+        )
+        .map(|row| row.get(0))
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))
+}
+
+pub fn resume_shared_build_placement(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+    maximum_active_builds: usize,
+) -> Result<bool, SharedBuildError> {
+    if maximum_active_builds == 0 || maximum_active_builds > 65_536 {
+        return Err(SharedBuildError(SharedBuildFailure::Configuration));
+    }
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let mut transaction = client
+        .transaction()
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let row = transaction
+        .query_opt(
+            "SELECT quota_subject FROM shared_builds
+        WHERE derivation_path = $1 AND state = 'running' FOR UPDATE",
+            &[&derivation_path],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .ok_or(SharedBuildError(SharedBuildFailure::InvalidState))?;
+    let subject: String = row.get(0);
+    transaction
+        .query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&subject],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    let count: i64 = transaction.query_one("SELECT count(*) FROM shared_builds s
+        WHERE quota_subject = $1 AND state IN ('running', 'collecting')
+        AND NOT EXISTS (SELECT 1 FROM speculative_placement_waits w JOIN shared_build_attempts a USING (attempt_id)
+            WHERE a.derivation_path = s.derivation_path AND a.state = 'running')", &[&subject])
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?.get(0);
+    let queued: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM shared_builds queued JOIN shared_builds waiting
+            ON waiting.derivation_path = $2 WHERE queued.quota_subject = $1
+            AND queued.state = 'claimed' AND queued.queue_position < waiting.queue_position)",
+            &[&subject, &derivation_path],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .get(0);
+    if count >= maximum_active_builds as i64 || queued {
+        return Ok(false);
+    }
+    let removed = transaction.execute("DELETE FROM speculative_placement_waits w USING shared_build_attempts a
+        WHERE w.attempt_id = a.attempt_id AND a.derivation_path = $1 AND a.state = 'running'
+        AND NOT EXISTS (SELECT 1 FROM provisional_prerequisites p JOIN shared_build_attempts parent
+            ON parent.attempt_id = p.prerequisite_attempt_id WHERE p.attempt_id = a.attempt_id AND parent.state <> 'succeeded')",
+        &[&derivation_path]).map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    transaction
+        .commit()
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
+    Ok(removed == 1)
 }
 
 pub fn collect_shared_build(
@@ -1149,7 +1288,7 @@ fn collect_shared_build_inner(
                    SELECT 1 FROM shared_build_attempts a
                    WHERE a.derivation_path = shared_builds.derivation_path
                      AND a.attempt_id = $2 AND a.state = 'running'
-                     AND a.backend_execution_id = shared_builds.backend_execution_id
+                     AND a.backend_execution_id IS NOT DISTINCT FROM shared_builds.backend_execution_id
                ))
              RETURNING derivation_path, request_digest, state, backend_name, backend_kind,
                        execution_recovery, cancellation, log_recovery,
@@ -1177,6 +1316,31 @@ fn collect_shared_build_inner(
         .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
     crate::service::metrics::shared_build_collecting();
     Ok(build)
+}
+
+pub fn defer_shared_build_success(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+    result_metadata: &serde_json::Value,
+) -> Result<(), SharedBuildError> {
+    let metadata = serde_json::to_string(result_metadata)
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Configuration))?;
+    if !result_metadata.is_object() || metadata.len() > 1_048_576 {
+        return Err(SharedBuildError(SharedBuildFailure::Configuration));
+    }
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let changed = client.execute(
+        "UPDATE shared_builds SET state = 'provisional', result_metadata = $2::text::jsonb
+         WHERE derivation_path = $1 AND state = 'collecting'
+           AND EXISTS (SELECT 1 FROM shared_build_attempts a JOIN provisional_prerequisites p USING (attempt_id)
+                       WHERE a.derivation_path = $1 AND a.state = 'collecting')",
+        &[&derivation_path, &metadata],
+    ).map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    if changed != 1 {
+        return Err(SharedBuildError(SharedBuildFailure::InvalidState));
+    }
+    Ok(())
 }
 
 pub fn complete_shared_build_success(
@@ -1338,7 +1502,7 @@ pub fn retain_nomad_execution_obligation(
     if let Some(encoded_request) = encoded_request {
         let request: crate::build::BuildRequest = serde_json::from_str(&encoded_request)
             .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
-        let required = request
+        let mut required = request
             .input_sources()
             .iter()
             .map(|path| {
@@ -1347,11 +1511,41 @@ pub fn retain_nomad_execution_obligation(
                     .map_err(|_| SharedBuildError(SharedBuildFailure::Query))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let producer_requests = transaction
+            .query(
+                "SELECT producer.build_request::text FROM provisional_prerequisites p
+             JOIN shared_build_attempts child ON child.attempt_id = p.attempt_id
+             JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+             JOIN shared_builds producer ON producer.derivation_path = parent.derivation_path
+             WHERE child.derivation_path = $1 AND child.state = 'running'
+               AND parent.state = 'collecting' AND producer.state IN ('collecting', 'provisional')
+               AND child.backend_name = parent.backend_name",
+                &[&derivation_path],
+            )
+            .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+        let mut producer_inputs = std::collections::BTreeSet::new();
+        for producer in producer_requests {
+            if let Some(encoded) = producer.get::<_, Option<String>>(0) {
+                let request: crate::build::BuildRequest = serde_json::from_str(&encoded)
+                    .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+                producer_inputs.extend(request.input_sources().iter().cloned());
+            }
+        }
+        required.retain(|path| !producer_inputs.contains(path.as_bytes()));
         if !required.is_empty() {
             let retained: bool = transaction.query_one(
                 "SELECT EXISTS (SELECT 1 FROM build_requests AS request
                  WHERE request.derivation_path = $1 AND NOT EXISTS (
                      SELECT 1 FROM unnest($2::text[]) AS required(path) WHERE NOT EXISTS (
+                         SELECT 1 FROM provisional_prerequisites p
+                         JOIN shared_build_attempts child ON child.attempt_id = p.attempt_id
+                         JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+                         JOIN shared_builds producer ON producer.derivation_path = parent.derivation_path
+                         WHERE child.derivation_path = $1 AND child.state = 'running'
+                           AND parent.state = 'collecting' AND producer.state IN ('collecting', 'provisional')
+                           AND child.backend_name = parent.backend_name
+                           AND required.path = ANY(producer.expected_outputs)
+                     ) AND NOT EXISTS (
                          SELECT 1 FROM store_leases AS lease WHERE lease.owner_kind = 'request'
                          AND lease.owner_id = request.request_id AND lease.store_path = required.path
                          AND lease.purpose = 'input' AND lease.state = 'active'
@@ -1440,6 +1634,161 @@ pub fn resolve_nomad_execution_obligation(
         &[&attempt_id],
     ).map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum PrerequisiteState {
+    Succeeded,
+    Waiting,
+    Failed(String),
+}
+
+pub fn read_provisional_prerequisites(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+) -> Result<PrerequisiteState, SharedBuildError> {
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let rows = client
+        .query(
+            "SELECT parent.state, parent.derivation_path FROM provisional_prerequisites p
+         JOIN shared_build_attempts child ON child.attempt_id = p.attempt_id
+         JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+         WHERE child.derivation_path = $1 AND child.state IN ('running', 'collecting')
+         ORDER BY parent.attempt_id",
+            &[&derivation_path],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    if let Some(failed) = rows.iter().find(|row| row.get::<_, String>(0) == "failed") {
+        return Ok(PrerequisiteState::Failed(failed.get(1)));
+    }
+    Ok(
+        if rows
+            .iter()
+            .all(|row| row.get::<_, String>(0) == "succeeded")
+        {
+            PrerequisiteState::Succeeded
+        } else {
+            PrerequisiteState::Waiting
+        },
+    )
+}
+
+pub fn record_speculative_deadline(
+    database: &(impl DatabaseSource + ?Sized),
+    attempt_id: i64,
+    timeout: Duration,
+) -> Result<(), SharedBuildError> {
+    let seconds = i64::try_from(timeout.as_secs())
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Configuration))?;
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let changed = client
+        .execute(
+            "INSERT INTO speculative_deadlines (attempt_id, deadline)
+         SELECT attempt_id, started_at + $2::bigint * interval '1 second'
+         FROM shared_build_attempts WHERE attempt_id = $1 AND state = 'running'
+         ON CONFLICT (attempt_id) DO NOTHING",
+            &[&attempt_id, &seconds],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    if changed != 1 {
+        return Err(SharedBuildError(SharedBuildFailure::InvalidState));
+    }
+    Ok(())
+}
+
+pub fn speculative_deadline_expired(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+) -> Result<bool, SharedBuildError> {
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM speculative_deadlines d
+         JOIN shared_build_attempts a USING (attempt_id)
+         WHERE a.derivation_path = $1 AND a.state IN ('running', 'collecting')
+           AND d.deadline <= transaction_timestamp())",
+            &[&derivation_path],
+        )
+        .map(|row| row.get(0))
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))
+}
+
+pub fn record_provisional_prerequisites(
+    database: &(impl DatabaseSource + ?Sized),
+    attempt_id: i64,
+    prerequisites: &[i64],
+) -> Result<(), SharedBuildError> {
+    let prerequisites = prerequisites
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if prerequisites.is_empty() || prerequisites.len() > 4096 || prerequisites.contains(&attempt_id)
+    {
+        return Err(SharedBuildError(SharedBuildFailure::Configuration));
+    }
+    let mut client =
+        connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let mut transaction = client
+        .transaction()
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let child = transaction
+        .query_opt(
+            "SELECT a.backend_name, a.backend_kind FROM shared_build_attempts a
+         JOIN shared_builds b USING (derivation_path)
+         WHERE a.attempt_id = $1 AND a.state = 'running' AND b.state = 'running'
+           AND a.backend_name = b.backend_name
+           AND a.backend_execution_id IS NOT DISTINCT FROM b.backend_execution_id
+         FOR UPDATE OF b, a",
+            &[&attempt_id],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .ok_or(SharedBuildError(SharedBuildFailure::InvalidState))?;
+    let backend: String = child.get(0);
+    let kind: String = child.get(1);
+    let parents = transaction
+        .query(
+            "SELECT a.attempt_id FROM shared_build_attempts a
+         JOIN shared_builds b USING (derivation_path)
+         WHERE a.attempt_id = ANY($1) AND a.state IN ('collecting', 'succeeded')
+           AND b.state IN ('collecting', 'provisional', 'succeeded')
+           AND a.backend_name = $2 AND a.backend_kind = $3
+           AND a.backend_name = b.backend_name
+           AND a.backend_execution_id IS NOT DISTINCT FROM b.backend_execution_id
+         ORDER BY a.attempt_id FOR SHARE OF a, b",
+            &[&prerequisites, &backend, &kind],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    if parents.len() != prerequisites.len() {
+        return Err(SharedBuildError(SharedBuildFailure::InvalidState));
+    }
+    let existing = transaction
+        .query(
+            "SELECT prerequisite_attempt_id FROM provisional_prerequisites
+         WHERE attempt_id = $1 ORDER BY prerequisite_attempt_id",
+            &[&attempt_id],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .collect::<Vec<_>>();
+    if !existing.is_empty() && existing != prerequisites {
+        return Err(SharedBuildError(SharedBuildFailure::Conflict));
+    }
+    transaction
+        .execute(
+            "INSERT INTO provisional_prerequisites (attempt_id, prerequisite_attempt_id)
+         SELECT $1, unnest($2::bigint[]) ON CONFLICT DO NOTHING",
+            &[&attempt_id, &prerequisites],
+        )
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    transaction
+        .commit()
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))
 }
 
 pub fn read_shared_build_attempt_by_id(
@@ -1623,11 +1972,100 @@ fn complete_shared_build(
             .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
             .ok_or(SharedBuildError(SharedBuildFailure::InvalidState))?;
     }
-    if (terminal_state == SharedBuildState::Succeeded && current_state != "collecting")
+    if (terminal_state == SharedBuildState::Succeeded
+        && !matches!(current_state.as_str(), "collecting" | "provisional"))
         || (terminal_state == SharedBuildState::Failed
-            && !matches!(current_state.as_str(), "claimed" | "running" | "collecting"))
+            && !matches!(
+                current_state.as_str(),
+                "claimed" | "running" | "collecting" | "provisional"
+            ))
     {
         return Err(SharedBuildError(SharedBuildFailure::InvalidState));
+    }
+    if terminal_state == SharedBuildState::Succeeded {
+        let expired: bool = transaction
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM speculative_deadlines d
+             JOIN shared_build_attempts a USING (attempt_id)
+             WHERE a.derivation_path = $1 AND a.state IN ('running', 'collecting')
+               AND d.deadline <= clock_timestamp())",
+                &[&derivation_path],
+            )
+            .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+            .get(0);
+        if expired {
+            transaction
+                .rollback()
+                .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
+            return complete_shared_build(
+                &database,
+                derivation_path,
+                SharedBuildState::Failed,
+                Some("timeout"),
+                attempt_id,
+                &serde_json::json!({"stage": "provisional-promotion"}),
+                retention,
+            );
+        }
+        let prerequisites = transaction
+            .query(
+                "SELECT parent.attempt_id, parent.state, parent.derivation_path
+                 FROM provisional_prerequisites p
+                 JOIN shared_build_attempts child ON child.attempt_id = p.attempt_id
+                 JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+                 WHERE child.derivation_path = $1
+                   AND child.state IN ('running', 'collecting')
+                 ORDER BY parent.attempt_id FOR SHARE OF parent",
+                &[&derivation_path],
+            )
+            .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+        if let Some(failed) = prerequisites
+            .iter()
+            .find(|row| row.get::<_, String>(1) == "failed")
+        {
+            let failed_prerequisite: String = failed.get(2);
+            transaction
+                .rollback()
+                .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
+            let build = complete_shared_build(
+                &database,
+                derivation_path,
+                SharedBuildState::Failed,
+                Some("dependency-failure"),
+                attempt_id,
+                &serde_json::json!({"failed_prerequisite": failed_prerequisite}),
+                retention,
+            )?;
+            tracing::info!(
+                event = "shared_build.provisional.discarded",
+                derivation_path,
+                failed_prerequisite,
+                "provisional build discarded after prerequisite failure"
+            );
+            return Ok(build);
+        }
+        if prerequisites
+            .iter()
+            .any(|row| row.get::<_, String>(1) != "succeeded")
+        {
+            let row = transaction
+                .query_one(
+                    "UPDATE shared_builds SET state = 'provisional', result_metadata = $2::text::jsonb
+                     WHERE derivation_path = $1
+                     RETURNING derivation_path, request_digest, state, backend_name, backend_kind,
+                               execution_recovery, cancellation, log_recovery,
+                               backend_execution_id, expected_outputs, build_request::text, result_metadata::text,
+                               failure_classification, created_at, started_at, collecting_at,
+                               completed_at, expires_at",
+                    &[&derivation_path, &result_metadata_text],
+                )
+                .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+            let build = decode_shared_build(&row).map_err(SharedBuildError)?;
+            transaction
+                .commit()
+                .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
+            return Ok(build);
+        }
     }
     let row = transaction
         .query_one(
@@ -1752,7 +2190,7 @@ fn complete_shared_build(
     }
     let previous_state = match current_state.as_str() {
         "running" => SharedBuildState::Running,
-        "collecting" => SharedBuildState::Collecting,
+        "collecting" | "provisional" => SharedBuildState::Collecting,
         _ => SharedBuildState::Claimed,
     };
     let build = decode_shared_build(&row).map_err(SharedBuildError)?;
@@ -1876,6 +2314,7 @@ fn decode_shared_build(row: &Row) -> Result<SharedBuild, SharedBuildFailure> {
         "claimed" => SharedBuildState::Claimed,
         "running" => SharedBuildState::Running,
         "collecting" => SharedBuildState::Collecting,
+        "provisional" => SharedBuildState::Provisional,
         "succeeded" => SharedBuildState::Succeeded,
         "failed" => SharedBuildState::Failed,
         _ => return Err(SharedBuildFailure::Query),
@@ -1910,9 +2349,14 @@ fn decode_shared_build(row: &Row) -> Result<SharedBuild, SharedBuildFailure> {
             && (result_metadata.is_none() || failure_classification.is_some()))
         || (state == SharedBuildState::Failed
             && (result_metadata.is_none() || failure_classification.is_none()))
+        || (state == SharedBuildState::Provisional
+            && (result_metadata.is_none()
+                || failure_classification.is_some()
+                || completed_at.is_some()
+                || expires_at.is_some()))
         || (!matches!(
             state,
-            SharedBuildState::Succeeded | SharedBuildState::Failed
+            SharedBuildState::Succeeded | SharedBuildState::Failed | SharedBuildState::Provisional
         ) && (result_metadata.is_some()
             || failure_classification.is_some()
             || completed_at.is_some()

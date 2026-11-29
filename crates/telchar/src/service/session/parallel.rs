@@ -29,6 +29,7 @@ pub(super) struct GraphContext<'a> {
     pub store_directory: &'a Path,
     pub scheduler: &'a crate::shared_build::scheduler::SharedBuildScheduler,
     pub scheduling_limits: crate::service::config::SchedulingLimits,
+    pub speculative_dependents: bool,
     pub maximum_nodes: usize,
     pub disconnect_policy: crate::service::deployment::RunningDisconnectPolicy,
     pub request_id: &'a str,
@@ -103,6 +104,7 @@ pub(super) fn execute_graph(
     builds: Vec<BuildRequest>,
     valid: &BTreeSet<Vec<u8>>,
     graph_realizations: &BTreeMap<Vec<u8>, Vec<nix_worker_protocol::BuildOutput>>,
+    graph_roots: &mut dyn crate::store::export::TemporaryRoots,
     output: &mut SessionOutput,
     cancellation_input: &mut std::os::unix::net::UnixStream,
     mut result: GraphResult,
@@ -150,6 +152,128 @@ pub(super) fn execute_graph(
                 };
                 ready.push(build);
             }
+            let mut speculative_inputs = BTreeMap::new();
+            if context.speculative_dependents && !stopped && graph.running() < context.maximum_nodes
+            {
+                for (candidate, dependencies) in graph.speculative_candidates() {
+                    if graph.running() >= context.maximum_nodes {
+                        break;
+                    }
+                    let prepared = (|| -> io::Result<Option<super::node::SpeculativeInputs>> {
+                        let mut backend = None;
+                        let mut required_node = None;
+                        let mut prerequisites = Vec::new();
+                        let mut paths = BTreeMap::new();
+                        for dependency in dependencies {
+                            let Some(build) = crate::persistence::read_shared_build(
+                                context.database,
+                                std::str::from_utf8(&dependency).map_err(io::Error::other)?,
+                            )
+                            .map_err(io::Error::other)?
+                            else {
+                                return Ok(None);
+                            };
+                            if build.state == crate::persistence::SharedBuildState::Succeeded {
+                                continue;
+                            }
+                            if !matches!(
+                                build.state,
+                                crate::persistence::SharedBuildState::Collecting
+                                    | crate::persistence::SharedBuildState::Provisional
+                            ) || !matches!(
+                                build.backend_kind,
+                                crate::backend::BackendKind::StaticSsh
+                                    | crate::backend::BackendKind::Nomad
+                            ) {
+                                return Ok(None);
+                            }
+                            if backend
+                                .as_ref()
+                                .is_some_and(|name| *name != build.backend_name)
+                            {
+                                return Ok(None);
+                            }
+                            backend = Some(build.backend_name);
+                            let Some(attempt) = crate::persistence::read_shared_build_attempt(
+                                context.database,
+                                std::str::from_utf8(&dependency).map_err(io::Error::other)?,
+                            )
+                            .map_err(io::Error::other)?
+                            else {
+                                return Ok(None);
+                            };
+                            if build.backend_kind == crate::backend::BackendKind::Nomad {
+                                let Some(node) =
+                                    crate::persistence::read_attempt_producer_location(
+                                        context.database,
+                                        attempt.attempt_id,
+                                    )?
+                                else {
+                                    return Ok(None);
+                                };
+                                if required_node
+                                    .as_ref()
+                                    .is_some_and(|selected| selected != &node)
+                                {
+                                    return Ok(None);
+                                }
+                                required_node = Some(node);
+                            }
+                            let Some(request) = build.build_request else {
+                                return Ok(None);
+                            };
+                            let Some(outputs) = context
+                                .resources
+                                .shared_builds
+                                .worker_outputs(&request.shared_build_key(), attempt.attempt_id)
+                            else {
+                                return Ok(None);
+                            };
+                            for path in outputs.iter() {
+                                paths.insert(path.store_path.clone(), path.clone());
+                            }
+                            prerequisites.push(attempt.attempt_id);
+                        }
+                        let Some(backend) = backend else {
+                            return Ok(None);
+                        };
+                        let Some(permit) = (if required_node.is_some() {
+                            context
+                                .resources
+                                .backends
+                                .reserve_shared_node(&backend, &candidate)?
+                        } else {
+                            context
+                                .resources
+                                .backends
+                                .reserve_collecting_host(&backend, &candidate)?
+                        }) else {
+                            return Ok(None);
+                        };
+                        Ok(Some(super::node::SpeculativeInputs {
+                            permit: Some(permit),
+                            required_node,
+                            prerequisites,
+                            paths: paths.into_values().collect(),
+                        }))
+                    })();
+                    match prepared {
+                        Ok(Some(inputs)) => {
+                            let path = candidate.derivation_path().to_vec();
+                            if let Some(build) = graph.start_speculative(&path) {
+                                speculative_inputs.insert(path, inputs);
+                                ready.push(build);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            fatal = Some(NodeSessionFatal::Io(error));
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
             let paths = ready
                 .iter()
                 .map(|build| {
@@ -166,6 +290,7 @@ pub(super) fn execute_graph(
             };
             for (mut build, preparation) in ready.into_iter().zip(preparations) {
                 let path = build.derivation_path().to_vec();
+                let speculative = speculative_inputs.remove(&path);
                 if let Some(audit) = audit {
                     audits.insert(
                         path.clone(),
@@ -197,6 +322,7 @@ pub(super) fn execute_graph(
                             let system = build.system().as_bytes().to_vec();
                             Ok(execute_admitted_node(
                                 NodeContext {
+                                    speculative,
                                     store_query: &mut query,
                                     build_executor: &mut executor,
                                     store_export: export.as_mut(),
@@ -341,6 +467,12 @@ pub(super) fn execute_graph(
                     cached,
                     audit_status,
                 } => {
+                    for path in &output_paths {
+                        if let Err(error) = graph_roots.retain(path) {
+                            fatal.get_or_insert(NodeSessionFatal::Io(error));
+                            stopped = true;
+                        }
+                    }
                     if let Some(audit) = audit {
                         audit.completed(
                             audit_status,

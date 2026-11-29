@@ -18,6 +18,7 @@ pub struct SessionBuilder<'a> {
     stored_build_limits: Option<crate::build::StoredBuildLimits>,
     direct_store_keep_going: bool,
     direct_store_continue_after_failure: bool,
+    direct_store_speculative_dependents: bool,
     direct_store_max_concurrent_nodes: usize,
     node_resources: Option<NodeResources>,
     store_query: Option<&'a mut dyn QueryValidPathsStore>,
@@ -54,6 +55,7 @@ pub(super) struct SessionContext<'a> {
     pub stored_build_limits: crate::build::StoredBuildLimits,
     pub direct_store_keep_going: bool,
     pub direct_store_continue_after_failure: bool,
+    pub direct_store_speculative_dependents: bool,
     pub direct_store_max_concurrent_nodes: usize,
     pub node_resources: NodeResources,
     pub store_query: &'a mut dyn QueryValidPathsStore,
@@ -96,6 +98,7 @@ impl<'a> SessionBuilder<'a> {
             stored_build_limits: None,
             direct_store_keep_going: false,
             direct_store_continue_after_failure: true,
+            direct_store_speculative_dependents: true,
             direct_store_max_concurrent_nodes: 8,
             node_resources: None,
             store_query: None,
@@ -142,6 +145,11 @@ impl<'a> SessionBuilder<'a> {
         value: crate::service::hook_delivery::PublicationPolicy,
     ) -> Self {
         self.publication_policy = value;
+        self
+    }
+
+    pub fn speculative_dependents(mut self, enabled: bool) -> Self {
+        self.direct_store_speculative_dependents = enabled;
         self
     }
 
@@ -276,6 +284,7 @@ impl<'a> SessionBuilder<'a> {
             stored_build_limits: self.stored_build_limits.ok_or_else(missing)?,
             direct_store_keep_going: self.direct_store_keep_going,
             direct_store_continue_after_failure: self.direct_store_continue_after_failure,
+            direct_store_speculative_dependents: self.direct_store_speculative_dependents,
             direct_store_max_concurrent_nodes: self.direct_store_max_concurrent_nodes,
             node_resources: self.node_resources.ok_or_else(missing)?,
             store_query: self.store_query.ok_or_else(missing)?,

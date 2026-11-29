@@ -130,6 +130,7 @@ pub struct ServiceConfig {
     local_trivial_backend: Option<String>,
     local_trivial_slots: usize,
     running_disconnect_policy: RunningDisconnectPolicy,
+    direct_store_speculative_dependents: bool,
     direct_store_keep_going: bool,
     direct_store_continue_after_failure: bool,
     direct_store_max_concurrent_nodes: usize,
@@ -189,6 +190,10 @@ impl ServiceConfig {
 
     pub fn running_disconnect_policy(&self) -> RunningDisconnectPolicy {
         self.running_disconnect_policy
+    }
+
+    pub fn direct_store_speculative_dependents(&self) -> bool {
+        self.direct_store_speculative_dependents
     }
 
     pub fn direct_store_keep_going(&self) -> bool {
@@ -340,6 +345,8 @@ impl ServiceConfig {
         if self.route_trivial_local != replacement.route_trivial_local
             || self.local_trivial_backend != replacement.local_trivial_backend
             || self.local_trivial_slots != replacement.local_trivial_slots
+            || self.direct_store_speculative_dependents
+                != replacement.direct_store_speculative_dependents
             || self.direct_store_keep_going != replacement.direct_store_keep_going
             || self.direct_store_continue_after_failure
                 != replacement.direct_store_continue_after_failure
@@ -781,6 +788,9 @@ impl ServiceConfig {
             &nomad_backends,
         )?;
         Ok(Self {
+            direct_store_speculative_dependents: raw
+                .direct_store_speculative_dependents
+                .unwrap_or(true),
             direct_store_keep_going: raw.direct_store_keep_going.unwrap_or(false),
             direct_store_continue_after_failure: raw
                 .direct_store_continue_after_failure

@@ -208,8 +208,8 @@ logging. Gateway `server.phase` spans accompany phase duration metrics.
 | `telchar.nomad.submission.duration` | histogram | `s` | Nomad submission request duration. |
 | `telchar.nomad.pending` | gauge | `{allocation}` | Submitted jobs not yet observed complete or failed. |
 | `telchar.nomad.placement.duration` | histogram | `s` | Time from submission until the first allocation is observed. |
-| `telchar.nomad.executions` | counter | `{execution}` | Nomad job terminal outcomes. |
-| `telchar.nomad.execution.duration` | histogram | `s` | Nomad job lifetime observed by Telchar. |
+| `telchar.nomad.executions` | counter | `{execution}` | Nomad execution outcomes: `succeeded`, `failed`, or confirmed speculative placement `withdrawn`. |
+| `telchar.nomad.execution.duration` | histogram | `s` | Nomad job lifetime observed by Telchar, including withdrawn placement attempts. |
 | `telchar.nomad.callback.connections` | gauge | `{connection}` | Active callback connections. |
 | `telchar.nomad.callback.outcomes` | counter | `{connection}` | Callback connection terminal outcomes. |
 

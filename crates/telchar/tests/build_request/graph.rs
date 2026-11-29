@@ -88,6 +88,24 @@ fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
 }
 
 #[test]
+fn provisional_gateway_output_remains_a_graph_dependency() {
+    let output = PathBuf::from("/nix/store/11111111111111111111111111111111-node-1");
+    let mut store = graph(2, true);
+    store.0.insert(output.clone(), regular_nar(b"provisional"));
+    let (builds, _) = BuildRequest::load_stored_builds_with_realizations(
+        &[PathBuf::from(path(0))],
+        &mut store,
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |path| Ok(path == output.as_os_str().as_encoded_bytes()),
+    )
+    .expect("graph admits while retaining provisional dependency");
+    assert_eq!(builds.len(), 2);
+    assert_eq!(builds[0].derivation_path(), path(1).as_bytes());
+}
+
+#[test]
 fn several_roots_share_graph_order_and_request_limits() {
     let paths = [
         PathBuf::from(path(1)),

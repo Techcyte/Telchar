@@ -371,6 +371,10 @@ fn permits_terminal_build_failure_before_output_collection() {
         .accept(Direction::WorkerToGateway, FrameKind::BuildStarted)
         .expect("build starts");
 
+    let closure_kind = FrameKind::try_from(12).expect("worker closure frame recognized");
+    session
+        .accept(Direction::WorkerToGateway, closure_kind)
+        .expect("closure metadata precedes NAR transfer");
     session
         .accept(Direction::WorkerToGateway, FrameKind::BuildResult)
         .expect("terminal build failure accepts before outputs");

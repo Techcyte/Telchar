@@ -283,6 +283,7 @@ fn state_name(state: SharedBuildState) -> &'static str {
         SharedBuildState::Claimed => "claimed",
         SharedBuildState::Running => "running",
         SharedBuildState::Collecting => "collecting",
+        SharedBuildState::Provisional => "provisional",
         SharedBuildState::Succeeded => "succeeded",
         SharedBuildState::Failed => "failed",
     }

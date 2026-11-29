@@ -12,6 +12,31 @@ fn producer(backend: &str, location: &str, nar_size: u64) -> telchar::persistenc
 }
 
 #[test]
+fn speculative_execution_requires_exact_node_in_job_constraints() {
+    let root = fixture_root();
+    let config = load_nomad_config(&root, "http://127.0.0.1:1", None);
+    let request = admitted_request();
+    let mut execution =
+        BuildExecution::new("speculative-node", &request, Duration::from_secs(60)).unwrap();
+    execution.set_required_node("producer-node").unwrap();
+    execution.set_producers(vec![producer(config.target().name(), "other-node", 1000)]);
+    let job = telchar::nomad::backend::render_job_for_execution(
+        &config,
+        &execution,
+        request.shared_build_key().as_bytes(),
+        1,
+    )
+    .unwrap();
+    assert!(job["Job"]["Constraints"].as_array().unwrap().iter().any(
+        |constraint| constraint["LTarget"] == "${node.unique.id}"
+            && constraint["Operand"] == "="
+            && constraint["RTarget"] == "producer-node"
+    ));
+    assert!(execution.set_required_node("invalid node").is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn execution_locality_weights_nodes_by_nar_bytes_and_bounds_overflow() {
     let root = fixture_root();
     let config = load_nomad_config(&root, "http://127.0.0.1:1", None);

@@ -741,9 +741,11 @@ pub struct BuildExecution<'a> {
     build: &'a BuildRequest,
     timeout: Duration,
     target_name: Option<String>,
+    required_node: Option<String>,
     producers: Vec<crate::persistence::OutputProducer>,
     request_backend_counts: std::collections::BTreeMap<String, usize>,
     input_closure: Option<Arc<Vec<crate::store::closure::ClosurePath>>>,
+    store_local_inputs: std::collections::BTreeSet<Vec<u8>>,
     trace_context: telchar_telemetry::TraceContext,
 }
 
@@ -768,9 +770,11 @@ impl<'a> BuildExecution<'a> {
             build,
             timeout,
             target_name: None,
+            required_node: None,
             producers: Vec::new(),
             request_backend_counts: std::collections::BTreeMap::new(),
             input_closure: None,
+            store_local_inputs: std::collections::BTreeSet::new(),
             trace_context: telchar_telemetry::TraceContext::default(),
         })
     }
@@ -802,6 +806,31 @@ impl<'a> BuildExecution<'a> {
         self.target_name.as_deref()
     }
 
+    pub fn set_required_node(&mut self, node: &str) -> io::Result<()> {
+        if node.is_empty()
+            || node.len() > 256
+            || !node
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "required node identity is invalid",
+            ));
+        }
+        self.required_node = Some(node.to_owned());
+        Ok(())
+    }
+
+    pub fn required_node(&self) -> Option<&str> {
+        self.required_node.as_deref()
+    }
+
+    pub(crate) fn clear_store_local_inputs(&mut self) {
+        self.required_node = None;
+        self.store_local_inputs.clear();
+    }
+
     pub fn set_producers(&mut self, producers: Vec<crate::persistence::OutputProducer>) {
         self.producers = producers;
     }
@@ -828,6 +857,14 @@ impl<'a> BuildExecution<'a> {
         crate::store::closure::validate_input_closure(self.build.input_sources(), &closure, true)?;
         self.input_closure = Some(Arc::new(closure));
         Ok(())
+    }
+
+    pub(crate) fn set_store_local_inputs(&mut self, paths: std::collections::BTreeSet<Vec<u8>>) {
+        self.store_local_inputs = paths;
+    }
+
+    pub(crate) fn store_local_inputs(&self) -> &std::collections::BTreeSet<Vec<u8>> {
+        &self.store_local_inputs
     }
 
     pub fn input_closure(&self) -> Option<&[crate::store::closure::ClosurePath]> {

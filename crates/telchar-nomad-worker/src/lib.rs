@@ -307,6 +307,24 @@ impl WorkerSession {
             outputs.push((name, path, info));
         }
         let outputs = order_outputs_by_references(outputs, &expected_paths)?;
+        let roots = expected_paths.iter().cloned().collect::<Vec<_>>();
+        let mut closure =
+            telchar::store::closure::GatewayStoreClosureBackend::new(endpoint.clone());
+        let paths =
+            telchar::store::closure::StoreClosureBackend::input_closure(&mut closure, &roots)?;
+        let metadata = paths
+            .into_iter()
+            .map(|path| PathManifestEntry {
+                path: path.store_path,
+                nar_hash: path.nar_hash,
+                nar_size: path.nar_size,
+                references: path.references,
+                deriver: path.deriver,
+                content_address: path.content_address,
+                signatures: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        self.send_metadata(FrameKind::OutputClosure, &metadata)?;
         for (index, (_, path, info)) in outputs.into_iter().enumerate() {
             self.ensure_connection_active()?;
             let metadata = PathManifestEntry {

@@ -48,6 +48,21 @@ pub fn record_attempt_producer_location(
     transaction.commit().map_err(std::io::Error::other)
 }
 
+pub fn read_attempt_producer_location(
+    database: &(impl DatabaseSource + ?Sized),
+    attempt_id: i64,
+) -> std::io::Result<Option<String>> {
+    let mut client = connect(database).map_err(std::io::Error::other)?;
+    Ok(client.query_opt(
+        "SELECT a.producer_location FROM shared_build_attempts a JOIN shared_builds b USING (derivation_path)
+         WHERE a.attempt_id = $1 AND a.state IN ('collecting', 'succeeded')
+           AND b.state IN ('collecting', 'provisional', 'succeeded')
+           AND a.backend_kind = 'nomad' AND a.backend_name = b.backend_name
+           AND a.backend_execution_id = b.backend_execution_id",
+        &[&attempt_id],
+    ).map_err(std::io::Error::other)?.and_then(|row| row.get(0)))
+}
+
 pub fn read_output_producers(
     database: &(impl DatabaseSource + ?Sized),
     inputs: &[crate::store::closure::ClosurePath],
