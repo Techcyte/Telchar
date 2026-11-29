@@ -74,7 +74,7 @@ harness.mkStaticSshBuildTest {
     second_client.succeed("mkdir -p /root/.ssh; ssh-keygen -q -t ed25519 -N \"\" -f /root/.ssh/telchar")
     public_key = second_client.succeed("cat /root/.ssh/telchar.pub").strip()
     import shlex
-    gateway.succeed("printf '%s\\n' " + shlex.quote(public_key) + " >> /var/lib/telchar-ingress/.ssh/authorized_keys")
+    gateway.succeed("printf 'command=\"/etc/telchar/forced-command\",restrict %s\\n' " + shlex.quote(public_key) + " >> /var/lib/telchar-ingress/.ssh/authorized_keys")
     benchmark.run_benchmark(
         [stock_client, second_client], gateway, builder, cache,
         "${../../../scripts/daemon-benchmark-workload.nix}", "${pkgs.runtimeShell}",

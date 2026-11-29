@@ -124,7 +124,7 @@ def run_benchmark(
         )
 
     def instantiate(machine, sample, side, gated, graph_width, attribute):
-        return machine.succeed(
+        root = machine.succeed(
             "nix-instantiate --add-root /var/lib/daemon-benchmark/"
             + sample
             + "-"
@@ -148,6 +148,7 @@ def run_benchmark(
             + " -A "
             + attribute
         ).strip()
+        return machine.succeed("readlink -f " + quote(root)).strip()
 
     for sample_index in range(samples):
         for mode in [
@@ -189,6 +190,9 @@ def run_benchmark(
                     + quote(cached_drv)
                     + " --option builders '' --option substituters ''"
                 ).strip()
+                cached_output = cache.succeed(
+                    "readlink -f " + quote(cached_output)
+                ).strip()
                 cache.succeed(
                     nix
                     + "copy --to file:///var/lib/daemon-benchmark/cache "
@@ -220,11 +224,19 @@ def run_benchmark(
                 )
                 peer = gateway_ip if mode.startswith("telchar") else builder_ip
                 for index, client in enumerate(active_clients):
+                    client_ip = client.succeed(
+                        "getent ahostsv4 " + client.name + " | cut -d' ' -f1 | sort -u"
+                    ).strip()
+                    assert len(client_ip.splitlines()) == 1, client_ip
                     captures.append(
                         (
                             client,
                             "client-" + str(index),
-                            "ip and host " + peer + " and tcp port 22",
+                            "ip and host "
+                            + peer
+                            + " and host "
+                            + client_ip
+                            + " and tcp port 22",
                         )
                     )
                 if mode.startswith("telchar"):
@@ -254,7 +266,6 @@ def run_benchmark(
                     )
 
                 # Include direct-store derivation upload in wall time and wire bytes.
-                pair_started = time.monotonic()
                 for client, drv in zip(active_clients, drvs, strict=True):
                     command = ssh + build_nix + "build --no-link --print-out-paths "
                     if mode.endswith("store"):
@@ -325,7 +336,7 @@ def run_benchmark(
                     builder.wait_until_succeeds(
                         "test -f "
                         + prefix
-                        + "-a-0.started; test -f "
+                        + "-a-0.started && test -f "
                         + prefix
                         + "-b-0.started"
                     )
@@ -373,7 +384,6 @@ def run_benchmark(
                     )
                     client_results.append({"client": client.name, **result})
 
-                observed_makespan = time.monotonic() - pair_started
                 wire = {}
                 for machine, label, _capture_filter in captures:
                     path = prefix + "-" + label
@@ -424,11 +434,20 @@ def run_benchmark(
                         name: decode_record(query(statement, sample))
                         for name, statement in statements.items()
                     }
-                    expected = set(drv_union) - {cached_drv}
-                    assert {
+                    expected = set(drv_union)
+                    if mode == "telchar-builders":
+                        expected.remove(cached_drv)
+                    actual_attempts = {
                         row["derivation_path"] for row in database["attempts"]
-                    } == expected, database
-                    assert len(database["attempts"]) == len(expected), database
+                    }
+                    assert actual_attempts == expected, {
+                        "missing": sorted(expected - actual_attempts),
+                        "unexpected": sorted(actual_attempts - expected),
+                    }
+                    assert len(database["attempts"]) == len(expected), {
+                        "attempts": len(database["attempts"]),
+                        "expected": len(expected),
+                    }
                     assert all(
                         row["state"] == "succeeded"
                         and row["backend_kind"] == "static-ssh"
@@ -462,7 +481,6 @@ def run_benchmark(
                     "graph_nodes": len(drv_union),
                     "cache_output": cached_output,
                     "clients": client_results,
-                    "observed_makespan_seconds": observed_makespan,
                     "gate_seconds": gate_seconds,
                     "wire": wire,
                     "database": database,
@@ -474,5 +492,14 @@ def run_benchmark(
                 Path(out_dir, "daemon-benchmark.json").write_text(
                     json.dumps(results, indent=2) + "\n"
                 )
-                print("DAEMON_BENCHMARK " + json.dumps(record))
+                print(
+                    "DAEMON_BENCHMARK "
+                    + json.dumps(
+                        {
+                            key: value
+                            for key, value in record.items()
+                            if key not in {"database", "witness"}
+                        }
+                    )
+                )
     return results
