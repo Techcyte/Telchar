@@ -98,14 +98,14 @@ installables evaluated with `--eval-store auto` can return output paths. `direct
 This does not qualify macOS clients or Lix 2.96. Only classic input-addressed and
 fixed-output derivations are supported. The `nixos-direct-store-dependencies` contract uses
 separate x86 gateway/builder stores and ARM platform labels with x86 executables;
-it qualifies routing, not native ARM execution. Its wide-graph extension is a
-**pending VM contract**, not a recorded parallel-execution pass: three cold ready
-leaves exceed a graph cap of two, with backend and Nix capacity of three. It must
-observe two durable running nodes **and two builder-written start files before
-release**, leave the third leaf and dependent root unstarted, then verify all
-prerequisites succeeded before the gated root runs. Database `running` counts
-alone do not prove concurrent Nix builds. Run this named check on the integrated
-revision before claiming the parallel direct-store boundary is qualified.
+it qualifies routing, not native ARM execution. Its wide-graph contract passes
+with three cold ready leaves exceeding a graph cap of two, with backend and Nix
+capacity of three. It observes two durable running nodes **and two builder-written
+start files before release**, leaves the third leaf and dependent root unstarted,
+then verifies all prerequisites succeeded before the gated root runs. Database
+`running` counts alone do not prove concurrent Nix builds. The named VM check and
+`workspace-tests` pass with local-only builders; scheduler and routing tests cover
+request fairness, coalesced maximum priority and request-local placement.
 
 ## Gateway Nix daemon
 
