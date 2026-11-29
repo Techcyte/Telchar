@@ -1,0 +1,1497 @@
+//! Executes one admitted build through durable completion, without owning a client connection.
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::backend::{BuildBackend, BuildExecution, BuildStatus};
+use crate::build::BuildRequest;
+use crate::store::query::QueryValidPathsStore;
+
+use super::{
+    admission_input_closure, build_request_id, derivation_lease_id, disk_reserve_error,
+    disk_reserve_rejected, durable_shared_build_result, execution_error_reason,
+    execution_failure_message, execution_timeout_phase, output_lease_id,
+    release_attached_request_leases, release_error_message, release_unattached_request_leases,
+    retention_batch_event, return_cached_outputs, shared_build_error_message,
+    substitute_build_outputs, validate_build_outputs, wait_for_shared_build_terminal,
+    wait_for_shared_build_terminal_state,
+};
+
+/// Live log events; the session adapter owns framing, bounds, and disconnect policy.
+pub(super) enum NodeLog<'a> {
+    Chunk(&'a [u8]),
+    Following,
+}
+
+/// Callbacks supply log delivery and cancellation without granting client-output ownership.
+/// The caller applies disconnect policy; a detached requester need not cancel execution.
+pub(super) struct NodeIo<'a> {
+    pub log: &'a mut dyn FnMut(NodeLog<'_>) -> io::Result<()>,
+    pub cancelled: &'a mut dyn FnMut() -> io::Result<bool>,
+    pub detached: &'a dyn Fn() -> bool,
+}
+
+pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
+    pub store_query: &'a mut Q,
+    pub build_executor: &'a mut dyn BuildBackend,
+    pub store_export: &'a mut dyn crate::store::export::StoreExportBackend,
+    pub store_closure: &'a mut dyn crate::store::closure::StoreClosureBackend,
+    pub store_retention: &'a mut dyn crate::store::retention::StoreRetentionBackend,
+    pub store_substitution: &'a mut dyn crate::store::substitution::StoreSubstitutionBackend,
+    pub database: &'a crate::persistence::Database,
+    pub session_id: &'a str,
+    pub audit_subject: &'a str,
+    pub quota_subject: &'a str,
+    pub output_retention: crate::service::deployment::OutputRetention,
+    pub maximum_retained_input_bytes: u64,
+    pub disk_reserve: crate::service::disk_reserve::DiskReserve,
+    pub disk_probe: &'a dyn crate::service::disk_reserve::DiskReserveProbe,
+    pub store_directory: &'a Path,
+    pub shared_builds: &'a crate::shared_build::SharedBuildRegistry,
+    pub shared_build_scheduler: &'a crate::shared_build::scheduler::SharedBuildScheduler,
+    pub scheduling_limits: crate::service::config::SchedulingLimits,
+    pub request_backend_counts: std::collections::BTreeMap<String, usize>,
+    pub build_mode: u64,
+    pub requested_system: &'a [u8],
+    /// Only single-node requests record a request-level execution error here.
+    pub request_started: Option<std::time::Instant>,
+}
+
+pub(super) enum NodeOutcome {
+    Succeeded {
+        cached: bool,
+        audit_status: &'static str,
+    },
+    Failed(crate::backend::BuildFailure),
+    SessionFatal(NodeSessionFatal),
+}
+
+pub(super) enum NodeSessionFatal {
+    Reject {
+        rejection: &'static str,
+        message: String,
+    },
+    /// Unframed I/O errors propagate at the session boundary.
+    Io(io::Error),
+    /// Detached execution/validation errors terminate the session without a response.
+    Detached,
+}
+
+impl NodeSessionFatal {
+    fn reject(rejection: &'static str, message: &str) -> Self {
+        Self::Reject {
+            rejection,
+            message: message.to_owned(),
+        }
+    }
+}
+
+impl From<io::Error> for NodeSessionFatal {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
+    context: NodeContext<'_, Q>,
+    admitted: &mut BuildRequest,
+    node_io: NodeIo<'_>,
+) -> NodeOutcome {
+    execute_node(context, admitted, node_io).unwrap_or_else(NodeOutcome::SessionFatal)
+}
+
+fn execute_node<Q: QueryValidPathsStore + ?Sized>(
+    context: NodeContext<'_, Q>,
+    admitted: &mut BuildRequest,
+    node_io: NodeIo<'_>,
+) -> Result<NodeOutcome, NodeSessionFatal> {
+    let NodeContext {
+        store_query,
+        build_executor,
+        store_export,
+        store_closure,
+        store_retention,
+        store_substitution,
+        database,
+        session_id,
+        audit_subject,
+        quota_subject,
+        output_retention,
+        maximum_retained_input_bytes,
+        disk_reserve,
+        disk_probe,
+        store_directory,
+        shared_builds,
+        shared_build_scheduler,
+        scheduling_limits,
+        request_backend_counts,
+        build_mode,
+        requested_system,
+        request_started,
+    } = context;
+    drop(request_backend_counts);
+    let cached_build = crate::persistence::read_shared_build(
+        database,
+        std::str::from_utf8(admitted.derivation_path())
+            .map_err(|_| io::Error::other("invalid derivation path"))?,
+    )
+    .map_err(|_| io::Error::other("cached build lookup failed"))?;
+    let mut cached_input_roots = None;
+    let mut cached_input_closure = None;
+    if cached_build.is_some_and(|build| {
+        build.state == crate::persistence::SharedBuildState::Succeeded
+            && build.request_digest != admitted.shared_build_digest()
+    }) {
+        let mut roots = store_export.temporary_roots()?;
+        for path in admitted.input_sources() {
+            roots.retain(path)?;
+        }
+        let closure = store_closure.input_closure(admitted.input_sources())?;
+        admitted.set_input_closure(
+            closure
+                .iter()
+                .map(|path| path.store_path.as_bytes().to_vec())
+                .collect(),
+        );
+        cached_input_closure = Some(closure);
+        cached_input_roots = Some(roots);
+    }
+    let cached = return_cached_outputs(
+        admitted,
+        database,
+        store_query,
+        store_export,
+        store_retention,
+        output_retention.duration(),
+        audit_subject,
+        quota_subject,
+    );
+    let cached = match cached {
+        Ok(cached) => cached,
+        Err(error) => {
+            tracing::warn!(event = "worker.build.cache_rejected", derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), diagnostic = %error, "cached build request rejected");
+            return Err(NodeSessionFatal::reject(
+                "cached-build-rejected",
+                "cached build metadata could not be validated",
+            ));
+        }
+    };
+    if cached {
+        tracing::info!(
+            event = "worker.build_derivation.cached",
+            output_count = admitted.expected_outputs().len(),
+            "cached BuildDerivation outputs returned"
+        );
+        return Ok(NodeOutcome::Succeeded {
+            cached: true,
+            audit_status: "already-valid",
+        });
+    }
+    if let Err(error) = disk_reserve.admit_build(disk_probe, store_directory) {
+        disk_reserve_rejected("build", disk_reserve, error);
+        return Err(NodeSessionFatal::reject(
+            "gateway-disk-reserve",
+            disk_reserve_error(error),
+        ));
+    }
+    let derivation_path = match std::str::from_utf8(admitted.derivation_path()) {
+        Ok(path) => path,
+        Err(_) => {
+            return Err(NodeSessionFatal::reject(
+                "invalid-build-derivation",
+                "invalid BuildDerivation request",
+            ));
+        }
+    };
+    database.wait_for_ownership()?;
+    let request_id = build_request_id();
+    if let Err(error) = crate::persistence::create_build_request(
+        database,
+        &request_id,
+        derivation_path,
+        admitted.system(),
+        audit_subject,
+        quota_subject,
+    ) {
+        tracing::warn!(
+            event = "database.build_request.failed",
+            operation = "create",
+            failure_class = error.failure().as_str(),
+            "build request persistence failed"
+        );
+        return Err(NodeSessionFatal::reject(
+            "build-request-state",
+            "build request state operation failed",
+        ));
+    }
+    tracing::info!(
+        event = "database.build_request.created",
+        operation = "create",
+        "build request persisted"
+    );
+    let derivation_info = match store_export.query_path_info(std::path::Path::new(derivation_path))
+    {
+        Ok(info) if info.nar_size > 0 => Some(info),
+        Ok(info) => {
+            tracing::error!(
+                event = "gateway.store_retention.failed",
+                operation = "query-derivation-path-info",
+                nar_size = info.nar_size,
+                "gateway store returned invalid derivation metadata"
+            );
+            return Err(NodeSessionFatal::reject(
+                "gateway-store-retention",
+                "gateway store retention failed",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        result => {
+            tracing::error!(
+                event = "gateway.store_retention.failed",
+                operation = "query-derivation-path-info",
+                diagnostic = ?result,
+                "gateway store retention failed"
+            );
+            return Err(NodeSessionFatal::reject(
+                "gateway-store-retention",
+                "gateway store retention failed",
+            ));
+        }
+    };
+    if let Some(derivation_info) = derivation_info {
+        let lease_id = derivation_lease_id();
+        let derivation_entries = [crate::store::retention::RetentionEntry::new(
+            lease_id.clone(),
+            derivation_path,
+        )];
+        let retained_derivation = match crate::service::activity::run("retain-derivation", || {
+            store_retention.retain(&derivation_entries)
+        }) {
+            Ok(retained) => {
+                retention_batch_event("retain", "derivation", 1, "succeeded", None);
+                retained
+            }
+            Err(_) => {
+                retention_batch_event("retain", "derivation", 1, "failed", Some("helper"));
+                return Err(NodeSessionFatal::reject(
+                    "gateway-store-retention",
+                    "gateway store retention failed",
+                ));
+            }
+        };
+        if let Err(_error) = crate::persistence::create_request_retained_lease(
+            database,
+            &lease_id,
+            &request_id,
+            derivation_path,
+            crate::persistence::StoreLeasePurpose::Derivation,
+            derivation_info.nar_size,
+            maximum_retained_input_bytes,
+        ) {
+            if store_retention.rollback(&retained_derivation).is_err() {
+                retention_batch_event("rollback", "derivation", 1, "failed", Some("rollback"));
+                return Err(NodeSessionFatal::reject(
+                    "gateway-store-retention",
+                    "gateway store retention failed",
+                ));
+            }
+            retention_batch_event("rollback", "derivation", 1, "succeeded", None);
+            return Err(NodeSessionFatal::reject(
+                "store-lease-state",
+                "store lease state operation failed",
+            ));
+        }
+    }
+    let closure = match crate::service::activity::run("input-closure", || {
+        admission_input_closure(
+            store_closure,
+            admitted.input_sources(),
+            cached_input_closure.take(),
+        )
+    }) {
+        Ok(closure) => closure,
+        Err(error) => {
+            let (path, path_kind) = crate::store::closure::failure_path(&error)
+                .map(|(path, kind)| (path, kind.as_str()))
+                .unwrap_or(("none", "none"));
+            tracing::error!(
+                event = "gateway.input_closure.failed",
+                phase = crate::store::closure::failure_phase(&error)
+                    .map(crate::store::closure::ClosureFailurePhase::as_str)
+                    .unwrap_or("unknown"),
+                path,
+                path_kind,
+                "input closure query failed"
+            );
+            if let Err(error) =
+                release_unattached_request_leases(store_retention, database, &request_id)
+            {
+                return Err(NodeSessionFatal::reject(
+                    "request-lease-release",
+                    release_error_message(&error),
+                ));
+            }
+            return Err(NodeSessionFatal::reject(
+                "input-closure-query",
+                "input closure query failed",
+            ));
+        }
+    };
+    admitted.set_input_closure(
+        closure
+            .iter()
+            .map(|path| path.store_path.as_bytes().to_vec())
+            .collect(),
+    );
+    let input_leases = closure
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            (
+                format!("input-{request_id}-{index}"),
+                path.store_path.clone(),
+                path.nar_size,
+            )
+        })
+        .collect::<Vec<_>>();
+    let input_entries = input_leases
+        .iter()
+        .map(|(lease_id, store_path, _)| {
+            crate::store::retention::RetentionEntry::new(lease_id, store_path)
+        })
+        .collect::<Vec<_>>();
+    let retained_inputs = match crate::service::activity::run("retain-inputs", || {
+        store_retention.retain(&input_entries)
+    }) {
+        Ok(retained) => {
+            retention_batch_event("retain", "input", input_entries.len(), "succeeded", None);
+            retained
+        }
+        Err(_) => {
+            retention_batch_event(
+                "retain",
+                "input",
+                input_entries.len(),
+                "failed",
+                Some("helper"),
+            );
+            if let Err(error) =
+                release_unattached_request_leases(store_retention, database, &request_id)
+            {
+                return Err(NodeSessionFatal::reject(
+                    "request-lease-release",
+                    release_error_message(&error),
+                ));
+            }
+            return Err(NodeSessionFatal::reject(
+                "gateway-store-retention",
+                "gateway store retention failed",
+            ));
+        }
+    };
+    if crate::persistence::create_request_input_leases_with_limit(
+        database,
+        &request_id,
+        maximum_retained_input_bytes,
+        &input_leases,
+    )
+    .is_err()
+    {
+        if store_retention.rollback(&retained_inputs).is_err() {
+            retention_batch_event(
+                "rollback",
+                "input",
+                input_entries.len(),
+                "failed",
+                Some("rollback"),
+            );
+            return Err(NodeSessionFatal::reject(
+                "gateway-store-retention",
+                "gateway store retention failed",
+            ));
+        }
+        retention_batch_event("rollback", "input", input_entries.len(), "succeeded", None);
+        if let Err(error) =
+            release_unattached_request_leases(store_retention, database, &request_id)
+        {
+            return Err(NodeSessionFatal::reject(
+                "request-lease-release",
+                release_error_message(&error),
+            ));
+        }
+        return Err(NodeSessionFatal::reject(
+            "store-lease-state",
+            "store lease state operation failed",
+        ));
+    }
+    if let Err(error) = crate::persistence::attach_request(database, session_id, &request_id) {
+        tracing::warn!(
+            event = "database.request_attachment.failed",
+            operation = "attach",
+            failure_class = error.failure().as_str(),
+            "request attachment persistence failed"
+        );
+        if let Err(error) =
+            release_unattached_request_leases(store_retention, database, &request_id)
+        {
+            return Err(NodeSessionFatal::reject(
+                "request-lease-release",
+                release_error_message(&error),
+            ));
+        }
+        return Err(NodeSessionFatal::reject(
+            "request-attachment-state",
+            "request attachment state operation failed",
+        ));
+    }
+    tracing::info!(
+        event = "database.request_attachment.attached",
+        operation = "attach",
+        state = "attached",
+        "request attachment persisted"
+    );
+    crate::service::metrics::build_admitted(
+        if build_mode == 0 {
+            "normal"
+        } else {
+            "unsupported"
+        },
+        admitted
+            .output_authorities()
+            .iter()
+            .any(|authority| !authority.hash_algorithm().is_empty()),
+        admitted.expected_outputs().len(),
+    );
+    tracing::info!(
+        event = "worker.build_derivation.admitted",
+        output_count = admitted.expected_outputs().len(),
+        input_count = admitted.input_sources().len(),
+        argument_count = admitted.arguments().len(),
+        environment_count = admitted.environment().len(),
+        requested_system,
+        build_mode,
+        "BuildDerivation request admitted"
+    );
+    let mut execution =
+        match BuildExecution::new(&request_id, admitted, Duration::from_secs(60 * 60)) {
+            Ok(execution) => execution,
+            Err(error) => {
+                if let Err(release_error) = release_attached_request_leases(
+                    store_retention,
+                    database,
+                    session_id,
+                    &request_id,
+                ) {
+                    return Err(NodeSessionFatal::reject(
+                        "request-lease-release",
+                        release_error_message(&release_error),
+                    ));
+                }
+                return Err(error.into());
+            }
+        };
+    execution.set_input_closure(closure)?;
+    drop(cached_input_roots);
+    execution.set_trace_context(telchar_telemetry::TraceContext::capture_current());
+    let durable_execution_owned = std::cell::Cell::new(false);
+    let mut completion_owner = None;
+    let shared_build_key = admitted.shared_build_key();
+    let derivation_path = std::str::from_utf8(admitted.derivation_path())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid derivation path"))?;
+    let expected_outputs = admitted
+        .expected_outputs()
+        .iter()
+        .map(|(_, path)| {
+            std::str::from_utf8(path)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid output path"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    tracing::debug!(event = "server.build.paths", derivation_path, outputs = ?expected_outputs);
+    let required_features = admitted
+        .required_system_features()
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let selected_target = build_executor.selected_target(admitted.system(), &required_features)?;
+    execution.set_target_name(selected_target.name())?;
+    let backend_execution_id =
+        build_executor.execution_id(&selected_target, shared_build_key.as_bytes())?;
+    let shared_result = match shared_builds.acquire(&shared_build_key) {
+        crate::shared_build::SharedBuildAccess::Leader(leader) => {
+            crate::service::metrics::shared_build_leader();
+            tracing::info!(
+                event = "shared_build.coalescing.leader",
+                backend_name = selected_target.name(),
+                backend_kind = selected_target.kind().as_str(),
+                "request became shared-build leader"
+            );
+            let execution_started = std::time::Instant::now();
+            database.wait_for_ownership()?;
+            let durable_claim = crate::persistence::claim_shared_build_with_request(
+                database,
+                derivation_path,
+                &admitted.shared_build_digest(),
+                selected_target.name(),
+                selected_target.kind(),
+                selected_target.capabilities(),
+                backend_execution_id.as_deref(),
+                &expected_outputs,
+                admitted,
+            );
+            let durable_claim = match durable_claim {
+                Ok(claim) => claim,
+                Err(error) => {
+                    let _ = leader.complete(Err(
+                        crate::shared_build::SharedBuildTerminalFailure::Internal,
+                    ));
+                    return Err(NodeSessionFatal::reject(
+                        "shared-build-state",
+                        &format!("shared build claim failed: {:?}", error.failure()),
+                    ));
+                }
+            };
+            if durable_claim.ownership == crate::persistence::SharedBuildOwnership::Joined {
+                match durable_claim.build.state {
+                    crate::persistence::SharedBuildState::Succeeded => {
+                        crate::service::metrics::shared_build_reused_result();
+                        tracing::info!(
+                            event = "shared_build.result.reused",
+                            backend_name = selected_target.name(),
+                            backend_kind = selected_target.kind().as_str(),
+                            "durable shared-build result reused"
+                        );
+                        match durable_shared_build_result(&durable_claim.build) {
+                            Ok(result) => leader.complete(Ok(result)).map_err(|_| {
+                                io::Error::other("shared BuildDerivation execution failed")
+                            }),
+                            Err(_) => {
+                                let _ = leader.complete(Err(
+                                    crate::shared_build::SharedBuildTerminalFailure::Internal,
+                                ));
+                                return Err(NodeSessionFatal::reject(
+                                    "shared-build-state",
+                                    "shared build succeeded with invalid result metadata",
+                                ));
+                            }
+                        }
+                    }
+                    crate::persistence::SharedBuildState::Failed => {
+                        match durable_shared_build_result(&durable_claim.build) {
+                            Ok(result) => leader.complete(Ok(result)).map_err(|_| {
+                                io::Error::other("shared BuildDerivation execution failed")
+                            }),
+                            Err(error) => {
+                                let _ = leader.complete(Err(
+                                    crate::shared_build::SharedBuildTerminalFailure::Backend,
+                                ));
+                                Err(error)
+                            }
+                        }
+                    }
+                    crate::persistence::SharedBuildState::Claimed
+                    | crate::persistence::SharedBuildState::Running
+                    | crate::persistence::SharedBuildState::Collecting => {
+                        let result = match wait_for_shared_build_terminal_state(
+                            database,
+                            derivation_path,
+                            execution.timeout(),
+                        )
+                        .map_err(|error| {
+                            io::Error::new(
+                                error.kind(),
+                                format!("shared build terminal wait failed: {error}"),
+                            )
+                        })
+                        .and_then(|_| {
+                            crate::persistence::read_shared_build(database, derivation_path)
+                                .map_err(|error| {
+                                    io::Error::other(format!(
+                                        "shared build read failed: {:?}",
+                                        error.failure()
+                                    ))
+                                })?
+                                .ok_or_else(|| io::Error::other("shared build is missing"))
+                        })
+                        .and_then(|build| durable_shared_build_result(&build))
+                        {
+                            Ok(result) => result,
+                            Err(error) => {
+                                let _ = leader.complete(Err(
+                                    crate::shared_build::SharedBuildTerminalFailure::Internal,
+                                ));
+                                return Err(NodeSessionFatal::reject(
+                                    "shared-build-state",
+                                    &error.to_string(),
+                                ));
+                            }
+                        };
+                        leader.complete(Ok(result)).map_err(|_| {
+                            io::Error::other("shared BuildDerivation execution failed")
+                        })
+                    }
+                }
+            } else {
+                durable_execution_owned.set(true);
+                let queue_started = std::time::Instant::now();
+                crate::service::metrics::shared_build_enqueued();
+                tracing::info!(
+                    event = "shared_build.queue.enqueued",
+                    backend_name = selected_target.name(),
+                    backend_kind = selected_target.kind().as_str(),
+                    "shared build enqueued"
+                );
+                if let Err(error) = crate::persistence::enqueue_shared_build(
+                    database,
+                    derivation_path,
+                    quota_subject,
+                    scheduling_limits.maximum_queued_builds(),
+                )
+                .map_err(|error| {
+                    tracing::warn!(
+                        event = "shared_build.scheduling.operation_failed",
+                        operation = "enqueue",
+                        failure = ?error.failure(),
+                        "shared build scheduling operation failed"
+                    );
+                    io::Error::other(shared_build_error_message(&error))
+                })
+                .and_then(|_| {
+                    shared_build_scheduler.capacity_changed();
+                    crate::service::activity::run("queue", || {
+                        shared_build_scheduler.wait_for_admission(derivation_path)
+                    })
+                    .map_err(|error| {
+                        tracing::warn!(
+                            event = "shared_build.scheduling.operation_failed",
+                            operation = "admission-wait",
+                            diagnostic = %error,
+                            "shared build scheduling operation failed"
+                        );
+                        error
+                    })
+                }) {
+                    tracing::warn!(
+                        event = "shared_build.scheduling.failed",
+                        diagnostic = %error,
+                        "shared build scheduling failed"
+                    );
+                    crate::service::metrics::shared_build_left_queue();
+                    let _ = crate::persistence::complete_shared_build_failure(
+                        database,
+                        derivation_path,
+                        "scheduling-failure",
+                        &serde_json::json!({"failure": execution_error_reason(&error)}),
+                        output_retention.duration(),
+                    );
+                    shared_build_scheduler.capacity_changed();
+                    let _ = leader.complete(Err(
+                        crate::shared_build::SharedBuildTerminalFailure::Internal,
+                    ));
+                    return Err(NodeSessionFatal::reject(
+                        "shared-build-scheduling",
+                        "shared build scheduling failed",
+                    ));
+                }
+                crate::service::metrics::shared_build_admitted(queue_started.elapsed());
+                tracing::info!(
+                    event = "shared_build.queue.admitted",
+                    backend_name = selected_target.name(),
+                    backend_kind = selected_target.kind().as_str(),
+                    duration_ms = queue_started.elapsed().as_millis(),
+                    "shared build left queue for execution"
+                );
+                let substitution_started = std::time::Instant::now();
+                let result = match crate::service::activity::run("substitute", || {
+                    Ok(substitute_build_outputs(
+                        store_substitution,
+                        admitted.expected_outputs(),
+                    ))
+                })? {
+                    Some(result) => {
+                        crate::service::metrics::cache_substitution_finished(
+                            substitution_started.elapsed(),
+                            "hit",
+                        );
+                        tracing::info!(
+                            event = "worker.build_derivation.substituted",
+                            output_count = result.outputs().len(),
+                            "BuildDerivation outputs substituted through gateway store"
+                        );
+                        Ok(result)
+                    }
+                    None => {
+                        crate::service::metrics::cache_substitution_finished(
+                            substitution_started.elapsed(),
+                            "miss",
+                        );
+                        // Every failure from here, a backend permit timeout included,
+                        // must reach the shared-build failure handling below. An early
+                        // return would leave the shared build unfinished, and later
+                        // requests for the derivation would wait on it until they time out.
+                        (|| -> io::Result<_> {
+                            execution.set_producers(crate::persistence::read_output_producers(
+                                database,
+                                execution.input_closure().ok_or_else(|| {
+                                    io::Error::other("retained input closure is unavailable")
+                                })?,
+                            )?);
+                            let permit = build_executor
+                                .reserve_build(&execution, &required_features)?
+                                .ok_or_else(|| {
+                                    io::Error::other("backend capacity reservation is unavailable")
+                                })?;
+                            let selected_target = permit.target().clone();
+                            execution.set_target_name(selected_target.name())?;
+                            let backend_execution_id = build_executor
+                                .execution_id(&selected_target, shared_build_key.as_bytes())?;
+                            crate::persistence::reassign_running_shared_build(
+                                database,
+                                derivation_path,
+                                selected_target.name(),
+                                selected_target.kind(),
+                                selected_target.capabilities(),
+                                backend_execution_id.as_deref(),
+                            )
+                            .map_err(|error| {
+                                io::Error::other(format!(
+                                    "shared build backend assignment failed: {:?}",
+                                    error.failure(),
+                                ))
+                            })?;
+                            tracing::info!(
+                                event = "shared_build.backend.assigned",
+                                backend_name = selected_target.name(),
+                                backend_kind = selected_target.kind().as_str(),
+                                selection_priority = selected_target.selection_priority(),
+                                "shared build assigned available backend capacity"
+                            );
+                            crate::service::activity::run("execute", || {
+                                build_executor.execute_reserved(
+                                    &execution,
+                                    permit,
+                                    &mut |chunk| {
+                                        if selected_target.kind() != crate::backend::BackendKind::Nomad {
+                                            tracing::debug!(event = "server.build.output", output = %String::from_utf8_lossy(chunk));
+                                        }
+                                        (node_io.log)(NodeLog::Chunk(chunk))
+                                    },
+                                    node_io.cancelled,
+                                )
+                            })
+                        })()
+                    }
+                };
+                match result {
+                    Ok(result) => {
+                        if let Some(failure) = result.failure() {
+                            let build =
+                                crate::persistence::read_shared_build(database, derivation_path)
+                                    .map_err(|_| io::Error::other("shared build read failed"))?;
+                            if !build.is_some_and(|build| {
+                                build.state == crate::persistence::SharedBuildState::Failed
+                            }) {
+                                crate::persistence::complete_shared_build_failure(
+                                    database,
+                                    derivation_path,
+                                    "nix-build-failure",
+                                    &serde_json::json!({"nix_failure": failure}),
+                                    output_retention.duration(),
+                                )
+                                .map_err(|_| {
+                                    io::Error::other("shared build failure completion failed")
+                                })?;
+                            }
+                        }
+                        crate::service::metrics::build_execution_finished(
+                            execution_started.elapsed(),
+                            if result.failure().is_some() {
+                                "failed"
+                            } else {
+                                "succeeded"
+                            },
+                            None,
+                        );
+                        if result.failure().is_some() {
+                            leader.complete(Ok(result)).map_err(|_| {
+                                io::Error::other("shared BuildDerivation execution failed")
+                            })
+                        } else {
+                            completion_owner = Some(leader);
+                            Ok(result)
+                        }
+                    }
+                    Err(error) => {
+                        crate::service::metrics::build_execution_finished(
+                            execution_started.elapsed(),
+                            "failed",
+                            Some(execution_error_reason(&error)),
+                        );
+                        let timeout_phase = execution_timeout_phase(&error);
+                        let _ = crate::persistence::complete_shared_build_failure(
+                            database,
+                            derivation_path,
+                            "backend-failure",
+                            &serde_json::json!({
+                                "reason": execution_error_reason(&error),
+                                "timeout_phase": timeout_phase,
+                            }),
+                            output_retention.duration(),
+                        );
+                        shared_build_scheduler.capacity_changed();
+                        let failure = if error.kind() == io::ErrorKind::Unsupported {
+                            crate::shared_build::SharedBuildTerminalFailure::BackendUnavailable
+                        } else {
+                            crate::shared_build::SharedBuildTerminalFailure::Backend
+                        };
+                        let _ = leader.complete(Err(failure));
+                        Err(error)
+                    }
+                }
+            }
+        }
+        crate::shared_build::SharedBuildAccess::Follower(follower) => (|| {
+            if let Ok(Some(attempt)) =
+                crate::persistence::read_shared_build_attempt(database, derivation_path)
+            {
+                attempt.trace_context.add_link(&tracing::Span::current());
+            }
+            let live_log_queue_bytes = build_executor
+                .compatible_live_log_queue_bytes(admitted.system(), &required_features);
+            let mut live_logs = follower.subscribe_logs(live_log_queue_bytes);
+            crate::service::metrics::shared_build_follower();
+            tracing::info!(
+                event = "shared_build.coalescing.follower",
+                backend_name = selected_target.name(),
+                backend_kind = selected_target.kind().as_str(),
+                "request joined shared-build leader"
+            );
+            if !(node_io.detached)() {
+                (node_io.log)(NodeLog::Following)?;
+            }
+            let result = crate::service::activity::run("follow", || {
+                follower.wait_timeout_with_logs(
+                    execution.timeout(),
+                    &mut live_logs,
+                    &mut |chunk: &[u8]| (node_io.log)(NodeLog::Chunk(chunk)),
+                )
+            })?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "shared BuildDerivation follower wait timed out",
+                )
+            })?
+            .map_err(|failure| match failure {
+                crate::shared_build::SharedBuildTerminalFailure::BackendUnavailable => {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "shared BuildDerivation execution is unavailable",
+                    )
+                }
+                crate::shared_build::SharedBuildTerminalFailure::Backend
+                | crate::shared_build::SharedBuildTerminalFailure::Internal => {
+                    io::Error::other("shared BuildDerivation execution failed")
+                }
+            })?;
+            // Ordinary failure is durably terminal before registry completion.
+            // Do not wait on a newer retry that may already replace that row.
+            if result.failure().is_none() {
+                wait_for_shared_build_terminal(database, derivation_path)?;
+            }
+            Ok(result)
+        })(),
+    };
+    let mut result = match shared_result {
+        Ok(result) => result,
+        Err(error) => {
+            let unavailable = error.kind() == io::ErrorKind::Unsupported;
+            if let Some(request_started) = request_started {
+                crate::service::metrics::build_request_finished(
+                    request_started.elapsed(),
+                    "failed",
+                    Some(if unavailable {
+                        "unavailable"
+                    } else {
+                        execution_error_reason(&error)
+                    }),
+                );
+            }
+            tracing::error!(
+                event = if unavailable {
+                    "worker.build_derivation.execution_unavailable"
+                } else {
+                    "worker.build_derivation.failed"
+                },
+                reason = execution_error_reason(&error),
+                timeout_phase = execution_timeout_phase(&error),
+                "BuildDerivation execution failed"
+            );
+            if let Err(release_error) =
+                release_attached_request_leases(store_retention, database, session_id, &request_id)
+            {
+                return Err(NodeSessionFatal::reject(
+                    "request-lease-release",
+                    release_error_message(&release_error),
+                ));
+            }
+            if (node_io.detached)() || error.kind() == io::ErrorKind::ConnectionAborted {
+                return Err(NodeSessionFatal::Detached);
+            }
+            return Err(NodeSessionFatal::reject(
+                if unavailable {
+                    "execution-unavailable"
+                } else {
+                    "build-derivation-failed"
+                },
+                if unavailable {
+                    "BuildDerivation execution is unavailable"
+                } else {
+                    execution_failure_message(&error)
+                },
+            ));
+        }
+    };
+    if let Some(failure) = result.failure() {
+        if let Err(error) =
+            release_attached_request_leases(store_retention, database, session_id, &request_id)
+        {
+            return Err(NodeSessionFatal::reject(
+                "request-lease-release",
+                release_error_message(&error),
+            ));
+        }
+        return Ok(NodeOutcome::Failed(failure.clone()));
+    }
+    let validation_started = std::time::Instant::now();
+    let output_paths = if result.gateway_validated() {
+        result
+            .outputs()
+            .iter()
+            .map(|(_, path)| {
+                String::from_utf8(path.clone()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid validated output path")
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()
+    } else {
+        crate::service::activity::run("validate-outputs", || {
+            validate_build_outputs(&result, admitted, store_export)
+        })
+    };
+    crate::service::metrics::store_validation_finished(
+        validation_started.elapsed(),
+        if output_paths.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        },
+        if admitted
+            .output_authorities()
+            .iter()
+            .any(|authority| !authority.hash_algorithm().is_empty())
+        {
+            "fixed_output"
+        } else {
+            "input_addressed"
+        },
+    );
+    let output_paths = match output_paths {
+        Ok(paths) => {
+            if durable_execution_owned.get() {
+                let build = crate::persistence::read_shared_build(database, derivation_path)
+                    .map_err(|error| io::Error::other(shared_build_error_message(&error)))?
+                    .ok_or_else(|| io::Error::other("shared build is missing"))?;
+                if build.state == crate::persistence::SharedBuildState::Running
+                    && let Err(error) =
+                        crate::persistence::collect_shared_build(database, derivation_path)
+                {
+                    return Err(NodeSessionFatal::reject(
+                        "shared-build-state",
+                        shared_build_error_message(&error),
+                    ));
+                }
+            }
+            paths
+        }
+        Err(error) => {
+            if durable_execution_owned.get() {
+                let _ = crate::persistence::complete_shared_build_failure(
+                    database,
+                    derivation_path,
+                    "output-validation-failure",
+                    &serde_json::json!({"reason": execution_error_reason(&error)}),
+                    output_retention.duration(),
+                );
+                shared_build_scheduler.capacity_changed();
+            }
+            tracing::error!(
+                event = "worker.build_derivation.output_validation_failed",
+                reason = execution_error_reason(&error),
+                diagnostic = %error,
+                "BuildDerivation output validation failed"
+            );
+            if let Err(release_error) =
+                release_attached_request_leases(store_retention, database, session_id, &request_id)
+            {
+                return Err(NodeSessionFatal::reject(
+                    "request-lease-release",
+                    release_error_message(&release_error),
+                ));
+            }
+            if (node_io.detached)() {
+                return Err(NodeSessionFatal::Detached);
+            }
+            return Err(NodeSessionFatal::reject(
+                "build-derivation-failed",
+                "BuildDerivation execution failed",
+            ));
+        }
+    };
+    let output_leases = output_paths
+        .iter()
+        .map(|path| (output_lease_id(), path.clone()))
+        .collect::<Vec<_>>();
+    let output_entries = output_leases
+        .iter()
+        .map(|(lease_id, store_path)| {
+            crate::store::retention::RetentionEntry::new(lease_id, store_path)
+        })
+        .collect::<Vec<_>>();
+    let retained_outputs = match crate::service::activity::run("retain-outputs", || {
+        store_retention.retain(&output_entries)
+    }) {
+        Ok(retained) => {
+            retention_batch_event("retain", "output", output_entries.len(), "succeeded", None);
+            retained
+        }
+        Err(_) => {
+            retention_batch_event(
+                "retain",
+                "output",
+                output_entries.len(),
+                "failed",
+                Some("helper"),
+            );
+            if durable_execution_owned.get() {
+                crate::persistence::complete_shared_build_failure(
+                    database,
+                    derivation_path,
+                    "output-retention-failure",
+                    &serde_json::json!({"stage": "root"}),
+                    output_retention.duration(),
+                )
+                .map_err(|failure| io::Error::other(shared_build_error_message(&failure)))?;
+                shared_build_scheduler.capacity_changed();
+            }
+            if let Err(release_error) =
+                release_attached_request_leases(store_retention, database, session_id, &request_id)
+            {
+                return Err(NodeSessionFatal::reject(
+                    "request-lease-release",
+                    release_error_message(&release_error),
+                ));
+            }
+            return Err(NodeSessionFatal::reject(
+                "gateway-store-retention",
+                "gateway store retention failed",
+            ));
+        }
+    };
+    if crate::persistence::create_request_output_leases(
+        database,
+        &request_id,
+        output_retention.duration(),
+        &output_leases,
+    )
+    .is_err()
+    {
+        if durable_execution_owned.get() {
+            let _ = crate::persistence::complete_shared_build_failure(
+                database,
+                derivation_path,
+                "output-retention-failure",
+                &serde_json::json!({"stage": "lease"}),
+                output_retention.duration(),
+            );
+            shared_build_scheduler.capacity_changed();
+        }
+        if store_retention.rollback(&retained_outputs).is_err() {
+            retention_batch_event(
+                "rollback",
+                "output",
+                output_entries.len(),
+                "failed",
+                Some("rollback"),
+            );
+            return Err(NodeSessionFatal::reject(
+                "gateway-store-retention",
+                "gateway store retention failed",
+            ));
+        }
+        retention_batch_event(
+            "rollback",
+            "output",
+            output_entries.len(),
+            "succeeded",
+            None,
+        );
+        if let Err(release_error) =
+            release_attached_request_leases(store_retention, database, session_id, &request_id)
+        {
+            return Err(NodeSessionFatal::reject(
+                "request-lease-release",
+                release_error_message(&release_error),
+            ));
+        }
+        return Err(NodeSessionFatal::reject(
+            "store-lease-state",
+            "store lease state operation failed",
+        ));
+    }
+    if let Err(error) =
+        release_attached_request_leases(store_retention, database, session_id, &request_id)
+    {
+        if durable_execution_owned.get() {
+            crate::persistence::complete_shared_build_failure(
+                database,
+                derivation_path,
+                "request-release-failure",
+                &serde_json::json!({"stage": "completion-release"}),
+                output_retention.duration(),
+            )
+            .map_err(|failure| io::Error::other(shared_build_error_message(&failure)))?;
+            shared_build_scheduler.capacity_changed();
+        }
+        return Err(NodeSessionFatal::reject(
+            "request-lease-release",
+            release_error_message(&error),
+        ));
+    }
+    let build_already_succeeded = crate::persistence::read_shared_build(database, derivation_path)
+        .ok()
+        .flatten()
+        .is_some_and(|build| build.state == crate::persistence::SharedBuildState::Succeeded);
+    if durable_execution_owned.get()
+        && !build_already_succeeded
+        && database.post_build_hooks_enabled()
+        && let Err(error) = crate::service::hook_delivery::prepare_outputs(
+            database,
+            derivation_path,
+            store_retention,
+            &output_paths,
+        )
+    {
+        crate::persistence::complete_shared_build_failure(
+            database,
+            derivation_path,
+            "hook_delivery-retention-failure",
+            &serde_json::json!({"stage": "hook_delivery-retention"}),
+            output_retention.duration(),
+        )
+        .map_err(|failure| io::Error::other(shared_build_error_message(&failure)))?;
+        return Err(NodeSessionFatal::reject(
+            "gateway-store-retention",
+            &error.to_string(),
+        ));
+    }
+    if durable_execution_owned.get()
+        && !build_already_succeeded
+        && let Err(error) = crate::persistence::complete_shared_build_success(
+            database,
+            derivation_path,
+            &serde_json::json!({
+            "status": match result.status() {
+                BuildStatus::Built => "built",
+                BuildStatus::AlreadyValid => "already-valid",
+                BuildStatus::Failed(_) => unreachable!("failure returned before output validation"),
+            },
+            "outputs": result.outputs().iter().map(|(name, path)| {
+                serde_json::json!({
+                    "name": String::from_utf8_lossy(name),
+                    "path": String::from_utf8_lossy(path),
+                })
+            }).collect::<Vec<_>>(),
+            }),
+            output_retention.duration(),
+        )
+    {
+        return Err(NodeSessionFatal::reject(
+            "shared-build-state",
+            &format!("shared build completion failed: {:?}", error.failure()),
+        ));
+    }
+    if durable_execution_owned.get() {
+        shared_build_scheduler.capacity_changed();
+    }
+    if let Some(leader) = completion_owner.take() {
+        result.mark_gateway_validated();
+        leader
+            .complete(Ok(result.clone()))
+            .map_err(|_| io::Error::other("shared BuildDerivation completion failed"))?;
+    }
+    tracing::info!(
+        event = "worker.build_derivation.completed",
+        output_count = result.outputs().len(),
+        status = ?result.status(),
+        "BuildDerivation execution completed"
+    );
+    Ok(NodeOutcome::Succeeded {
+        cached: result.status() == BuildStatus::AlreadyValid,
+        audit_status: "succeeded",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BackendKind, BackendPermit, BackendPool, BackendTarget, BuildResult};
+    use crate::service::disk_reserve::{DiskReserveProbe, Filesystem, ProbeError};
+    use crate::store::retention::{
+        ReleasedRetentionEntry, RetainedPath, RetentionEntry, StoreRetentionBackend,
+    };
+
+    struct Query;
+    impl QueryValidPathsStore for Query {
+        fn query_valid_paths(&mut self, _: &[Vec<u8>], _: bool) -> io::Result<Vec<Vec<u8>>> {
+            panic!("uncached execution needs no validity query")
+        }
+        fn query_missing(
+            &mut self,
+            _: &[Vec<u8>],
+        ) -> io::Result<crate::store::query::MissingPaths> {
+            panic!("node execution never queries missing targets")
+        }
+    }
+
+    struct Export;
+    impl crate::store::export::StoreExportBackend for Export {
+        fn store_uri(&self) -> &str {
+            "unused"
+        }
+        fn query_path_info(
+            &mut self,
+            _: &Path,
+        ) -> io::Result<crate::store::promotion::RegisteredPathInfo> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn export_nar(
+            &mut self,
+            _: &crate::store::export::StoreExportRequest,
+            _: u64,
+            _: &mut dyn io::Write,
+        ) -> io::Result<()> {
+            panic!("failed execution has no output NAR")
+        }
+    }
+
+    struct Retention;
+    impl StoreRetentionBackend for Retention {
+        fn hook_delivery_lock(&self) -> io::Result<std::fs::File> {
+            panic!("no successful outputs")
+        }
+        fn retain(&mut self, entries: &[RetentionEntry]) -> io::Result<Vec<RetainedPath>> {
+            assert!(entries.is_empty());
+            Ok(Vec::new())
+        }
+        fn rollback(&mut self, entries: &[RetainedPath]) -> io::Result<()> {
+            assert!(entries.is_empty());
+            Ok(())
+        }
+        fn release(&mut self, entries: &[ReleasedRetentionEntry]) -> io::Result<()> {
+            assert!(entries.is_empty());
+            Ok(())
+        }
+    }
+
+    struct Probe(u64);
+    impl DiskReserveProbe for Probe {
+        fn probe(&self, _: &Path) -> Result<Filesystem, ProbeError> {
+            Ok(Filesystem::new(1, self.0))
+        }
+    }
+
+    struct Backend {
+        pool: BackendPool,
+        unavailable: bool,
+        calls: usize,
+    }
+    impl BuildBackend for Backend {
+        fn selected_target(&self, _: &str, _: &[&str]) -> io::Result<BackendTarget> {
+            Ok(self.pool.targets().next().unwrap().clone())
+        }
+        fn reserve_target(
+            &self,
+            system: &str,
+            features: &[&str],
+        ) -> io::Result<Option<BackendPermit>> {
+            self.pool
+                .acquire(system, features, Duration::from_secs(1))
+                .map(Some)
+        }
+        fn execute_with_logs(
+            &mut self,
+            execution: &BuildExecution<'_>,
+            logs: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+            cancelled: &mut dyn FnMut() -> io::Result<bool>,
+        ) -> io::Result<BuildResult> {
+            assert!(execution.input_closure().unwrap().is_empty());
+            self.calls += 1;
+            assert!(!cancelled()?);
+            logs(b"node-log\n")?;
+            if self.unavailable {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unavailable test backend",
+                ))
+            } else {
+                BuildResult::failed(crate::backend::BuildFailure {
+                    status: 9,
+                    message: "builder exited 3".into(),
+                })
+            }
+        }
+    }
+
+    fn run_node(
+        available_bytes: u64,
+        unavailable: bool,
+        detached: bool,
+    ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
+        let fixture = telchar_test_support::postgres::PostgresFixture::start();
+        crate::persistence::migrate(fixture.url()).unwrap();
+        let database = crate::persistence::Database::connect(fixture.url()).unwrap();
+        crate::persistence::open_protocol_session(
+            &database,
+            "node-session",
+            &"f".repeat(64),
+            "ssh-pubkey:SHA256:test",
+            "audit",
+            "quota",
+        )
+        .unwrap();
+        let target =
+            BackendTarget::new("local", BackendKind::Local, "x86_64-linux", [] as [&str; 0])
+                .unwrap();
+        let mut request = BuildRequest::from_stored_derivation(
+            b"/nix/store/22222222222222222222222222222222-node.drv",
+            br#"Derive([("out","/nix/store/11111111111111111111111111111111-node","","")],[],[],"x86_64-linux","/bin/sh",[],[("out","/nix/store/11111111111111111111111111111111-node")])"#,
+            std::slice::from_ref(&target),
+        ).unwrap();
+        let mut backend = Backend {
+            pool: BackendPool::new(vec![target], vec![1]).unwrap(),
+            unavailable,
+            calls: 0,
+        };
+        let scheduler =
+            crate::shared_build::scheduler::SharedBuildScheduler::new(database.clone(), |_| {
+                crate::service::config::SchedulingLimits::new(4, 1).unwrap()
+            })
+            .unwrap();
+        let registry = crate::shared_build::SharedBuildRegistry::new();
+        let mut logs = Vec::new();
+        let outcome = execute_admitted_node(
+            NodeContext {
+                store_query: &mut Query,
+                build_executor: &mut backend,
+                store_export: &mut Export,
+                store_closure: &mut crate::store::closure::UnavailableStoreClosureBackend,
+                store_retention: &mut Retention,
+                store_substitution: &mut crate::store::substitution::UnavailableStoreSubstitution,
+                database: &database,
+                session_id: "node-session",
+                audit_subject: "audit",
+                quota_subject: "quota",
+                output_retention: crate::service::deployment::OutputRetention::default(),
+                maximum_retained_input_bytes: u64::MAX,
+                disk_reserve: crate::service::disk_reserve::DiskReserve::parse("1").unwrap(),
+                disk_probe: &Probe(available_bytes),
+                store_directory: Path::new("/unused"),
+                shared_builds: &registry,
+                shared_build_scheduler: &scheduler,
+                scheduling_limits: crate::service::config::SchedulingLimits::new(4, 1).unwrap(),
+                request_backend_counts: std::collections::BTreeMap::new(),
+                build_mode: 0,
+                requested_system: b"x86_64-linux",
+                request_started: None,
+            },
+            &mut request,
+            NodeIo {
+                log: &mut |event| {
+                    match event {
+                        NodeLog::Chunk(chunk) => logs.push(chunk.to_vec()),
+                        NodeLog::Following => panic!("only one node"),
+                    };
+                    Ok(())
+                },
+                cancelled: &mut || Ok(false),
+                detached: &|| detached,
+            },
+        );
+        let mut connection = fixture.connect();
+        let requests = connection
+            .query_one("SELECT count(*) FROM build_requests", &[])
+            .unwrap()
+            .get(0);
+        let attached = connection
+            .query_one(
+                "SELECT count(*) FROM request_attachments WHERE state = 'attached'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        if backend.calls > 0 {
+            let build = crate::persistence::read_shared_build(
+                &database,
+                std::str::from_utf8(request.derivation_path()).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(build.state, crate::persistence::SharedBuildState::Failed);
+            assert_eq!(
+                attached, 0,
+                "terminal failure releases requester attachment"
+            );
+        }
+        (outcome, backend.calls, logs, requests, attached)
+    }
+
+    #[test]
+    fn execute_admitted_node_returns_disk_rejection_before_request_or_backend() {
+        let (outcome, calls, logs, requests, attached) = run_node(0, false, false);
+        assert!(
+            matches!(outcome, NodeOutcome::SessionFatal(NodeSessionFatal::Reject { rejection: "gateway-disk-reserve", message }) if message == "gateway disk reserve exceeded")
+        );
+        assert_eq!((calls, requests, attached), (0, 0, 0));
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn execute_admitted_node_returns_ordinary_failure_after_durable_cleanup() {
+        let (outcome, calls, logs, requests, _) = run_node(2, false, false);
+        assert!(
+            matches!(outcome, NodeOutcome::Failed(failure) if failure.status == 9 && failure.message == "builder exited 3")
+        );
+        assert_eq!((calls, requests), (1, 1));
+        assert_eq!(logs, [b"node-log\n".to_vec()]);
+    }
+
+    #[test]
+    fn execute_admitted_node_returns_infrastructure_rejection_after_durable_cleanup() {
+        let (outcome, calls, _, _, _) = run_node(2, true, false);
+        assert!(
+            matches!(outcome, NodeOutcome::SessionFatal(NodeSessionFatal::Reject { rejection: "execution-unavailable", message }) if message == "BuildDerivation execution is unavailable")
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn execute_admitted_node_preserves_detached_infrastructure_error_without_rejection() {
+        let (outcome, calls, _, _, _) = run_node(2, true, true);
+        assert!(matches!(
+            outcome,
+            NodeOutcome::SessionFatal(NodeSessionFatal::Detached)
+        ));
+        assert_eq!(calls, 1);
+    }
+}
