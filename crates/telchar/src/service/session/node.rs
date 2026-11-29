@@ -772,6 +772,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                     io::Error::other("retained input closure is unavailable")
                                 })?,
                             )?);
+                            check_cancelled(node_io.cancelled)?;
                             let permit = build_executor
                                 .reserve_build(&execution, &required_features)?
                                 .ok_or_else(|| {
@@ -1497,7 +1498,7 @@ mod tests {
             )
             .unwrap()
             .get(0);
-        if backend.calls > 0 {
+        if requests > 0 {
             let build = crate::persistence::read_shared_build(
                 &database,
                 std::str::from_utf8(request.derivation_path()).unwrap(),

@@ -740,16 +740,22 @@ fn saturated_admission_observes_request_cancellation() {
     )
     .unwrap();
     let (cancel, cancellation) = std::sync::mpsc::channel();
+    let (checking, checked) = std::sync::mpsc::sync_channel(1);
+    let (finished, completion) = std::sync::mpsc::sync_channel(1);
     thread::scope(|scope| {
         let scheduler = &scheduler;
         let waiter = scope.spawn(move || {
-            scheduler.wait_for_admission_with_cancellation(queued, &mut || {
-                Ok(cancellation.try_recv().is_ok())
-            })
+            let result = scheduler.wait_for_admission_with_cancellation(queued, &mut || {
+                let cancelled = cancellation.try_recv().is_ok();
+                let _ = checking.try_send(());
+                Ok(cancelled)
+            });
+            finished.send(()).unwrap();
+            result
         });
+        checked.recv_timeout(Duration::from_secs(2)).unwrap();
         cancel.send(()).unwrap();
-        thread::sleep(Duration::from_millis(500));
-        let stopped = waiter.is_finished();
+        let stopped = completion.recv_timeout(Duration::from_secs(2)).is_ok();
         // Always terminate a broken waiter so this regression fails, not hangs.
         telchar::persistence::complete_shared_build_failure(
             fixture.url(),
@@ -760,10 +766,14 @@ fn saturated_admission_observes_request_cancellation() {
         )
         .unwrap();
         scheduler.capacity_changed();
-        assert!(waiter.join().unwrap().is_err());
+        let result = waiter.join().unwrap();
         assert!(
             stopped,
             "cancelled saturated admission must stop without capacity release"
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
         );
     });
 }
