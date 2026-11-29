@@ -2098,6 +2098,18 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         .iter()
                         .map(|byte| format!("{byte:02x}"))
                         .collect::<String>();
+                    let signatures = info
+                        .signatures
+                        .iter()
+                        .map(|signature| {
+                            String::from_utf8(signature.clone()).map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "store signature is not UTF-8",
+                                )
+                            })
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
                     nix_worker_protocol::write_query_path_info_response(
                         &mut output,
                         negotiated.version,
@@ -2108,7 +2120,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             registration_time: 0,
                             nar_size: info.nar_size,
                             ultimate: false,
-                            signatures: &[],
+                            signatures: &signatures,
                             content_address: info.content_address.as_deref(),
                         }),
                     )?;

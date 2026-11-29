@@ -262,6 +262,14 @@ impl WorkerSession {
         for (index, (_, path, info)) in outputs.into_iter().enumerate() {
             self.ensure_connection_active()?;
             let metadata = PathManifestEntry {
+                signatures: info
+                    .signatures()
+                    .iter()
+                    .map(|signature| {
+                        String::from_utf8(signature.clone())
+                            .map_err(|_| invalid("worker output signature is invalid"))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?,
                 path: String::from_utf8(path.clone())
                     .map_err(|_| invalid("worker build output path is invalid"))?,
                 nar_hash: info.nar_hash_hex().to_owned(),
@@ -1318,6 +1326,7 @@ mod tests {
 
     fn entry(path: &str, references: &[&str]) -> PathManifestEntry {
         PathManifestEntry {
+            signatures: Vec::new(),
             path: path.to_owned(),
             nar_hash: "0".repeat(64),
             nar_size: 1,

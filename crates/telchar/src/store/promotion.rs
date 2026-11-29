@@ -45,6 +45,7 @@ pub struct PromotionRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegisteredPathInfo {
+    pub signatures: Vec<Vec<u8>>,
     pub path: PathBuf,
     pub nar_hash: [u8; 32],
     pub nar_size: u64,
@@ -55,6 +56,7 @@ pub struct RegisteredPathInfo {
 
 #[derive(serde::Deserialize)]
 struct StorePathJson {
+    signatures: Vec<String>,
     #[serde(rename = "narHash")]
     nar_hash: String,
     #[serde(rename = "narSize")]
@@ -140,6 +142,7 @@ impl StorePromotionBackend for GatewayStorePromotionBackend {
             })?
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "registered path omitted"))?;
         Ok(RegisteredPathInfo {
+            signatures: info.signatures().to_vec(),
             path: path.to_path_buf(),
             nar_hash: parse_sha256_hex(info.nar_hash_hex())?,
             nar_size: info.nar_size(),
@@ -294,6 +297,11 @@ impl StorePromotionBackend for NixStorePromotionBackend {
             .get(path.to_string_lossy().as_ref())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "registered path omitted"))?;
         Ok(RegisteredPathInfo {
+            signatures: info
+                .signatures
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect(),
             path: path.to_path_buf(),
             nar_hash: parse_sha256_sri(&info.nar_hash)?,
             nar_size: info.nar_size,

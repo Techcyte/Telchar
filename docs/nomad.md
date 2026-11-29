@@ -27,6 +27,8 @@ With `callback_connect`, Telchar adds bridge networking and a Consul Connect sid
 
 The allocation initiates; Telchar never discovers client addresses or dials allocations. TLNW defines authentication and transfer state over WebSocket. The first binary message must be `Authenticate`; text, wrong subprotocols, invalid phases, and oversized messages fail closed.
 
+Output transfer preserves every Nix-daemon signature through gateway import; gateway path queries also return signatures added by the gateway daemon. Path metadata requires the bounded `signatures` array described in [transfer messages](ipc-and-transfer-messages.md). Run matching gateway/worker schema versions together; mismatched strict metadata fails closed. Signature retention does not enable upload-signature enforcement.
+
 ## Authentication
 
 Every transfer is authenticated, including on trusted plaintext networks.

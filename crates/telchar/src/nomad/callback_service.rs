@@ -1379,6 +1379,12 @@ impl OutputImport {
             .iter()
             .map(|reference| reference.as_bytes().to_vec())
             .collect::<Vec<_>>();
+        let signatures = self
+            .metadata
+            .signatures
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect::<Vec<_>>();
         let info = nix_worker_protocol::AddToStoreNarInfo {
             path: self.metadata.path.as_bytes(),
             deriver: self.metadata.deriver.as_deref().map(str::as_bytes),
@@ -1387,7 +1393,7 @@ impl OutputImport {
             registration_time: 0,
             nar_size: self.metadata.nar_size,
             ultimate: false,
-            signatures: &[],
+            signatures: &signatures,
             content_address: self.metadata.content_address.as_deref().map(str::as_bytes),
         };
         self.store
@@ -1444,6 +1450,7 @@ fn input_manifest(
     let paths = closure_paths
         .iter()
         .map(|path| PathManifestEntry {
+            signatures: Vec::new(),
             path: path.store_path.clone(),
             nar_hash: path.nar_hash.clone(),
             nar_size: path.nar_size,
@@ -1559,6 +1566,19 @@ mod tests {
         let expected = "fixed:sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
         for wrong in [true, false] {
             let metadata = PathManifestEntry {
+                signatures: {
+                    use base64::Engine;
+                    vec![
+                        format!(
+                            "builder.test-1:{}",
+                            base64::engine::general_purpose::STANDARD.encode([0; 64])
+                        ),
+                        format!(
+                            "gateway.test-1:{}",
+                            base64::engine::general_purpose::STANDARD.encode([1; 64])
+                        ),
+                    ]
+                },
                 path: format!(
                     "/nix/store/{}-callback-output",
                     if wrong {
@@ -1601,6 +1621,20 @@ mod tests {
             } else {
                 assert!(result.unwrap().accepted);
                 assert!(store.is_valid_path(metadata.path.as_bytes()).unwrap());
+                let registered = store
+                    .query_path_info(metadata.path.as_bytes())
+                    .unwrap()
+                    .unwrap();
+                let mut signatures = registered.signatures().to_vec();
+                signatures.sort();
+                assert_eq!(
+                    signatures,
+                    metadata
+                        .signatures
+                        .iter()
+                        .map(|value| value.as_bytes().to_vec())
+                        .collect::<Vec<_>>()
+                );
             }
         }
     }
@@ -1614,6 +1648,7 @@ mod tests {
         }))
         .unwrap();
         let mut metadata = PathManifestEntry {
+            signatures: Vec::new(),
             path: path.into(),
             nar_hash: "0".repeat(64),
             nar_size: 128,
@@ -2345,6 +2380,7 @@ maximum_diagnostic_bytes = 1024
     fn input_transfer_summary_counts_only_requested_paths() {
         let manifest_paths = vec![
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/00000000000000000000000000000000-present".to_owned(),
                 nar_hash: "sha256:00".to_owned(),
                 nar_size: 100,
@@ -2353,6 +2389,7 @@ maximum_diagnostic_bytes = 1024
                 content_address: None,
             },
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/11111111111111111111111111111111-missing".to_owned(),
                 nar_hash: "sha256:11".to_owned(),
                 nar_size: 250,
@@ -2378,6 +2415,7 @@ maximum_diagnostic_bytes = 1024
     fn input_transfer_summary_rejects_size_overflow() {
         let manifest_paths = vec![
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/00000000000000000000000000000000-first".to_owned(),
                 nar_hash: "sha256:00".to_owned(),
                 nar_size: u64::MAX,
@@ -2386,6 +2424,7 @@ maximum_diagnostic_bytes = 1024
                 content_address: None,
             },
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: "/nix/store/11111111111111111111111111111111-second".to_owned(),
                 nar_hash: "sha256:11".to_owned(),
                 nar_size: 1,

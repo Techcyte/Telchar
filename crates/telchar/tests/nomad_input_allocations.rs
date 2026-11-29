@@ -65,6 +65,7 @@ fn manifest(count: usize) -> InputManifest {
     let derivation_path = path("build.drv");
     let paths = (0..count)
         .map(|index| PathManifestEntry {
+            signatures: Vec::new(),
             path: path(&format!("input-{index:05}")),
             nar_hash: HASH.to_owned(),
             nar_size: NAR_BYTES,

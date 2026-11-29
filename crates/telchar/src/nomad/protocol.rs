@@ -277,6 +277,7 @@ fn validate_store_path_bytes(path: &[u8], derivation: bool) -> io::Result<()> {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PathManifestEntry {
+    pub signatures: Vec<String>,
     pub path: String,
     pub nar_hash: String,
     pub nar_size: u64,
@@ -289,6 +290,14 @@ impl PathManifestEntry {
     fn validate(&self, maximum_references: usize, maximum_nar_bytes: u64) -> io::Result<()> {
         validate_store_path(&self.path, self.path.ends_with(".drv"))?;
         validate_nar_hash(&self.nar_hash)?;
+        if self.signatures.len() > nix_worker_protocol::MAXIMUM_ADD_MULTIPLE_TO_STORE_SIGNATURES
+            || self.signatures.iter().any(|signature| {
+                signature.len() > nix_worker_protocol::MAXIMUM_ADD_MULTIPLE_TO_STORE_SIGNATURE_BYTES
+                    || signature.contains('\0')
+            })
+        {
+            return Err(invalid_data("Nomad transfer signatures exceed limit"));
+        }
         if self.nar_size > maximum_nar_bytes || self.references.len() > maximum_references {
             return Err(invalid_data("Nomad transfer path metadata exceeds limit"));
         }

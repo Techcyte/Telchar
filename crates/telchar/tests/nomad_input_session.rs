@@ -40,6 +40,7 @@ fn manifest() -> InputManifest {
         },
         paths: vec![
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: first.clone(),
                 nar_hash: HASH.to_owned(),
                 nar_size: 10,
@@ -48,6 +49,7 @@ fn manifest() -> InputManifest {
                 content_address: None,
             },
             PathManifestEntry {
+                signatures: Vec::new(),
                 path: second,
                 nar_hash: HASH.to_owned(),
                 nar_size: 20,

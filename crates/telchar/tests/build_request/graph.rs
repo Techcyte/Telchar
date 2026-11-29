@@ -18,6 +18,7 @@ impl StoreExportBackend for Store {
             .get(path)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         Ok(RegisteredPathInfo {
+            signatures: Vec::new(),
             path: path.to_path_buf(),
             nar_hash: sha2::Sha256::digest(nar).into(),
             nar_size: nar.len() as u64,

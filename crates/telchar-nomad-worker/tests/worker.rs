@@ -689,6 +689,7 @@ fn manifest() -> InputManifest {
             ],
         },
         paths: vec![PathManifestEntry {
+            signatures: Vec::new(),
             path: input,
             nar_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
             nar_size: 42,
@@ -710,6 +711,7 @@ fn receives_exact_bounded_manifest_after_authentication() {
     let mut expected = manifest();
     for index in 0..2_534 {
         expected.paths.push(PathManifestEntry {
+            signatures: Vec::new(),
             path: format!("/nix/store/00000000000000000000000000000000-input-{index}"),
             nar_hash: "0".repeat(64),
             nar_size: 1,
