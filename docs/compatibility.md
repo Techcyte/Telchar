@@ -169,6 +169,14 @@ There is no cross-gateway loop detection or hop limit. Nix delegation protection
 
 [Autoscaling gauges](metrics.md#autoscaling-signals) observe existing scheduling; they add no client protocol, backend, or infrastructure provisioning support. [Nomad Autoscaler and KEDA examples](nomad.md#autoscaling) are operator integration templates, not live deployment qualification. Demand uses admitted requirements (including `builtin`); capacity uses native backend systems/offers. Feature equality is not backend compatibility.
 
+## Performance comparisons
+
+The [daemon transport benchmark](benchmarks.md) uses pinned stock Nix, classic
+input-addressed graphs, independent VM stores and a local HTTP cache across four
+plain-daemon/Telchar transport modes. Qualification status and measurement limits
+live in that report. Benchmark presence is not additional client, platform or
+protocol compatibility evidence.
+
 ## Expanding support
 
 Require an exact version, primary serializer/protocol evidence, typed request/response/upload/result coverage, malformed/oversized cases, a complete real-client/daemon fixture, and named executable qualification checks before widening support. Release-script additions require operator approval.

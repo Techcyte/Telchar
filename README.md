@@ -135,7 +135,7 @@ nix build -L --no-link --builders '' .#checks.x86_64-linux.format \
 
 Pull requests run formatting and flake evaluation in the required Rust job; ARM and Nix jobs report skipped. Merge groups, main pushes, and manual runs execute full qualification. Main pushes also populate caches and publish images. Merge-group checks must pass before merging; queue admission alone is not qualification.
 
-Focused tests needing a shared canonical store can use the [isolated command runner](tests/canonical-store.md) without changing host store registration.
+Focused tests needing a shared canonical store can use the [isolated command runner](tests/canonical-store.md) without changing host store registration. The [daemon transport benchmark](docs/benchmarks.md) compares plain Nix and Telchar in direct-store and remote-builder modes using independent VM stores and a local binary cache.
 
 Build gateway and worker packages/images on `x86_64-linux`:
 
