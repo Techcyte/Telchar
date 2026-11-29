@@ -320,14 +320,20 @@ rules for unplaceable classification; health/busy backends do not make work
 unplaceable.
 
 The startup snapshot follows recovery, before admission opens. Maintenance
-replaces it every 30 seconds in release builds (100 ms in debug builds), using
-one PostgreSQL grouped demand query and the current inventory/permit snapshot.
+refreshes it on the existing 60-second maintenance interval in release builds,
+using one PostgreSQL grouped demand query and the current inventory/permit snapshot.
+Debug builds default to the same interval; tests may override it with
+`TELCHAR_TEST_MAINTENANCE_INTERVAL_MS`. Maintenance work and collector export add
+latency, so 60 seconds is not a maximum observation delay.
 Reload, completion, and health changes appear at the next successful refresh.
 All six values are emitted, including zeroes, for each label set in a snapshot;
 removed label sets cease observation on the next refresh/export rather than
 retaining their last nonzero value. Gauges are sampled, not an atomic transaction
 with scheduling; changes between database and permit reads can briefly disagree.
-Failed refreshes fail maintenance rather than publishing a partial snapshot.
+Failed refreshes follow the existing maintenance failure path rather than
+publishing a partial snapshot: an unrecoverable demand-read failure stops the
+maintenance worker and shuts down the daemon when its service check observes it.
+Ownership uncertainty retains the existing maintenance deferral behavior.
 Treat missing/stale gateway telemetry as unknown, not proof of an empty queue.
 
 Scale on `telchar_sched_queued - telchar_sched_unplaceable` for explicitly chosen
