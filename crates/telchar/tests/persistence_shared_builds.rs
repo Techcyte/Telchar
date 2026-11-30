@@ -76,6 +76,143 @@ fn requester_reference_is_deterministic_and_component_separated() {
     }
 }
 
+#[allow(dead_code)]
+#[path = "../../../tests/telemetry/collector.rs"]
+mod collector;
+
+#[test]
+fn speculative_lifecycle_exports_committed_outcomes_and_failed_prerequisite() {
+    const FLAG: &str = "TELCHAR_SPECULATIVE_METRICS_TEST_DATABASE";
+    let Ok(database) = std::env::var(FLAG) else {
+        let fixture = PostgresFixture::start();
+        let collector = collector::start_collector();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "speculative_lifecycle_exports_committed_outcomes_and_failed_prerequisite",
+                "--nocapture",
+            ])
+            .env(FLAG, fixture.url())
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint())
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        collector.assert_sum_attributes("telchar.speculative.starts", &[], 2);
+        collector.assert_sum_attributes("telchar.speculative.promotions", &[], 1);
+        collector.assert_sum_attributes("telchar.speculative.discards", &[], 1);
+        collector.assert_histogram_attributes("telchar.speculative.readiness_overlap", &[], 0.0);
+        let logs = String::from_utf8(output.stderr).unwrap();
+        let events = logs
+            .lines()
+            .filter(|line| line.contains("event=\"shared_build.provisional.discarded\""))
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "{logs}");
+        assert!(events[0].contains("failed_prerequisite=\"/nix/store/55555555555555555555555555555555-failed-parent.drv\""), "{logs}");
+        return;
+    };
+    let telemetry = telchar_telemetry::Telemetry::initialize("telchar", "test").unwrap();
+    telchar::persistence::migrate(&database).unwrap();
+    let parent = "/nix/store/11111111111111111111111111111111-parent.drv";
+    let children = [
+        "/nix/store/22222222222222222222222222222222-promoted.drv",
+        "/nix/store/44444444444444444444444444444444-discarded.drv",
+    ];
+    for (index, path) in std::iter::once(parent).chain(children).enumerate() {
+        telchar::persistence::claim_shared_build(
+            &database,
+            path,
+            &[index as u8; 32],
+            "ssh",
+            BackendKind::StaticSsh,
+            BackendKind::StaticSsh.capabilities(),
+            None,
+            &["/nix/store/33333333333333333333333333333333-output"],
+        )
+        .unwrap();
+        telchar::persistence::start_shared_build(&database, path).unwrap();
+    }
+    telchar::persistence::collect_shared_build(&database, parent).unwrap();
+    let attempt = telchar::persistence::read_shared_build_attempt(&database, parent)
+        .unwrap()
+        .unwrap();
+    let failed_parent = "/nix/store/55555555555555555555555555555555-failed-parent.drv";
+    telchar::persistence::claim_shared_build(
+        &database,
+        failed_parent,
+        &[9; 32],
+        "ssh",
+        BackendKind::StaticSsh,
+        BackendKind::StaticSsh.capabilities(),
+        None,
+        &["/nix/store/33333333333333333333333333333333-output"],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(&database, failed_parent).unwrap();
+    telchar::persistence::collect_shared_build(&database, failed_parent).unwrap();
+    let failed_attempt = telchar::persistence::read_shared_build_attempt(&database, failed_parent)
+        .unwrap()
+        .unwrap();
+    for child in children {
+        let prerequisite = if child == children[0] {
+            attempt.attempt_id
+        } else {
+            failed_attempt.attempt_id
+        };
+        let child_attempt = telchar::persistence::read_shared_build_attempt(&database, child)
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            telchar::persistence::record_provisional_prerequisites(
+                &database,
+                child_attempt.attempt_id,
+                &[prerequisite],
+            )
+            .unwrap();
+        }
+        telchar::persistence::collect_shared_build(&database, child).unwrap();
+        telchar::persistence::complete_shared_build_success(
+            &database,
+            child,
+            &serde_json::json!({"status":"built"}),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    }
+    telchar::persistence::complete_shared_build_success(
+        &database,
+        parent,
+        &serde_json::json!({"status":"built"}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    telchar::persistence::complete_shared_build_success(
+        &database,
+        children[0],
+        &serde_json::json!({"status":"built"}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    telchar::persistence::complete_shared_build_failure(
+        &database,
+        failed_parent,
+        "output-validation",
+        &serde_json::json!({}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    // Failure completion can originate from cancellation before a success callback.
+    telchar::persistence::complete_shared_build_failure(
+        &database,
+        children[1],
+        "dependency-failure",
+        &serde_json::json!({"stage":"cancelled"}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    telemetry.shutdown();
+}
+
 fn durable_build_request() -> telchar::build::BuildRequest {
     durable_build_request_at(b"/nix/store/11111111111111111111111111111111-shared.drv")
 }
