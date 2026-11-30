@@ -58,7 +58,7 @@ harness.mkStaticSshBuildTest {
     nix = ssh + "nix --extra-experimental-features nix-command --option substituters \"\" "
     store = "ssh-ng://telchar-ingress@gateway"
     query = "sudo -u postgres psql -d telchar-ingress -Atc "
-    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-discard"]:
+    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-wait", "restart-discard"]:
         print("SPECULATIVE_SAMPLE " + sample, flush=True)
         enabled = sample != "disabled"
         failed = sample.startswith("discard")
@@ -132,7 +132,7 @@ harness.mkStaticSshBuildTest {
             gateway.fail("grep -F " + quote(child_output) + " /var/lib/telchar-gates/published")
             roots = gateway.succeed("nix-store --gc --print-roots")
             assert child_output not in roots, roots
-        if sample in ["restart", "restart-discard"]:
+        if sample in ["restart", "restart-wait", "restart-discard"]:
             deadline = gateway.succeed(query + quote("select deadline::text from speculative_deadlines d join shared_build_attempts a using (attempt_id) where a.derivation_path = '" + child + "'")).strip()
             gateway.succeed("systemctl stop --no-block telchar-daemon")
             kill_status, kill_output = gateway.execute("systemctl kill --kill-whom=all --signal=SIGKILL telchar-daemon 2>&1")
@@ -141,7 +141,16 @@ harness.mkStaticSshBuildTest {
             gateway.wait_until_succeeds("test $(systemctl show -p ActiveState --value telchar-daemon) = inactive || test $(systemctl show -p ActiveState --value telchar-daemon) = failed")
             if sample == "restart-discard":
                 builder.succeed("nsenter -t $(systemctl show -p MainPID --value nix-daemon) -m -- sh -c " + quote("chmod u+w " + quote(parent_output) + "; printf corrupt > " + quote(parent_output)))
-            gateway.succeed("systemctl start telchar-daemon")
+            if sample == "restart-wait":
+                gateway.succeed("mkfifo /var/lib/telchar-gates/recovery-release; chown telchar-ingress:telchar /var/lib/telchar-gates/recovery-release")
+            gateway.succeed("systemctl start --no-block telchar-daemon")
+            if sample == "restart-wait":
+                gateway.wait_until_succeeds("test -e /var/lib/telchar-gates/recovery-waiting", timeout=60)
+                gateway.succeed(query + quote("select count(*) from shared_builds where derivation_path = '" + child + "' and state = 'provisional'") + " | grep -qx 1")
+                assert gateway.succeed(query + quote("select deadline::text from speculative_deadlines d join shared_build_attempts a using (attempt_id) where a.derivation_path = '" + child + "'")).strip() == deadline
+                assert child_output not in gateway.succeed("nix-store --gc --print-roots")
+                gateway.fail("grep -F " + quote(child_output) + " /var/lib/telchar-gates/published")
+                gateway.succeed("printf release > /var/lib/telchar-gates/recovery-release")
             try:
                 gateway.wait_until_succeeds("test -S /run/telchar/daemon.sock", timeout=60)
             except Exception:
@@ -160,8 +169,8 @@ harness.mkStaticSshBuildTest {
                 continue
             gateway.wait_until_succeeds(query + quote("select count(*) from shared_builds where derivation_path in ('" + parent + "','" + child + "') and state = 'succeeded'") + " | grep -qx 2", timeout=60)
             assert gateway.succeed(query + quote("select deadline::text from speculative_deadlines d join shared_build_attempts a using (attempt_id) where a.derivation_path = '" + child + "'")).strip() == deadline
-            stock_client.wait_until_succeeds("test -e /tmp/restart.status", timeout=60)
-            stock_client.succeed("test $(cat /tmp/restart.status) -ne 0")
+            stock_client.wait_until_succeeds("test -e /tmp/" + sample + ".status", timeout=60)
+            stock_client.succeed("test $(cat /tmp/" + sample + ".status) -ne 0")
             stock_client.succeed(command)
             gateway.succeed("nix-store --verify-path " + quote(parent_output) + " " + quote(child_output))
             gateway.wait_until_succeeds("grep -F " + quote(child_output) + " /var/lib/telchar-gates/published", timeout=60)
