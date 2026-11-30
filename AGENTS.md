@@ -15,6 +15,14 @@ Read the owning implementation and closest tests before changing behavior. Use t
 
 For questions and reviews, stay read-only unless Travis requests changes. For implementation, use Jujutsu (`jj`), inspect `jj status` first, and ask how to handle unrelated existing changes. Preserve work belonging to other tasks. Keep changes small and make logical, described changesets. Discuss architectural changes before implementing them.
 
+## Documentation and public changes
+
+- Write for users and maintainers: concise instructions, current behavior, supported boundaries, and actionable examples. Keep operational and security warnings; cut repetition and incidental test mechanics.
+- Keep ticket IDs, board states, assignment details, agent/session names, internal tools, and execution bookkeeping out of source comments, public docs, commit messages, and PR text. Describe repository behavior and rationale instead.
+- Put run logs, local paths, screenshots, qualification inventories, failed-experiment narratives, and historical measurements in external verification artifacts, not maintained guides. Summarize only findings that change how someone uses or maintains the product, with honest limits.
+- Prefer updating the owning guide over adding a page for one test, version, benchmark run, or implementation task. Consolidate small related pages and fix their links. Do not duplicate source maps, configuration references, or instructions already maintained elsewhere.
+- Keep `AGENTS.md` focused on repository orientation, invariants, and safe workflows. Do not turn it into a task checklist, progress log, or detailed test report.
+
 ## Repository map
 
 Four product Rust 2024 crates and a private test-support crate form the Cargo workspace. Gateway packages and checks target `x86_64-linux`; `packages.aarch64-linux.telchar-nomad-worker` and `packages.aarch64-linux.telchar-nomad-worker-oci` provide the same-source ARM Nomad worker and OCI image. `flake.lock` pins the tool and system-test dependencies.
