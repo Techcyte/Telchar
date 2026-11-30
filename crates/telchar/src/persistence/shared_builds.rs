@@ -2040,12 +2040,6 @@ fn complete_shared_build(
                 &serde_json::json!({"failed_prerequisite": failed_prerequisite}),
                 retention,
             )?;
-            tracing::info!(
-                event = "shared_build.provisional.discarded",
-                derivation_path,
-                failed_prerequisite,
-                "provisional build discarded after prerequisite failure"
-            );
             return Ok(build);
         }
         if prerequisites
@@ -2193,7 +2187,8 @@ fn complete_shared_build(
         }
     }
     let speculative = transaction.query_opt(
-        "SELECT EXTRACT(EPOCH FROM (max(parent.completed_at) - child.started_at))::double precision
+        "SELECT EXTRACT(EPOCH FROM (max(parent.completed_at) - child.started_at))::double precision,
+                min(parent.derivation_path) FILTER (WHERE parent.state = 'failed')
          FROM shared_build_attempts child
          JOIN provisional_prerequisites p ON p.attempt_id = child.attempt_id
          JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
@@ -2220,12 +2215,15 @@ fn complete_shared_build(
             if promoted { row.get(0) } else { None },
         );
         if !promoted {
+            let failed_prerequisite: Option<String> = row.get(1);
             tracing::info!(
                 event = "shared_build.provisional.discarded",
                 derivation_path,
-                failed_prerequisite = result_metadata
-                    .get("failed_prerequisite")
-                    .and_then(serde_json::Value::as_str)
+                failed_prerequisite = failed_prerequisite
+                    .as_deref()
+                    .or_else(|| result_metadata
+                        .get("failed_prerequisite")
+                        .and_then(serde_json::Value::as_str))
                     .unwrap_or("none"),
                 failure_classification,
                 "speculative build discarded"

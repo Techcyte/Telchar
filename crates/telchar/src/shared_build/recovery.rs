@@ -507,12 +507,6 @@ pub fn reconcile_shared_builds(
                 .map_err(|_| {
                     io::Error::other("shared build dependency failure could not be recorded")
                 })?;
-                tracing::info!(
-                    event = "shared_build.provisional.discarded",
-                    derivation_path = build.derivation_path,
-                    failed_prerequisite,
-                    "provisional build discarded after prerequisite failure"
-                );
                 outcome.failed += 1;
                 continue;
             }
