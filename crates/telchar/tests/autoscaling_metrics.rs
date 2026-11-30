@@ -17,7 +17,7 @@ use telchar_test_support::postgres::PostgresFixture;
 #[path = "support/build_request.rs"]
 mod build_request;
 
-type Points = BTreeMap<(String, String, String), u64>;
+type Points = BTreeMap<(String, String, String, String), u64>;
 
 #[derive(Clone, Default)]
 struct Exporter(Arc<Mutex<Points>>);
@@ -40,6 +40,7 @@ impl PushMetricExporter for Exporter {
                             metric.name().into(),
                             attribute("system"),
                             attribute("features"),
+                            attribute("capacity_class"),
                         ),
                         point.value(),
                     );
@@ -75,7 +76,7 @@ fn autoscaling_exports_exact_labels_zeroes_and_replaces_retired_inventory() {
     opentelemetry::global::set_meter_provider(provider.clone());
     let root = tempfile::tempdir().unwrap();
     let config_path = root.path().join("telchar.toml");
-    std::fs::write(&config_path, "[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 3\nsupported_features = ['kvm', 'big-parallel']\n").unwrap();
+    std::fs::write(&config_path, "route_trivial_local = false\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 3\nsupported_features = ['kvm', 'big-parallel']\n").unwrap();
     let config = ServiceConfig::load_with_environment(&config_path, |_| None).unwrap();
     let backends = ReloadableBackends::new(ConfiguredBackends::new(&config, None).unwrap());
     let refresh = || {
@@ -86,7 +87,12 @@ fn autoscaling_exports_exact_labels_zeroes_and_replaces_retired_inventory() {
     };
     let get = |points: &Points, metric: &str, system: &str, features: &str| {
         *points
-            .get(&(metric.into(), system.into(), features.into()))
+            .get(&(
+                metric.into(),
+                system.into(),
+                features.into(),
+                "ordinary".into(),
+            ))
             .unwrap_or_else(|| panic!("missing {metric} {system} {features}: {points:?}"))
     };
     let points = refresh();
@@ -193,7 +199,8 @@ fn autoscaling_exports_exact_labels_zeroes_and_replaces_retired_inventory() {
     assert!(!points.contains_key(&(
         "telchar_sched_running".into(),
         "system-0".into(),
-        "feature-0".into()
+        "feature-0".into(),
+        "ordinary".into()
     )));
 
     // A new inventory replaces offers; SSH readiness gates free slots, not slots.
@@ -206,7 +213,7 @@ fn autoscaling_exports_exact_labels_zeroes_and_replaces_retired_inventory() {
     std::fs::write(&identity, "fixture").unwrap();
     std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(&known_hosts, "fixture.invalid ssh-ed25519 AAAA\n").unwrap();
-    std::fs::write(&config_path, format!("[[backends.ssh]]\nsystem = 'aarch64-linux'\nmaximum_concurrent_builds = 2\nidentity_file = '{}'\nknown_hosts_file = '{}'\nssh_program = '{}'\n[backends.ssh.pool]\nsource = 'static'\n[backends.ssh.pool.arm]\naddress = 'fixture.invalid'\n", identity.display(), known_hosts.display(), ssh.display())).unwrap();
+    std::fs::write(&config_path, format!("route_trivial_local = false\n[[backends.ssh]]\nsystem = 'aarch64-linux'\nmaximum_concurrent_builds = 2\nidentity_file = '{}'\nknown_hosts_file = '{}'\nssh_program = '{}'\n[backends.ssh.pool]\nsource = 'static'\n[backends.ssh.pool.arm]\naddress = 'fixture.invalid'\n", identity.display(), known_hosts.display(), ssh.display())).unwrap();
     let config = ServiceConfig::load_with_environment(&config_path, |_| None).unwrap();
     let health = StaticSshHealth::from_states(
         config.static_ssh_backends(),
@@ -229,7 +236,8 @@ fn autoscaling_exports_exact_labels_zeroes_and_replaces_retired_inventory() {
     assert!(!points.contains_key(&(
         "telchar_backend_slots".into(),
         "x86_64-linux".into(),
-        "big-parallel,kvm".into()
+        "big-parallel,kvm".into(),
+        "ordinary".into()
     )));
     let health = StaticSshHealth::from_states(
         config.static_ssh_backends(),
@@ -255,5 +263,94 @@ fn autoscaling_exports_exact_labels_zeroes_and_replaces_retired_inventory() {
         get(&points, "telchar_backends_healthy", "aarch64-linux", ""),
         0
     );
+    // A compatible trivial request pins locally; incompatible/disabled requests
+    // use ordinary capacity, which strict-only policy may exclude entirely.
+    for (name, preferred, features) in [
+        ("ordinary", false, vec![]),
+        ("trivial", true, vec![]),
+        ("incompatible", true, vec!["kvm"]),
+    ] {
+        let mut value = serde_json::to_value(build_request::admitted_request()).unwrap();
+        let path = format!("/nix/store/00000000000000000000000000000000-{name}.drv");
+        value["derivation_path"] = serde_json::json!(path.as_bytes());
+        value["required_system_features"] = serde_json::json!(features);
+        value["environment"] = serde_json::json!([
+            [
+                b"out".as_slice(),
+                b"/nix/store/11111111111111111111111111111111-static-ssh-output".as_slice()
+            ],
+            [
+                b"preferLocalBuild".as_slice(),
+                if preferred {
+                    b"1".as_slice()
+                } else {
+                    b"0".as_slice()
+                }
+            ],
+        ]);
+        let request = serde_json::from_value::<telchar::build::BuildRequest>(value).unwrap();
+        telchar::persistence::claim_shared_build_with_request(
+            fixture.url(),
+            &path,
+            &request.shared_build_digest(),
+            "local",
+            BackendKind::Local,
+            BackendKind::Local.capabilities(),
+            None,
+            &["/nix/store/11111111111111111111111111111111-static-ssh-output"],
+            &request,
+        )
+        .unwrap();
+        telchar::persistence::enqueue_shared_build(fixture.url(), &path, "quota", 256).unwrap();
+    }
+    for (enabled, strict) in [(true, false), (true, true), (false, false)] {
+        std::fs::write(&config_path, format!("route_trivial_local = {enabled}\nlocal_trivial_backend = 'local'\nlocal_trivial_slots = 2\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 3\ntrivial_only = {strict}\n")).unwrap();
+        let config = ServiceConfig::load_with_environment(&config_path, |_| None).unwrap();
+        backends.replace(ConfiguredBackends::new(&config, None).unwrap());
+        let started = std::time::Instant::now();
+        let points = refresh();
+        eprintln!(
+            "autoscaling collection with 133 active leaders: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            get(&points, "telchar_sched_queued", "x86_64-linux", ""),
+            if enabled { 1 } else { 2 }
+        );
+        assert_eq!(
+            get(&points, "telchar_sched_unplaceable", "x86_64-linux", ""),
+            u64::from(strict)
+        );
+        assert_eq!(
+            get(&points, "telchar_sched_unplaceable", "x86_64-linux", "kvm"),
+            1
+        );
+        let class = |metric: &str| {
+            points
+                .get(&(
+                    metric.into(),
+                    "x86_64-linux".into(),
+                    "".into(),
+                    "trivial".into(),
+                ))
+                .copied()
+        };
+        if enabled {
+            assert_eq!(class("telchar_backend_slots"), Some(2));
+            assert_eq!(class("telchar_backend_free_slots"), Some(2));
+            assert_eq!(class("telchar_sched_queued"), Some(1));
+            assert_eq!(class("telchar_sched_unplaceable"), Some(0));
+            assert_eq!(
+                get(&points, "telchar_backend_slots", "x86_64-linux", ""),
+                if strict { 0 } else { 3 }
+            );
+        } else {
+            assert_eq!(
+                class("telchar_backend_slots"),
+                None,
+                "retired trivial series disappear"
+            );
+        }
+    }
     provider.shutdown().unwrap();
 }

@@ -424,6 +424,21 @@ impl OutputAuthority {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrivialBuildReason {
+    PreferLocalBuild,
+    Builtin,
+}
+
+impl TrivialBuildReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreferLocalBuild => "preferLocalBuild",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BuildRequest {
     derivation_path: Vec<u8>,
@@ -890,6 +905,24 @@ impl BuildRequest {
         &self.system
     }
 
+    /// Classification uses only the admitted specification, never client routing policy.
+    /// Builtins take precedence if both signals are present, so each dispatch counts once.
+    pub fn trivial_reason(&self) -> Option<TrivialBuildReason> {
+        if self.builder.starts_with(b"builtin:") {
+            return Some(TrivialBuildReason::Builtin);
+        }
+        let preferred = environment_value(&self.environment, b"preferLocalBuild") == Some(b"1")
+            || environment_value(&self.environment, b"__json")
+                .and_then(|value| serde_json::from_slice::<serde_json::Value>(value).ok())
+                .is_some_and(|attrs| {
+                    attrs
+                        .get("preferLocalBuild")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                });
+        preferred.then_some(TrivialBuildReason::PreferLocalBuild)
+    }
+
     pub fn required_system_features(&self) -> &[String] {
         &self.required_system_features
     }
@@ -994,12 +1027,30 @@ impl fmt::Debug for BuildRequest {
 }
 
 fn required_system_features(environment: &[(Vec<u8>, Vec<u8>)]) -> io::Result<Vec<String>> {
-    let Some(value) = environment_value(environment, b"requiredSystemFeatures") else {
-        return Ok(Vec::new());
+    // Nix serializes __structuredAttrs derivations under the __json env key.
+    // Apply the same feature bounds to both encodings before backend eligibility.
+    let structured = environment_value(environment, b"__json")
+        .and_then(|value| serde_json::from_slice::<serde_json::Value>(value).ok());
+    let values: Vec<&str> = if let Some(attrs) = structured.as_ref() {
+        match attrs.get("requiredSystemFeatures") {
+            Some(value) => value
+                .as_array()
+                .ok_or_else(unsupported_request)?
+                .iter()
+                .map(|value| value.as_str().ok_or_else(unsupported_request))
+                .collect::<io::Result<_>>()?,
+            None => Vec::new(),
+        }
+    } else if let Some(value) = environment_value(environment, b"requiredSystemFeatures") {
+        std::str::from_utf8(value)
+            .map_err(|_| unsupported_request())?
+            .split_ascii_whitespace()
+            .collect()
+    } else {
+        Vec::new()
     };
-    let value = std::str::from_utf8(value).map_err(|_| unsupported_request())?;
     let mut features = BTreeSet::new();
-    for feature in value.split_ascii_whitespace() {
+    for feature in values {
         if features.len() >= MAXIMUM_REQUIRED_SYSTEM_FEATURES
             || feature.is_empty()
             || feature.len() > MAXIMUM_REQUIRED_SYSTEM_FEATURE_BYTES

@@ -98,6 +98,7 @@ let
         };
       };
       environment.etc."telchar/telchar.toml".text = ''
+        route_trivial_local = false
         [backends.local]
         name = "local"
         system = "${pkgs.stdenv.hostPlatform.system}"

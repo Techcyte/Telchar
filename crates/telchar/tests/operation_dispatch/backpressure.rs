@@ -58,7 +58,7 @@ fn unread_build_completion(real_store: bool, attach_follower: bool, completion_a
     let archive_config = root.path().join("service.toml");
     if real_store {
         fs::create_dir(&archive_directory).unwrap();
-        fs::write(&archive_config, format!("[log_retention]\nretention_days = 7\ndirectory = '{}'\nmaximum_bytes = 1048576\nmaximum_queue_bytes = 1048576\nmaximum_captures = 1\nmaximum_spool_bytes = 4194304\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n", archive_directory.display())).unwrap();
+        fs::write(&archive_config, format!("route_trivial_local = false\n[log_retention]\nretention_days = 7\ndirectory = '{}'\nmaximum_bytes = 1048576\nmaximum_queue_bytes = 1048576\nmaximum_captures = 1\nmaximum_spool_bytes = 4194304\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n", archive_directory.display())).unwrap();
     }
     let mut fixture = if real_store {
         FrontendFixture::spawn_multi_with_store(

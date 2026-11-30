@@ -81,8 +81,8 @@ Truncation counters show slow readers without client/build labels. Concurrent di
 
 | Instrument | Kind | Unit | Meaning |
 | --- | --- | --- | --- |
-| `telchar.backend.permits.active` | gauge | `{permit}` | Active execution permits per configured backend. |
-| `telchar.backend.permits.limit` | gauge | `{permit}` | Configured permit limit per backend. |
+| `telchar.backend.permits.active` | gauge | `{permit}` | Active execution permits per configured backend and capacity class. |
+| `telchar.backend.permits.limit` | gauge | `{permit}` | Configured permit limit per backend and capacity class. |
 | `telchar.backend.permits.waiting` | gauge | `{request}` | Admitted executions currently waiting for a permit on each configured backend. |
 | `telchar.backend.permit.wait.duration` | histogram | `s` | Time waiting for backend capacity. |
 | `telchar.backend.selections` | counter | `{selection}` | Backend selections and selection failures. |
@@ -93,7 +93,7 @@ Truncation counters show slow readers without client/build labels. Concurrent di
 | `telchar.static_ssh.health.checks` | counter | `{check}` | SSH and Nix readiness checks by ready or unavailable outcome. |
 | `telchar.static_ssh.health.check.duration` | histogram | `s` | Complete readiness-check duration by outcome. |
 
-Attributes are operator-bounded `backend.name`, `backend.kind`, and bounded `outcome`/`failure_class`. Use permit utilization/wait for capacity pressure. Same-request completion counts precede producer-byte locality within a configured priority tier, but only compatible available capacity is preferred; a busy preferred backend permits spreading. Request history is process-local, not a metric label or durable affinity promise. `failure_class=no_compatible_backend` means missing compatible capacity, not saturation; `backend_unavailable` means configured compatible SSH capacity is not ready. SSH health gauges have no host labels.
+Attributes are operator-bounded `backend.name`, `backend.kind`, and bounded `outcome`/`failure_class`. Permit active/limit/waiting gauges and permit-wait histograms also carry `capacity_class=ordinary|trivial`; use each class separately or sum both for total local occupancy. Dedicated trivial capacity does not overwrite ordinary limits. Use permit utilization/wait for capacity pressure. Same-request completion counts precede producer-byte locality within a configured priority tier, but only compatible available capacity is preferred; a busy preferred backend permits spreading. Request history is process-local, not a metric label or durable affinity promise. `failure_class=no_compatible_backend` means missing compatible capacity, not saturation; `backend_unavailable` means configured compatible SSH capacity is not ready. SSH health gauges have no host labels.
 
 ### Worker input sources
 
@@ -319,7 +319,7 @@ do not establish cross-host ordering.
 ## Autoscaling signals
 
 The daemon exports six OTLP gauges with **exact** `system` and `features`
-attributes. Features are sorted, comma-joined (`big-parallel,kvm`); no features
+attributes plus bounded `capacity_class=ordinary|trivial`. Features are sorted, comma-joined (`big-parallel,kvm`); no features
 is the empty string. Labels come only from configured backends and admitted
 shared builds. There is no additional application cardinality cap or `other`
 aggregation; existing OpenTelemetry SDK defaults remain unchanged. Operators
@@ -334,6 +334,14 @@ may drop or coalesce series downstream to control monitoring cost.
 | `telchar_backend_free_slots` | Unoccupied slots on healthy, schedulable backends, by offers. |
 | `telchar_backends_healthy` | Healthy, schedulable backend count, by offers, not slot count. |
 
+Capacity classes are independent permit pools, not duplicate capacity: `trivial`
+contains dedicated local slots; `ordinary` excludes a `trivial_only` local target.
+A compatible trivial request uses the trivial class even when those slots are
+busy. Disabled routing or incompatible local requirements fall back to ordinary
+classification. Unplaceable demand is tested only against that class, so a
+strict-only local target cannot make ordinary work placeable. Healthy backend
+counts are per class; summing them counts pools, not distinct machines.
+
 Demand counts shared executions once, never equivalent followers or graph roots
 again. A claimed build not yet enqueued is not queued. Running includes permit
 wait, input transfer and Nomad placement, not just time executing Nix. These are
@@ -346,7 +354,11 @@ unplaceable.
 
 The startup snapshot follows recovery, before admission opens. Maintenance
 refreshes it on the existing 60-second maintenance interval in release builds,
-using one PostgreSQL grouped demand query and the current inventory/permit snapshot.
+using one streaming PostgreSQL query over active leaders and the current inventory/permit snapshot.
+Each persisted admitted specification is decoded and discarded after classification;
+collection cost therefore grows with active leader count and specification size.
+No NARs, followers, or logs are read. Missing or corrupt active specifications
+fail the refresh rather than inventing placement authority.
 Debug builds default to the same interval; tests may override it with
 `TELCHAR_TEST_MAINTENANCE_INTERVAL_MS`. Maintenance work and collector export add
 latency, so 60 seconds is not a maximum observation delay.
@@ -373,3 +385,16 @@ The required/offered label design and queued-minus-unplaceable signal are adapte
 from Mic92's MIT-licensed [nix-grpc-store, Autoscale builders](https://github.com/Mic92/nix-grpc-store/blob/master/docs/farm.md).
 Unlike that reference, Telchar labels **running demand by requirements** and tests
 placeability against configured backends, not connected builders.
+
+## Trivial-local dispatch
+
+| Instrument | Kind | Unit | Meaning |
+| --- | --- | --- | --- |
+| `telchar.build.trivial_local.dispatches` | counter | `{build}` | Trivial shared executions dispatched through the dedicated local pool. |
+| `telchar.build.trivial_local.duration` | histogram | `s` | Wall time of dispatched local backend execution, including failed executions; excludes queue/permit wait and gateway output validation. |
+
+Both instruments carry only bounded `reason=preferLocalBuild|builtin`. Builtin
+wins if both signals are present, so one dispatch increments once. Followers,
+reused results, gateway substitutions, disabled routing and incompatible fallbacks
+do not increment these instruments. No derivation paths or requester identities
+are labels.

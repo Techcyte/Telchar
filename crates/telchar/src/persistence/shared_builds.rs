@@ -94,6 +94,7 @@ pub struct SharedBuildQueueEntry {
 /// Shared executions grouped by admitted derivation requirements, not followers.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SharedBuildDemand {
+    pub trivial: bool,
     pub system: String,
     pub features: Vec<String>,
     pub queued: u64,
@@ -779,7 +780,8 @@ pub fn read_shared_build_operational_counts(
     })
 }
 
-/// Reads a coherent demand snapshot without loading NARs, request bodies, or followers.
+/// Streams active leader specifications into requirement/classification counts.
+/// Specifications are discarded per row; no NARs, logs, or followers are loaded.
 pub fn read_shared_build_demand(
     database: &(impl DatabaseSource + ?Sized),
 ) -> Result<Vec<SharedBuildDemand>, SharedBuildError> {
@@ -790,42 +792,54 @@ pub fn read_shared_build_demand(
     }
     let mut client =
         connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
+    let mut counts = std::collections::BTreeMap::<(String, Vec<String>, bool), (u64, u64)>::new();
+    let mut invalid = false;
     client
-        .query(
-            "SELECT build_request->>'system', (build_request->'required_system_features')::text,
-                count(*) FILTER (WHERE state = 'claimed'),
-                count(*) FILTER (WHERE state = 'running')
-         FROM shared_builds
-         WHERE build_request IS NOT NULL
-           AND ((state = 'claimed' AND queue_position IS NOT NULL) OR state = 'running')
-         GROUP BY build_request->>'system', build_request->'required_system_features'
-         ORDER BY 1, 2",
+        .query_each(
+            "SELECT build_request::text, state = 'running' FROM shared_builds
+         WHERE (state = 'claimed' AND queue_position IS NOT NULL) OR state = 'running'",
             &[],
+            |row| {
+                let decode = || -> Option<(crate::build::BuildRequest, bool)> {
+                    let specification: String = row.try_get(0).ok()?;
+                    let request: crate::build::BuildRequest =
+                        serde_json::from_str(&specification).ok()?;
+                    request.validate_for_execution().ok()?;
+                    Some((request, row.try_get(1).ok()?))
+                };
+                let Some((request, running)) = decode() else {
+                    invalid = true;
+                    return;
+                };
+                let key = (
+                    request.system().to_owned(),
+                    request.required_system_features().to_vec(),
+                    request.trivial_reason().is_some(),
+                );
+                let count = counts.entry(key).or_default();
+                if running {
+                    count.1 += 1;
+                } else {
+                    count.0 += 1;
+                }
+            },
         )
-        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
+    if invalid {
+        return Err(SharedBuildError(SharedBuildFailure::Query));
+    }
+    Ok(counts
         .into_iter()
-        .map(|row| {
-            let decode = || -> Result<SharedBuildDemand, SharedBuildFailure> {
-                let features: String = row.try_get(1).map_err(|_| SharedBuildFailure::Query)?;
-                Ok(SharedBuildDemand {
-                    system: row.try_get(0).map_err(|_| SharedBuildFailure::Query)?,
-                    features: serde_json::from_str(&features)
-                        .map_err(|_| SharedBuildFailure::Query)?,
-                    queued: u64::try_from(
-                        row.try_get::<_, i64>(2)
-                            .map_err(|_| SharedBuildFailure::Query)?,
-                    )
-                    .map_err(|_| SharedBuildFailure::Query)?,
-                    running: u64::try_from(
-                        row.try_get::<_, i64>(3)
-                            .map_err(|_| SharedBuildFailure::Query)?,
-                    )
-                    .map_err(|_| SharedBuildFailure::Query)?,
-                })
-            };
-            decode().map_err(SharedBuildError)
-        })
-        .collect()
+        .map(
+            |((system, features, trivial), (queued, running))| SharedBuildDemand {
+                system,
+                features,
+                trivial,
+                queued,
+                running,
+            },
+        )
+        .collect())
 }
 
 pub fn read_active_shared_builds(

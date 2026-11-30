@@ -126,6 +126,9 @@ pub struct LogRetention {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceConfig {
+    route_trivial_local: bool,
+    local_trivial_backend: Option<String>,
+    local_trivial_slots: usize,
     running_disconnect_policy: RunningDisconnectPolicy,
     direct_store_keep_going: bool,
     direct_store_continue_after_failure: bool,
@@ -291,6 +294,18 @@ impl ServiceConfig {
         self.backend_permit_wait
     }
 
+    pub fn route_trivial_local(&self) -> bool {
+        self.route_trivial_local
+    }
+
+    pub fn local_trivial_backend(&self) -> Option<&str> {
+        self.local_trivial_backend.as_deref()
+    }
+
+    pub fn local_trivial_slots(&self) -> usize {
+        self.local_trivial_slots
+    }
+
     pub fn local_backend(&self) -> Option<&LocalBackendConfig> {
         self.local_backend.as_ref()
     }
@@ -322,7 +337,10 @@ impl ServiceConfig {
         &self,
         replacement: &Self,
     ) -> io::Result<StaticSshReloadChanges> {
-        if self.direct_store_keep_going != replacement.direct_store_keep_going
+        if self.route_trivial_local != replacement.route_trivial_local
+            || self.local_trivial_backend != replacement.local_trivial_backend
+            || self.local_trivial_slots != replacement.local_trivial_slots
+            || self.direct_store_keep_going != replacement.direct_store_keep_going
             || self.direct_store_continue_after_failure
                 != replacement.direct_store_continue_after_failure
             || self.direct_store_max_concurrent_nodes
@@ -723,6 +741,27 @@ impl ServiceConfig {
             return Err(invalid("backend permit wait is invalid"));
         }
         let local_backend = backends.local.map(validate_local_backend).transpose()?;
+        let route_trivial_local = raw.route_trivial_local.unwrap_or(true);
+        if !route_trivial_local
+            && local_backend
+                .as_ref()
+                .is_some_and(|local| local.trivial_only())
+        {
+            return Err(invalid("trivial_only requires route_trivial_local"));
+        }
+        let local_trivial_backend = raw.local_trivial_backend;
+        let local_trivial_slots = raw.local_trivial_slots.unwrap_or(4);
+        validate_backend_capacity(local_trivial_slots)?;
+        if route_trivial_local
+            && !local_backend.as_ref().is_some_and(|local| {
+                local_trivial_backend.as_deref() == Some(local.target().name())
+            })
+        {
+            return Err(invalid(
+                "local_trivial_backend must name the configured local backend when route_trivial_local is enabled",
+            ));
+        }
+
         let (static_ssh_backends, static_ssh_consul, static_ssh_ec2) =
             validate_ssh_backends(backends.ssh)?;
         let nomad_callback = match (backends.nomad.is_empty(), backends.nomad_callback) {
@@ -768,6 +807,9 @@ impl ServiceConfig {
             default_scheduling_limits,
             subject_scheduling_limits,
             backend_permit_wait: Duration::from_secs(backend_permit_wait_seconds),
+            route_trivial_local,
+            local_trivial_backend,
+            local_trivial_slots,
             local_backend,
             static_ssh_backends,
             static_ssh_consul,

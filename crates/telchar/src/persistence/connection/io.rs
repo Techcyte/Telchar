@@ -256,6 +256,33 @@ impl DatabaseClient {
         })
     }
 
+    /// Visits rows without retaining the result set, under the connection deadline.
+    pub fn query_each<T>(
+        &mut self,
+        statement: &T,
+        parameters: &[&(dyn ToSql + Sync)],
+        mut visit: impl FnMut(Row),
+    ) -> Result<(), DatabaseError>
+    where
+        T: ?Sized + ToStatement,
+    {
+        use tokio_stream::StreamExt;
+        super::super::telemetry::run("query", || {
+            self.driver.run("query", async {
+                let rows = self
+                    .client
+                    .query_raw(statement, parameters.iter().copied())
+                    .await?;
+                tokio::pin!(rows);
+                while let Some(row) = rows.next().await {
+                    visit(row?);
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        })
+    }
+
     pub fn query_one<T>(
         &mut self,
         statement: &T,

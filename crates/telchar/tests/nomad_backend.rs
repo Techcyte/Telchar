@@ -109,7 +109,8 @@ fn load_service_config(
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad-test]
 system = "x86_64-linux"

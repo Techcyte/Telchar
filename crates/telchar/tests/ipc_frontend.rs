@@ -106,6 +106,7 @@ impl Fixture {
     fn spawn_frontend(&self) -> Child {
         Command::new(env!("CARGO_BIN_EXE_telchar"))
             .arg("serve-stdio")
+            .env("TELCHAR_CONFIG", self.socket.with_extension("toml"))
             .env("TELCHAR_IPC_SOCKET", &self.socket)
             .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
             .stdin(Stdio::piped())
@@ -289,7 +290,7 @@ fn daemon_command_without_database(socket: &Path, envelope_timeout_ms: u64, once
     let config = socket.with_extension("toml");
     fs::write(
         &config,
-        "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
+        "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
     )
     .expect("daemon configuration writes");
     let mut command = Command::new(env!("CARGO_BIN_EXE_telchar"));
@@ -331,7 +332,7 @@ fn daemon_command_with_uid(
     let config = socket.with_extension("toml");
     fs::write(
         &config,
-        "[database]\nownership_renewal_seconds = 1\nownership_lease_seconds = 3\n\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
+        "route_trivial_local = false\n[database]\nownership_renewal_seconds = 1\nownership_lease_seconds = 3\n\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
     )
     .expect("daemon configuration writes");
     let mut command = Command::new(env!("CARGO_BIN_EXE_telchar"));
@@ -378,4 +379,10 @@ fn read_string(input: &mut impl Read) -> Vec<u8> {
     input.read_exact(&mut bytes).expect("string reads");
     bytes.truncate(length);
     bytes
+}
+
+fn frontend_config(socket: &Path) -> PathBuf {
+    let path = socket.with_extension("frontend.toml");
+    fs::write(&path, "route_trivial_local = false\n").unwrap();
+    path
 }

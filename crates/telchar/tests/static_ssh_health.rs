@@ -148,7 +148,7 @@ fn fixture(name: &str, script: &str) -> Fixture {
     fs::write(
         &config_path,
         format!(
-            "[[backends.ssh]]\nready_check_interval_seconds = 300\nunavailable_check_interval_seconds = 1\ncheck_timeout_seconds = 1\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.{name}]\naddress = \"builder\"\n",
+            "route_trivial_local = false\n[[backends.ssh]]\nready_check_interval_seconds = 300\nunavailable_check_interval_seconds = 1\ncheck_timeout_seconds = 1\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.{name}]\naddress = \"builder\"\n",
             identity.display(),
             known_hosts.display(),
             ssh.display()

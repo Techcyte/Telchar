@@ -40,7 +40,7 @@ fn attachment_completion(wait: bool) {
         fs::write(&release_publication, b"release").unwrap();
     }
     let config = root.join("config.toml");
-    fs::write(&config, format!("[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\ntimeout_seconds = 10\nmaximum_input_bytes = 1024\nwait = {wait}\nwait_timeout_seconds = 10\n", publisher.display())).unwrap();
+    fs::write(&config, format!("route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\ntimeout_seconds = 10\nmaximum_input_bytes = 1024\nwait = {wait}\nwait_timeout_seconds = 10\n", publisher.display())).unwrap();
     fs::write(
         &helper,
         format!(
@@ -108,6 +108,7 @@ fn attachment_completion(wait: bool) {
 
     let mut reused = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", fixture.root.join("telchar.toml"))
         .env("TELCHAR_IPC_SOCKET", fixture.root.join("daemon.sock"))
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
         .stdin(Stdio::piped())
@@ -353,7 +354,7 @@ fn publication_failure_warns_or_fails_and_timeout_is_bounded() {
         for path in [&helper, &publisher] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        fs::write(&config, format!("[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\nwait = {wait}\nwait_timeout_seconds = 1\non_failure = \"{policy}\"\ntimeout_seconds = 10\n", publisher.display())).unwrap();
+        fs::write(&config, format!("route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\nwait = {wait}\nwait_timeout_seconds = 1\non_failure = \"{policy}\"\ntimeout_seconds = 10\n", publisher.display())).unwrap();
         let mut fixture = FrontendFixture::spawn_with_store(
             None,
             "unix:///fixed-gateway.sock",

@@ -158,6 +158,7 @@ fn independent_daemon_requests_resubmit_after_failed_nomad_cleanup() {
                 "PATH",
                 format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
             )
+            .env("TELCHAR_CONFIG", root.join("client.toml"))
             .env("TELCHAR_STDIO_BIN", env!("CARGO_BIN_EXE_telchar"))
             .env("TELCHAR_IPC_SOCKET", &socket)
             .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
@@ -757,8 +758,10 @@ fn retry_after_status(status_code: u16, expected_ordinal: i32, database_failure:
     fs::write(
         &config_path,
         format!(
-            "[backends]\npermit_wait_seconds = 1\n{}",
-            fs::read_to_string(&config_path).unwrap()
+            "route_trivial_local = false\n[backends]\npermit_wait_seconds = 1\n{}",
+            fs::read_to_string(&config_path)
+                .unwrap()
+                .replace("route_trivial_local = false\n", "")
         ),
     )
     .unwrap();

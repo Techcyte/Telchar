@@ -26,7 +26,7 @@ fn stored_build_limits_are_validated_and_require_restart() {
     let root = fixture_root("stored-build-nodes");
     let path = root.join("telchar.toml");
     environment.set("TELCHAR_CONFIG", &path);
-    fs::write(&path, "").unwrap();
+    fs::write(&path, "route_trivial_local = false\n").unwrap();
     let default = load(&environment).unwrap();
     assert_eq!(
         default.stored_build_limits(),
@@ -37,7 +37,11 @@ fn stored_build_limits_are_validated_and_require_restart() {
         ("maximum_stored_build_depth", 64),
         ("maximum_stored_build_bytes", 134217728),
     ] {
-        fs::write(&path, format!("{field} = {value}\n")).unwrap();
+        fs::write(
+            &path,
+            format!("route_trivial_local = false\n{field} = {value}\n"),
+        )
+        .unwrap();
         let configured = load(&environment).unwrap();
         assert!(default.validate_static_ssh_reload(&configured).is_err());
         let actual = match field {
@@ -46,12 +50,16 @@ fn stored_build_limits_are_validated_and_require_restart() {
             _ => configured.stored_build_limits().maximum_bytes(),
         };
         assert_eq!(actual, value);
-        fs::write(&path, format!("{field} = 0\n")).unwrap();
+        fs::write(&path, format!("route_trivial_local = false\n{field} = 0\n")).unwrap();
         assert!(load(&environment).is_err());
     }
     assert_eq!(default.stored_build_limits().maximum_depth(), 128);
     for depth in [129, 4096, 1_000_000] {
-        fs::write(&path, format!("maximum_stored_build_depth = {depth}\n")).unwrap();
+        fs::write(
+            &path,
+            format!("route_trivial_local = false\nmaximum_stored_build_depth = {depth}\n"),
+        )
+        .unwrap();
         assert_eq!(
             load(&environment)
                 .unwrap()
@@ -69,17 +77,21 @@ fn direct_store_node_limit_is_positive_and_requires_restart() {
     let root = fixture_root("direct-store-node-limit");
     let path = root.join("telchar.toml");
     environment.set("TELCHAR_CONFIG", &path);
-    fs::write(&path, "").unwrap();
+    fs::write(&path, "route_trivial_local = false\n").unwrap();
     let defaults = load(&environment).unwrap();
     assert_eq!(defaults.direct_store_max_concurrent_nodes(), 8);
-    fs::write(&path, "direct_store_max_concurrent_nodes = 3\n").unwrap();
+    fs::write(
+        &path,
+        "route_trivial_local = false\ndirect_store_max_concurrent_nodes = 3\n",
+    )
+    .unwrap();
     let configured = load(&environment).unwrap();
     assert_eq!(configured.direct_store_max_concurrent_nodes(), 3);
     assert!(defaults.validate_static_ssh_reload(&configured).is_err());
     for value in ["0", "-1", "true"] {
         fs::write(
             &path,
-            format!("direct_store_max_concurrent_nodes = {value}\n"),
+            format!("route_trivial_local = false\ndirect_store_max_concurrent_nodes = {value}\n"),
         )
         .unwrap();
         assert!(load(&environment).is_err());
@@ -93,13 +105,13 @@ fn direct_store_failure_policy_defaults_and_requires_restart() {
     let root = fixture_root("direct-store-policy");
     let path = root.join("telchar.toml");
     environment.set("TELCHAR_CONFIG", &path);
-    fs::write(&path, "").unwrap();
+    fs::write(&path, "route_trivial_local = false\n").unwrap();
     let defaults = load(&environment).unwrap();
     assert!(!defaults.direct_store_keep_going());
     assert!(defaults.direct_store_continue_after_failure());
     for contents in [
-        "direct_store_keep_going = true\n",
-        "direct_store_continue_after_failure = false\n",
+        "route_trivial_local = false\ndirect_store_keep_going = true\n",
+        "route_trivial_local = false\ndirect_store_continue_after_failure = false\n",
     ] {
         fs::write(&path, contents).unwrap();
         let configured = load(&environment).unwrap();
@@ -112,7 +124,11 @@ fn direct_store_failure_policy_defaults_and_requires_restart() {
             (false, true)
         );
     }
-    fs::write(&path, "direct_store_keep_going = 1\n").unwrap();
+    fs::write(
+        &path,
+        "route_trivial_local = false\ndirect_store_keep_going = 1\n",
+    )
+    .unwrap();
     assert!(load(&environment).is_err());
     fs::remove_dir_all(root).unwrap();
 }
@@ -123,13 +139,25 @@ fn upload_audit_is_optional_and_strict() {
     let root = fixture_root("upload-audit");
     let config = root.join("telchar.toml");
     environment.set("TELCHAR_CONFIG", &config);
-    fs::write(&config, "").unwrap();
+    fs::write(&config, "route_trivial_local = false\n").unwrap();
     let default = load(&environment);
-    fs::write(&config, "[audit]\nenabled = true\n").unwrap();
+    fs::write(
+        &config,
+        "route_trivial_local = false\n[audit]\nenabled = true\n",
+    )
+    .unwrap();
     let enabled = load(&environment);
-    fs::write(&config, "[audit]\nenabled = false\n").unwrap();
+    fs::write(
+        &config,
+        "route_trivial_local = false\n[audit]\nenabled = false\n",
+    )
+    .unwrap();
     let disabled = load(&environment);
-    fs::write(&config, "[audit]\nenabled = true\nunknown = true\n").unwrap();
+    fs::write(
+        &config,
+        "route_trivial_local = false\n[audit]\nenabled = true\nunknown = true\n",
+    )
+    .unwrap();
     let invalid = load(&environment);
     fs::remove_dir_all(root).unwrap();
     assert!(default.is_ok(), "default config: {default:?}");
@@ -154,7 +182,7 @@ fn rejects_database_url_file_with_unsafe_permissions() {
     fs::write(
         &config_path,
         format!(
-            "[database]\nurl_file = \"{}\"\n",
+            "route_trivial_local = false\n[database]\nurl_file = \"{}\"\n",
             database_url_file.display()
         ),
     )
@@ -177,7 +205,14 @@ fn database_credentials_follow_symlinks_and_validate_rotated_targets() {
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let config = root.join("telchar.toml");
-    fs::write(&config, format!("[database]\nurl_file = {:?}\n", link)).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "route_trivial_local = false\n[database]\nurl_file = {:?}\n",
+            link
+        ),
+    )
+    .unwrap();
     environment.set("TELCHAR_CONFIG", &config);
     let result = load(&environment);
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
@@ -209,7 +244,8 @@ fn loads_strict_toml_and_identity_mappings() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 running_disconnect_policy = "cancel-running"
 output_retention_seconds = 7200
 maximum_retained_input_bytes = 1048576
@@ -310,7 +346,8 @@ fn backend_names_are_unique_across_backend_kinds() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [backends.local]
 name = "builder"
 system = "x86_64-linux"
@@ -408,17 +445,13 @@ fn explicit_config_is_required_and_unknown_fields_fail_closed() {
 }
 
 #[test]
-fn absent_default_file_uses_policy_defaults_without_routing_targets() {
+fn absent_default_file_requires_explicit_trivial_local_policy() {
     let environment = Environment::default();
-
-    let config = load(&environment).expect("absent default uses policy defaults");
-    assert_eq!(config.backend_targets().count(), 0);
-    assert_eq!(config.output_retention().seconds(), 3600);
-    assert_eq!(config.maximum_ipc_sessions(), 256);
-    assert!(config.nomad_callback().is_none());
+    let error =
+        load(&environment).expect_err("default-on routing requires a configured local identity");
     assert_eq!(
-        config.scheduling_limits("unknown-subject"),
-        telchar::service::config::SchedulingLimits::new(65_536, 65_536).expect("limits are valid")
+        error.to_string(),
+        "local_trivial_backend must name the configured local backend when route_trivial_local is enabled"
     );
 }
 
@@ -429,10 +462,10 @@ fn invalid_scheduling_limits_fail_closed() {
     let config_path = root.join("telchar.toml");
 
     for scheduling in [
-        "[scheduling.default]\nmaximum_queued_builds = 0\nmaximum_active_builds = 1\n",
-        "[scheduling.default]\nmaximum_queued_builds = 1\nmaximum_active_builds = 0\n",
-        "[scheduling.subjects.alice]\nmaximum_queued_builds = 65537\nmaximum_active_builds = 1\n",
-        "[scheduling.subjects.alice]\nmaximum_queued_builds = 1\nmaximum_active_builds = 65537\n",
+        "route_trivial_local = false\n[scheduling.default]\nmaximum_queued_builds = 0\nmaximum_active_builds = 1\n",
+        "route_trivial_local = false\n[scheduling.default]\nmaximum_queued_builds = 1\nmaximum_active_builds = 0\n",
+        "route_trivial_local = false\n[scheduling.subjects.alice]\nmaximum_queued_builds = 65537\nmaximum_active_builds = 1\n",
+        "route_trivial_local = false\n[scheduling.subjects.alice]\nmaximum_queued_builds = 1\nmaximum_active_builds = 65537\n",
     ] {
         fs::write(&config_path, scheduling).expect("configuration writes");
         environment.set("TELCHAR_CONFIG", &config_path);
@@ -457,7 +490,11 @@ fn invalid_database_ownership_durations_fail_closed() {
         "ownership_renewal_seconds = 0\nownership_lease_seconds = 20",
         "ownership_renewal_seconds = 5\nownership_lease_seconds = 14",
     ] {
-        fs::write(&config_path, format!("[database]\n{database}\n")).expect("configuration writes");
+        fs::write(
+            &config_path,
+            format!("route_trivial_local = false\n[database]\n{database}\n"),
+        )
+        .expect("configuration writes");
         environment.set("TELCHAR_CONFIG", &config_path);
         assert_eq!(
             load(&environment)

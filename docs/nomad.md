@@ -191,6 +191,11 @@ enrollment, disks, roles, Spot lifecycle and scaling belong to deployment.
 
 ## Configuration shape
 
+Remote-only gateways must explicitly set top-level `route_trivial_local = false`.
+To enable trivial-local routing instead, configure a local backend and name it in
+`local_trivial_backend`; compatible trivial jobs then bypass Nomad even when its
+priority or locality score is higher. See [trivial-local routing](operations.md#trivial-local-routing).
+
 All Nomad backends share the required `[backends.nomad_callback]` listener (not a top-level `[nomad_callback]`):
 
 ```toml
@@ -308,7 +313,8 @@ They adapt the queued-minus-unplaceable pattern from Mic92's MIT-licensed
 
 For a plain x86 pool, define this recording rule in your Prometheus-compatible
 backend. All selected required label sets must actually be serviceable by the
-pool you scale. `features=""` is an explicit no-feature requirement, not a wildcard.
+pool you scale. Select `capacity_class="ordinary"` to exclude dedicated local
+trivial demand from remote scaling. `features=""` is an explicit no-feature requirement, not a wildcard.
 
 ```yaml
 groups:
@@ -317,8 +323,8 @@ groups:
       - record: telchar:placeable_queued:x86_plain
         expr: |
           sum(clamp_min(
-            telchar_sched_queued{service_name="telchar",system="x86_64-linux",features=""}
-            - telchar_sched_unplaceable{service_name="telchar",system="x86_64-linux",features=""},
+            telchar_sched_queued{service_name="telchar",system="x86_64-linux",features="",capacity_class="ordinary"}
+            - telchar_sched_unplaceable{service_name="telchar",system="x86_64-linux",features="",capacity_class="ordinary"},
             0
           )) or vector(0)
 ```

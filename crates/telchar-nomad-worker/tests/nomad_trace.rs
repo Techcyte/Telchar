@@ -185,6 +185,7 @@ fn connected_callback(failed_build: Option<bool>, compression: &str) {
         &config_path,
         format!(
             r#"
+route_trivial_local = false
 [backends.nomad_callback]
 bind = "{callback_address}"
 public_url = "ws://{callback_address}/callback"

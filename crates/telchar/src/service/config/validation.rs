@@ -113,6 +113,7 @@ pub(super) fn validate_scheduling_limits(raw: RawSchedulingLimits) -> io::Result
 pub(super) fn validate_local_backend(raw: RawLocalBackendConfig) -> io::Result<LocalBackendConfig> {
     validate_backend_capacity(raw.maximum_concurrent_builds)?;
     Ok(LocalBackendConfig {
+        trivial_only: raw.trivial_only,
         target: BackendTarget::new(
             &raw.name,
             BackendKind::Local,

@@ -17,7 +17,8 @@ fn configuration(root: &std::path::Path, source: &str) -> std::path::PathBuf {
     fs::write(
         &path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.ssh]]
 system = "x86_64-linux"
 maximum_concurrent_builds = 2

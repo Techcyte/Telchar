@@ -1805,7 +1805,8 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                r#"
+                r#"route_trivial_local = false
+
 [backends.nomad_callback]
 maximum_connections = 2
 [[backends.nomad]]
@@ -2013,7 +2014,8 @@ maximum_diagnostic_bytes = 1024
         std::fs::write(
             &config_path,
             format!(
-                r#"
+                r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad]
 system = "x86_64-linux"

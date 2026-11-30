@@ -9,7 +9,8 @@ fn rejects_nomad_callback_without_nomad_backend() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [backends.nomad_callback]
 bind = "127.0.0.1:17443"
 public_url = "wss://gateway.internal/build-callback"
@@ -42,7 +43,8 @@ fn nomad_transfer_limits_default_and_allow_partial_backend_overrides() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [backends.nomad_callback]
 public_url = "ws://gateway.internal:17443/build-callback"
 
@@ -225,7 +227,8 @@ fn nomad_backend_uses_callback_public_url_when_endpoint_is_omitted() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [backends.nomad_callback]
 public_url = "ws://gateway.internal:17443/build-callback"
 
@@ -312,7 +315,7 @@ fn rejects_invalid_nomad_callback_service_configuration() {
     ] {
         fs::write(
             &config_path,
-            format!("[backends.nomad_callback]\n{callback}\n"),
+            format!("route_trivial_local = false\n[backends.nomad_callback]\n{callback}\n"),
         )
         .expect("configuration writes");
         environment.set("TELCHAR_CONFIG", &config_path);
@@ -329,7 +332,8 @@ fn rejects_nomad_retry_count_above_limit() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad-primary]
 system = "x86_64-linux"
@@ -412,7 +416,8 @@ fn loads_fungible_nomad_backends_with_operator_controlled_drivers() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 transfer_endpoint = "ws://telchar.example:7443"
 
@@ -618,7 +623,8 @@ fn rejects_ordered_nomad_backend_leaf_syntax() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.nomad]]
 name = "nomad-primary"
 system = "x86_64-linux"
@@ -656,7 +662,8 @@ fn loads_nomad_transfer_configuration() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad]
 system = "x86_64-linux"
@@ -900,7 +907,8 @@ fn nomad_transfer_rejects_unprotected_hmac_secret_and_unknown_limits() {
         fs::write(
             &config_path,
             format!(
-                r#"
+                r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad]
 system = "x86_64-linux"
@@ -987,7 +995,8 @@ fn nomad_backend_rejects_memory_maximum_below_reserved_memory() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad]
 system = "x86_64-linux"
@@ -1066,7 +1075,8 @@ fn nomad_backend_rejects_unsafe_credentials_and_unbounded_driver_config() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad]
 system = "x86_64-linux"
@@ -1136,7 +1146,8 @@ image = "builder"
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad]
 system = "x86_64-linux"

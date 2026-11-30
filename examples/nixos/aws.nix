@@ -209,6 +209,7 @@ in
       gatewayStore.uri = "unix://${persistentStoreSocket}";
       gatewayStore.directory = "${persistentStoreRoot}/nix/store";
       settings = {
+        route_trivial_local = false;
         running_disconnect_policy = "detach-and-finish";
         output_retention_seconds = 86400;
         maximum_retained_input_bytes = 8589934592;

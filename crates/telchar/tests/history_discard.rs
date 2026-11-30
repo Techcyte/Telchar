@@ -37,7 +37,7 @@ fn discard_preserves_oversized_history_and_advances_to_eligible_build() {
     let config_file = root.path().join("service.toml");
     std::fs::write(
         &config_file,
-        "[history_retention]\nretention_days = 1\nmaximum_builds = 1\ndiscard = true\n",
+        "route_trivial_local = false\n[history_retention]\nretention_days = 1\nmaximum_builds = 1\ndiscard = true\n",
     )
     .unwrap();
     let config =

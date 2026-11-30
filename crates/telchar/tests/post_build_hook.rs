@@ -13,7 +13,11 @@ fn configuration_accepts_post_build_hook_and_rejects_cache_section() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("telchar.toml");
     let section = "executable = \"/bin/sh\"\narguments = [\"-c\", \"cat >/dev/null\"]\ntimeout_seconds = 5\nmaximum_input_bytes = 1024\n";
-    fs::write(&path, format!("[post_build_hook]\n{section}")).unwrap();
+    fs::write(
+        &path,
+        format!("route_trivial_local = false\n[post_build_hook]\n{section}"),
+    )
+    .unwrap();
     let config = ServiceConfig::load_from_default(&path).unwrap();
     config
         .post_build_hook()
@@ -22,7 +26,7 @@ fn configuration_accepts_post_build_hook_and_rejects_cache_section() {
         .unwrap();
     fs::write(
         &path,
-        format!("[post_build_hook]\n{section}[cache_publication]\n{section}"),
+        format!("route_trivial_local = false\n[post_build_hook]\n{section}[cache_publication]\n{section}"),
     )
     .unwrap();
     assert!(ServiceConfig::load_from_default(&path).is_err());
@@ -33,7 +37,7 @@ fn hook_delivery_configuration_validates_worker_and_retry_bounds() {
     use telchar::service::config::ServiceConfig;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("telchar.toml");
-    fs::write(&path, "[post_build_hook]\nexecutable = \"/bin/true\"\nconcurrency = 2\nmaximum_attempts = 4\nmaximum_age_seconds = 600\ninitial_backoff_seconds = 2\nmaximum_backoff_seconds = 30\n").unwrap();
+    fs::write(&path, "route_trivial_local = false\n[post_build_hook]\nexecutable = \"/bin/true\"\nconcurrency = 2\nmaximum_attempts = 4\nmaximum_age_seconds = 600\ninitial_backoff_seconds = 2\nmaximum_backoff_seconds = 30\n").unwrap();
     let config = ServiceConfig::load_from_default(&path).unwrap();
     let policy = config.hook_delivery_policy();
     assert_eq!(policy.concurrency, 2);
@@ -50,7 +54,7 @@ fn hook_delivery_configuration_validates_worker_and_retry_bounds() {
     ] {
         fs::write(
             &path,
-            format!("[post_build_hook]\nexecutable = \"/bin/true\"\n{setting}\n"),
+            format!("route_trivial_local = false\n[post_build_hook]\nexecutable = \"/bin/true\"\n{setting}\n"),
         )
         .unwrap();
         assert!(
@@ -71,7 +75,7 @@ fn publication_wait_configuration_accepts_policy_and_rejects_invalid_bounds() {
     ] {
         fs::write(
             &path,
-            format!("[post_build_hook]\nexecutable = \"/bin/true\"\n{settings}\n"),
+            format!("route_trivial_local = false\n[post_build_hook]\nexecutable = \"/bin/true\"\n{settings}\n"),
         )
         .unwrap();
         assert!(
@@ -82,7 +86,7 @@ fn publication_wait_configuration_accepts_policy_and_rejects_invalid_bounds() {
     for settings in ["wait_timeout_seconds = 0", "on_failure = \"ignore\""] {
         fs::write(
             &path,
-            format!("[post_build_hook]\nexecutable = \"/bin/true\"\n{settings}\n"),
+            format!("route_trivial_local = false\n[post_build_hook]\nexecutable = \"/bin/true\"\n{settings}\n"),
         )
         .unwrap();
         assert!(

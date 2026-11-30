@@ -30,7 +30,8 @@ fn shutdown_stops_accepting_and_force_closes_after_bounded_drain() {
     std::fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [backends.nomad_callback]
 bind = "127.0.0.1:17443"
 public_url = "ws://127.0.0.1:17443/callback"

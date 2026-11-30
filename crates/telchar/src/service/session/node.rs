@@ -572,7 +572,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let selected_target = build_executor.selected_target(admitted.system(), &required_features)?;
+    let selected_target = build_executor.selected_build_target(admitted, &required_features)?;
     execution.set_target_name(selected_target.name())?;
     let backend_execution_id =
         build_executor.execution_id(&selected_target, shared_build_key.as_bytes())?;

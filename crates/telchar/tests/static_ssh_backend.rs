@@ -85,7 +85,7 @@ fn static_ssh_executor_implements_backend_contract_with_configured_transport() {
     fs::write(
         &config_path,
         format!(
-            "[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
+            "route_trivial_local = false\n[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
             identity.display(),
             known_hosts.display(),
             ssh.display()
@@ -145,7 +145,7 @@ fn hostile_transport_diagnostics_do_not_expose_credentials_or_destination() {
     fs::write(
         &config_path,
         format!(
-            "[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
+            "route_trivial_local = false\n[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
             identity.display(),
             known_hosts.display(),
             ssh.display()
@@ -329,7 +329,7 @@ impl BlockingTransportFixture {
         fs::write(
             &config_path,
             format!(
-                "[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
+                "route_trivial_local = false\n[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
                 identity.display(),
                 known_hosts.display(),
                 ssh.display()
@@ -482,7 +482,7 @@ impl RecoveryTransportFixture {
         fs::write(
             &config_path,
             format!(
-                "[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
+                "route_trivial_local = false\n[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
                 identity.display(),
                 known_hosts.display(),
                 ssh.display()
@@ -544,7 +544,7 @@ fn startup_probe_records_nix_readiness_without_rejecting_degraded_startup() {
     fs::write(
         &config_path,
         format!(
-            "[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
+            "route_trivial_local = false\n[[backends.ssh]]\nssh_user = \"telchar-builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\n",
             identity.display(),
             known_hosts.display(),
             ssh.display()

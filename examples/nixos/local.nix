@@ -8,6 +8,7 @@ in
   services.telchar = {
     enable = true;
     database.url = "host=/run/postgresql user=${cfg.user} dbname=${cfg.user}";
+    settings.route_trivial_local = false;
     settings.backends.local = {
       name = "local";
       system = pkgs.stdenv.hostPlatform.system;

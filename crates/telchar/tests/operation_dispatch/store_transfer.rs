@@ -37,6 +37,7 @@ fn stock_client_dependency_build_reuses_success_through_worker_admission() {
                 std::env::var("PATH").unwrap()
             ),
         )
+        .env("TELCHAR_CONFIG", fixture.root.join("telchar.toml"))
         .env("TELCHAR_STDIO_BIN", env!("CARGO_BIN_EXE_telchar"))
         .env("TELCHAR_IPC_SOCKET", fixture.root.join("daemon.sock"))
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
@@ -288,7 +289,7 @@ fn real_stock_nix_build_reaches_production_dispatch_without_unsupported_operatio
     fs::write(
         config.path(),
         format!(
-            "[backends.local]\nname = \"local\"\nsystem = \"{}-{}\"\nmaximum_concurrent_builds = 1\n",
+            "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"{}-{}\"\nmaximum_concurrent_builds = 1\n",
             std::env::consts::ARCH,
             std::env::consts::OS,
         ),

@@ -184,3 +184,39 @@ There is no cross-gateway loop detection or hop limit. Nix delegation protection
 Require an exact version, primary serializer/protocol evidence, typed request/response/upload/result coverage, malformed/oversized cases, a complete real-client/daemon fixture, and named executable qualification checks before widening support. Release-script additions require operator approval.
 
 Lix and floating content-addressed support cannot be inferred from Nix protocol numbers. Lix coverage is local-only. Static SSH and Nomad fixed-output propagation have focused tests; stock-Nix fixed-output end-to-end evidence remains local-only.
+
+## Trivial-local routing qualification
+
+Trivial-local routing applies to admitted stored derivations and worker
+`BuildDerivation` requests. `preferLocalBuild = "1"`, structured JSON boolean
+`preferLocalBuild: true`, and admitted `builtin:` builders classify; builtin
+compatibility is **not** expanded beyond fixed-output `builtin:fetchurl`.
+Compatible trivial requests pin to explicitly named local capacity; disabling or
+incompatible system/features retain ordinary routing. See
+[configuration](operations.md#trivial-local-routing).
+
+`nixos-trivial-local` qualifies the pinned stock Nix client in fresh direct-store
+and `--builders --max-jobs 0` runs against separate client, gateway and static SSH
+stores. It executes actual pinned nixpkgs `writeText` and `runCommandLocal`, real
+`__structuredAttrs` (serialized as `__json`), and fixed-output `builtin:fetchurl`
+over disposable VM HTTP. Every case asserts durable backend placement and gateway
+output validity; local-only outputs remain absent on SSH. Ordinary, local-feature
+incompatible (including structured features), and disabled-policy builds select
+higher-priority SSH. File-gated builders prove independent normal/trivial capacity
+and the one-slot bound; `running` database rows alone do not prove builder starts.
+Two direct-store clients prove gateway coalescing (two attachments, one attempt).
+The standalone OCI shell ingress/forced-command adapters carry these sessions,
+including their frontend-only configuration; this is not an OCI image boot test.
+
+The contract also exercises `[backends.local].trivial_only = true` in both direct
+and builders modes: with local capacity free and higher priority than SSH,
+nontrivial work executes remotely and compatible trivial work executes locally.
+The heavy-normal-capacity phase retains the default `false` behavior.
+
+The check also emits descriptive on/off graph timings. These are single samples
+without performance thresholds or statistical speedup claims; they do not qualify
+Nomad, cold toolchains, or production latency. Run the local-only contract with:
+
+```bash
+nix build -L --no-link --builders '' .#checks.x86_64-linux.nixos-trivial-local
+```

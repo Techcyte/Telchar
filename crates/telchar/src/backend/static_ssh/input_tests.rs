@@ -16,7 +16,7 @@ fn select(mode: &str, substituters: bool) {
     std::fs::write(&ssh, script).unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = root.path().join("service.toml");
-    std::fs::write(&path, format!("[[backends.ssh]]\nidentity_file = {identity:?}\nknown_hosts_file = {hosts:?}\nssh_program = {ssh:?}\ninput_substitution_timeout_seconds = 1\n{}[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"host\"\n", if substituters { "input_source = \"substituters\"\n" } else { "" })).unwrap();
+    std::fs::write(&path, format!("route_trivial_local = false\n\n[[backends.ssh]]\nidentity_file = {identity:?}\nknown_hosts_file = {hosts:?}\nssh_program = {ssh:?}\ninput_substitution_timeout_seconds = 1\n{}[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"host\"\n", if substituters { "input_source = \"substituters\"\n" } else { "" })).unwrap();
     let config = crate::service::config::ServiceConfig::load_with_environment(&path, |_| None)
         .unwrap()
         .static_ssh_backends()[0]

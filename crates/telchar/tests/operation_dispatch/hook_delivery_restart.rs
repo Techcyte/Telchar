@@ -9,7 +9,7 @@ fn hook_delivery_preparation_failure_terminalizes_collecting_build() {
     fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"version\":1,\"success\":true,\"status\":\"built\",\"outputs\":[[\"out\",\"/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract\"]]}'\n").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     let config = directory.path().join("service.toml");
-    fs::write(&config, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"/bin/true\"\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"/bin/true\"\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///fixed-gateway.sock",
         [
@@ -78,7 +78,7 @@ fn hook_delivery_after_restart(disable_hook: bool) {
     fs::write(&hook, format!("#!/bin/sh\nif [ ! -e '{}' ]; then cat >/dev/null; touch '{}'; exit 1; fi\ncat > '{}'\n", attempted.display(), attempted.display(), published.display())).unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
     let config = directory.path().join("service.toml");
-    fs::write(&config, format!("[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\ntimeout_seconds = 5\ninitial_backoff_seconds = 2\n", hook.display())).unwrap();
+    fs::write(&config, format!("route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[post_build_hook]\nexecutable = \"{}\"\ntimeout_seconds = 5\ninitial_backoff_seconds = 2\n", hook.display())).unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///fixed-gateway.sock",
         [
@@ -151,7 +151,7 @@ fn hook_delivery_after_restart(disable_hook: bool) {
     fixture.frontend.wait().unwrap();
     fixture.database.expire_singleton_ownership("daemon");
     if disable_hook {
-        fs::write(&config, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+        fs::write(&config, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     }
     fixture.daemon = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .args([
@@ -184,7 +184,38 @@ fn hook_delivery_after_restart(disable_hook: bool) {
             "{}",
             fs::read_to_string(fixture.root.join("daemon.stderr")).unwrap()
         );
-        assert!(Instant::now() < deadline, "hook delivery did not resume");
+        if Instant::now() >= deadline {
+            let mut client = fixture.database.connect();
+            let snapshot: String = client
+                .query_one(
+                    "SELECT json_build_object(
+                         'database_time', clock_timestamp(),
+                         'outbox', (SELECT json_agg(json_build_object(
+                             'state', state, 'attempt_count', attempt_count,
+                             'next_attempt_at', next_attempt_at,
+                             'claim_expires_at', claim_expires_at,
+                             'last_failure_class', last_failure_class,
+                             'roots_released_at', roots_released_at
+                         )) FROM post_build_hooks_outbox),
+                         'roots', (SELECT json_agg(row_to_json(r)) FROM post_build_hook_roots r),
+                         'ownership', (SELECT json_agg(json_build_object(
+                             'kind', owner_kind, 'generation', generation,
+                             'expires', lease_expires_at
+                         )) FROM singleton_ownership)
+                     )::text",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            let roots = fs::read_dir(fixture.root.join("gc-roots"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            panic!(
+                "hook delivery did not resume: {snapshot}; filesystem roots={roots:?}; stderr={}",
+                fs::read_to_string(fixture.root.join("daemon.stderr")).unwrap()
+            );
+        }
         thread::sleep(Duration::from_millis(10));
     }
     if disable_hook {

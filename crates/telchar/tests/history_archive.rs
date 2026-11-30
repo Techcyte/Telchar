@@ -226,7 +226,7 @@ fn terminal_history_survives_delivery_failure_and_archives_before_deletion() {
     std::fs::write(
         &config_path,
         format!(
-            "[history_retention]\nretention_days = 1\nmaximum_builds = 1\ndestination = '{}'\n",
+            "route_trivial_local = false\n[history_retention]\nretention_days = 1\nmaximum_builds = 1\ndestination = '{}'\n",
             destination.display(),
         ),
     )

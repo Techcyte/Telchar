@@ -142,7 +142,7 @@ impl Fixture {
         let config = root.join("telchar.toml");
         fs::write(
             &config,
-            "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
+            "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
         )
         .expect("daemon configuration writes");
         let database = PostgresFixture::start();
@@ -181,6 +181,7 @@ impl Fixture {
         let mut command = Command::new(reference_nix());
         command
             .env("PATH", path)
+            .env("TELCHAR_CONFIG", self.root.join("telchar.toml"))
             .env("TELCHAR_STDIO_BIN", env!("CARGO_BIN_EXE_telchar"))
             .env("TELCHAR_IPC_SOCKET", &self.socket)
             .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture");

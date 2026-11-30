@@ -230,6 +230,7 @@ pub struct BackendPool {
 
 #[derive(Debug)]
 struct BackendPoolInner {
+    capacity_class: &'static str,
     targets: Vec<BackendTarget>,
     permits: Arc<Mutex<std::collections::BTreeMap<String, BackendPermits>>>,
     changed: Arc<Condvar>,
@@ -243,6 +244,18 @@ struct BackendPermits {
 
 impl BackendPool {
     pub fn new(targets: Vec<BackendTarget>, maximums: Vec<usize>) -> io::Result<Self> {
+        Self::with_capacity_class(targets, maximums, "ordinary")
+    }
+
+    pub(crate) fn new_trivial(target: BackendTarget, maximum: usize) -> io::Result<Self> {
+        Self::with_capacity_class(vec![target], vec![maximum], "trivial")
+    }
+
+    fn with_capacity_class(
+        targets: Vec<BackendTarget>,
+        maximums: Vec<usize>,
+        capacity_class: &'static str,
+    ) -> io::Result<Self> {
         if targets.is_empty() || targets.len() != maximums.len() || maximums.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -261,10 +274,12 @@ impl BackendPool {
                 target.name(),
                 target.kind().as_str(),
                 *maximum as u64,
+                capacity_class,
             );
         }
         Ok(Self {
             inner: Arc::new(BackendPoolInner {
+                capacity_class,
                 permits: Arc::new(Mutex::new(
                     targets
                         .iter()
@@ -306,6 +321,7 @@ impl BackendPool {
         }
         Ok(Self {
             inner: Arc::new(BackendPoolInner {
+                capacity_class: self.inner.capacity_class,
                 targets: self.inner.targets.clone(),
                 permits: Arc::clone(&current.inner.permits),
                 changed: Arc::clone(&current.inner.changed),
@@ -359,6 +375,7 @@ impl BackendPool {
             target.name(),
             target.kind().as_str(),
             Duration::ZERO,
+            self.inner.capacity_class,
         );
         Ok(BackendPermit {
             pool: Arc::clone(&self.inner),
@@ -459,7 +476,11 @@ impl BackendPool {
         let wait_target_name = preferred.name().to_owned();
         let wait_target_kind = preferred.kind().as_str();
         let started = Instant::now();
-        crate::service::metrics::backend_permit_wait_started(&wait_target_name, wait_target_kind);
+        crate::service::metrics::backend_permit_wait_started(
+            &wait_target_name,
+            wait_target_kind,
+            self.inner.capacity_class,
+        );
         let deadline = started.checked_add(timeout).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -502,11 +523,13 @@ impl BackendPool {
                 crate::service::metrics::backend_permit_wait_finished(
                     &wait_target_name,
                     wait_target_kind,
+                    self.inner.capacity_class,
                 );
                 crate::service::metrics::backend_permit_acquired(
                     target.name(),
                     target.kind().as_str(),
                     started.elapsed(),
+                    self.inner.capacity_class,
                 );
                 return Ok(BackendPermit {
                     pool: Arc::clone(&self.inner),
@@ -524,6 +547,7 @@ impl BackendPool {
                 crate::service::metrics::backend_permit_wait_finished(
                     &wait_target_name,
                     wait_target_kind,
+                    self.inner.capacity_class,
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -546,6 +570,7 @@ impl BackendPool {
                 crate::service::metrics::backend_permit_wait_finished(
                     &wait_target_name,
                     wait_target_kind,
+                    self.inner.capacity_class,
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -559,7 +584,11 @@ impl BackendPool {
         let started = Instant::now();
         let target_name = self.inner.targets[index].name().to_owned();
         let target_kind = self.inner.targets[index].kind().as_str();
-        crate::service::metrics::backend_permit_wait_started(&target_name, target_kind);
+        crate::service::metrics::backend_permit_wait_started(
+            &target_name,
+            target_kind,
+            self.inner.capacity_class,
+        );
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -584,11 +613,16 @@ impl BackendPool {
                     "selected",
                     None,
                 );
-                crate::service::metrics::backend_permit_wait_finished(&target_name, target_kind);
+                crate::service::metrics::backend_permit_wait_finished(
+                    &target_name,
+                    target_kind,
+                    self.inner.capacity_class,
+                );
                 crate::service::metrics::backend_permit_acquired(
                     target.name(),
                     target.kind().as_str(),
                     started.elapsed(),
+                    self.inner.capacity_class,
                 );
                 return Ok(BackendPermit {
                     pool: Arc::clone(&self.inner),
@@ -603,7 +637,11 @@ impl BackendPool {
                     "failed",
                     Some("capacity_timeout"),
                 );
-                crate::service::metrics::backend_permit_wait_finished(&target_name, target_kind);
+                crate::service::metrics::backend_permit_wait_finished(
+                    &target_name,
+                    target_kind,
+                    self.inner.capacity_class,
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "backend permit wait timed out",
@@ -622,7 +660,11 @@ impl BackendPool {
                     "failed",
                     Some("capacity_timeout"),
                 );
-                crate::service::metrics::backend_permit_wait_finished(&target_name, target_kind);
+                crate::service::metrics::backend_permit_wait_finished(
+                    &target_name,
+                    target_kind,
+                    self.inner.capacity_class,
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "backend permit wait timed out",
@@ -639,6 +681,10 @@ pub struct BackendPermit {
 }
 
 impl BackendPermit {
+    pub(crate) fn is_trivial(&self) -> bool {
+        self.pool.capacity_class == "trivial"
+    }
+
     pub fn target(&self) -> &BackendTarget {
         &self.pool.targets[self.index]
     }
@@ -656,7 +702,11 @@ impl Drop for BackendPermit {
             .expect("configured capacity")
             .active -= 1;
         let target = &self.pool.targets[self.index];
-        crate::service::metrics::backend_permit_released(target.name(), target.kind().as_str());
+        crate::service::metrics::backend_permit_released(
+            target.name(),
+            target.kind().as_str(),
+            self.pool.capacity_class,
+        );
         self.pool.changed.notify_all();
     }
 }
@@ -933,6 +983,14 @@ pub trait BuildBackend: Send {
         required_features: &[&str],
     ) -> io::Result<Option<BackendPermit>> {
         self.reserve_target(execution.build().system(), required_features)
+    }
+
+    fn selected_build_target(
+        &self,
+        build: &crate::build::BuildRequest,
+        required_features: &[&str],
+    ) -> io::Result<BackendTarget> {
+        self.selected_target(build.system(), required_features)
     }
 
     fn selected_target(

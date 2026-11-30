@@ -11,17 +11,24 @@ fn load(contents: &str) -> std::io::Result<ServiceConfig> {
 
 #[test]
 fn history_policy_is_disabled_until_explicitly_configured() {
-    assert!(load("").unwrap().history_retention().is_none());
-    let config = load("[history_retention]\nretention_days = 7\nmaximum_builds = 8\ndestination = '/var/lib/telchar/history'\n").unwrap();
+    assert!(
+        load("route_trivial_local = false\n")
+            .unwrap()
+            .history_retention()
+            .is_none()
+    );
+    let config = load("route_trivial_local = false\n[history_retention]\nretention_days = 7\nmaximum_builds = 8\ndestination = '/var/lib/telchar/history'\n").unwrap();
     let policy = config.history_retention().unwrap();
     assert_eq!(policy.retention.as_secs(), 7 * 86400);
     assert_eq!(policy.maximum_builds, 8);
     assert!(policy.destination.is_some());
     assert!(
-        load("[history_retention]\nretention_days = 7\ndiscard = true\n")
-            .unwrap()
-            .history_retention()
-            .is_some()
+        load(
+            "route_trivial_local = false\n[history_retention]\nretention_days = 7\ndiscard = true\n"
+        )
+        .unwrap()
+        .history_retention()
+        .is_some()
     );
     for contents in [
         "retention_days = 0\ndiscard = true",
@@ -31,7 +38,10 @@ fn history_policy_is_disabled_until_explicitly_configured() {
         "retention_days = 7\ndiscard = true\nmaximum_builds = 257",
     ] {
         assert!(
-            load(&format!("[history_retention]\n{contents}\n")).is_err(),
+            load(&format!(
+                "route_trivial_local = false\n[history_retention]\n{contents}\n"
+            ))
+            .is_err(),
             "{contents}"
         );
     }

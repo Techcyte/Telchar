@@ -367,7 +367,7 @@ impl Fixture {
         let config = root.join("telchar.toml");
         fs::write(
             &config,
-            "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
+            "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
         )
         .expect("daemon configuration writes");
         let database = PostgresFixture::start();
@@ -446,7 +446,7 @@ printf 'client_supplied_key=%s\\n' \"${{TELCHAR_CLIENT_SUPPLIED_KEY-}}\" >> {}
 printf 'agent_socket_value=%s\\n' \"${{SSH_AUTH_SOCK-}}\" >> {}
 case \"${{SSH_AUTH_SOCK-}}\" in /tmp/ssh-*) printf 'agent_socket=forwarded\\n' >> {} ;; *) printf 'agent_socket=not-forwarded\\n' >> {} ;; esac
 if [ -n \"${{DISPLAY-}}\" ]; then printf 'display=present\\n' >> {}; else printf 'display=absent\\n' >> {}; fi
-exec env TELCHAR_IPC_SOCKET={} TELCHAR_AUTHENTICATED_KEY={} {} serve-stdio\n",
+exec env TELCHAR_CONFIG={frontend_config} TELCHAR_IPC_SOCKET={} TELCHAR_AUTHENTICATED_KEY={} {} serve-stdio\n",
                 fingerprint,
                 root.join("forced-command-output").display(),
                 root.join("forced-command-output").display(),
@@ -458,7 +458,8 @@ exec env TELCHAR_IPC_SOCKET={} TELCHAR_AUTHENTICATED_KEY={} {} serve-stdio\n",
                 root.join("forced-command-output").display(),
                 socket.display(),
                 fingerprint,
-                binary.display()
+                binary.display(),
+                frontend_config = root.join("telchar.toml").display()
             ),
         )
         .expect("forced command writes");

@@ -116,7 +116,7 @@ fn stored_node_concurrency(leaves: usize, cap: usize) {
         .trim()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, format!("direct_store_max_concurrent_nodes = {cap}\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 4\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 4\n")).unwrap();
+    fs::write(&config, format!("route_trivial_local = false\ndirect_store_max_concurrent_nodes = {cap}\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 4\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 4\n")).unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],
@@ -322,7 +322,7 @@ fn multiple_target_failures_obey_connection_keep_going() {
         let continues = keep_going || (continuation && !cancel_running);
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config.toml");
-        fs::write(&config, format!("direct_store_max_concurrent_nodes = 1\ndirect_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
+        fs::write(&config, format!("route_trivial_local = false\ndirect_store_max_concurrent_nodes = 1\ndirect_store_keep_going = {default_keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
         let name = format!(
             "{operation}-{}-{dependency_failure}-{default_keep_going}-{continuation}-{cancel_running}",
             options
@@ -505,7 +505,7 @@ fn detached_multiple_targets_finish_and_retain_opaque_target() {
     assert!(instantiated.status.success(), "{instantiated:?}");
     let targets = String::from_utf8(instantiated.stdout).unwrap();
     let config = root.path().join("config.toml");
-    fs::write(&config, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],
@@ -629,7 +629,7 @@ fn failed_direct_store_request_answers_before_background_completion() {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let config = root.path().join("config.toml");
-    fs::write(&config, "[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 2\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 2\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],
@@ -778,7 +778,7 @@ fn disconnected_failed_graph_obeys_continuation_policy() {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let config = root.path().join("config.toml");
-        fs::write(&config, format!("direct_store_max_concurrent_nodes = 1\ndirect_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
+        fs::write(&config, format!("route_trivial_local = false\ndirect_store_max_concurrent_nodes = 1\ndirect_store_continue_after_failure = {continuation}\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n")).unwrap();
         let mut fixture = FrontendFixture::spawn_multi_with_store(
             "unix:///nix/var/nix/daemon-socket/socket",
             [("TELCHAR_CONFIG", config.display().to_string())],
@@ -864,7 +864,7 @@ fn combined_graph_limit_rejects_before_admission() {
     assert!(instantiated.status.success(), "{instantiated:?}");
     let targets = String::from_utf8(instantiated.stdout).unwrap();
     let config = tempfile::NamedTempFile::new().unwrap();
-    fs::write(config.path(), "maximum_stored_build_nodes = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    fs::write(config.path(), "route_trivial_local = false\nmaximum_stored_build_nodes = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.path().display().to_string())],
@@ -1287,7 +1287,7 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
         .unwrap()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, "direct_store_max_concurrent_nodes = 1\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\ndirect_store_max_concurrent_nodes = 1\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],

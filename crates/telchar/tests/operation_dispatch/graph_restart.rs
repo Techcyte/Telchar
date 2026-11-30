@@ -31,7 +31,7 @@ fn restart_recovers_running_node_without_dispatching_unstarted_graph_nodes() {
         .unwrap()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],

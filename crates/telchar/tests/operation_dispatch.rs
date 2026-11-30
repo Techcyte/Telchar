@@ -125,7 +125,7 @@ impl FrontendFixture {
         fs::write(
             &config_path,
             format!(
-                "[scheduling.default]\nmaximum_queued_builds = 64\nmaximum_active_builds = 4\n\n{backends}[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nsupported_features = []\nmaximum_concurrent_builds = {maximum_concurrent_builds}\n\n[identity.credentials.\"ssh-pubkey:SHA256:bob\"]\naudit_subject = \"ssh-pubkey:SHA256:bob\"\nquota_subject = \"ssh-pubkey:SHA256:bob\"\n"
+                "route_trivial_local = false\n[scheduling.default]\nmaximum_queued_builds = 64\nmaximum_active_builds = 4\n\n{backends}[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nsupported_features = []\nmaximum_concurrent_builds = {maximum_concurrent_builds}\n\n[identity.credentials.\"ssh-pubkey:SHA256:bob\"]\naudit_subject = \"ssh-pubkey:SHA256:bob\"\nquota_subject = \"ssh-pubkey:SHA256:bob\"\n"
             ),
         )
         .expect("service configuration writes");
@@ -281,7 +281,7 @@ impl FrontendFixture {
         let config_path = root.join("telchar.toml");
         fs::write(
             &config_path,
-            "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
+            "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
         )
         .expect("daemon configuration writes");
         let database = PostgresFixture::start();
@@ -350,6 +350,7 @@ impl FrontendFixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_telchar"));
         command
             .arg("serve-stdio")
+            .env("TELCHAR_CONFIG", &config_path)
             .env("TELCHAR_IPC_SOCKET", &socket)
             .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
             .stdin(Stdio::piped())
@@ -374,6 +375,7 @@ impl FrontendFixture {
     fn spawn_frontend_with_key(&self, key: &str) -> Child {
         Command::new(env!("CARGO_BIN_EXE_telchar"))
             .arg("serve-stdio")
+            .env("TELCHAR_CONFIG", self.root.join("telchar.toml"))
             .env("TELCHAR_IPC_SOCKET", self.root.join("daemon.sock"))
             .env("TELCHAR_AUTHENTICATED_KEY", key)
             .stdin(Stdio::piped())

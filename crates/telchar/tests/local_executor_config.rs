@@ -169,7 +169,7 @@ fn recovered_success_retains_outputs_after_recovery_owner_drops() {
     let mut outputs = telchar::shared_build::recovery::GatewaySharedBuildOutputStore::new(endpoint)
         .hook_delivery_retention(Box::new(retention));
     let config_path = directory.path().join("config.toml");
-    std::fs::write(&config_path, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    std::fs::write(&config_path, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let config = telchar::service::config::ServiceConfig::load_from_default(&config_path).unwrap();
     let mut backends = telchar::backend::routing::ConfiguredBackends::new(&config, None).unwrap();
     let attempt =

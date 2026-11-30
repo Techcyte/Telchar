@@ -26,7 +26,8 @@ fn discovery_config(
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.ssh]]
 system = "x86_64-linux"
 maximum_concurrent_builds = 1

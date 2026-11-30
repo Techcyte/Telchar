@@ -324,7 +324,7 @@ fn log_delivery_retries_identical_compressed_bytes_after_storage_outage() {
     .unwrap();
     std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
     let config_file = root.path().join("service.toml");
-    std::fs::write(&config_file, format!("[log_retention]\nretention_days = 7\ndirectory = '{}'\nmaximum_bytes = 1024\nmaximum_queue_bytes = 1024\nmaximum_captures = 1\nmaximum_spool_bytes = 67584\n[log_retention.s3]\nendpoint = '{endpoint}'\nregion = 'us-east-1'\ncredentials_file = '{}'\n", spool.display(), credentials.display())).unwrap();
+    std::fs::write(&config_file, format!("route_trivial_local = false\n[log_retention]\nretention_days = 7\ndirectory = '{}'\nmaximum_bytes = 1024\nmaximum_queue_bytes = 1024\nmaximum_captures = 1\nmaximum_spool_bytes = 67584\n[log_retention.s3]\nendpoint = '{endpoint}'\nregion = 'us-east-1'\ncredentials_file = '{}'\n", spool.display(), credentials.display())).unwrap();
     let config =
         telchar::service::config::ServiceConfig::load_with_environment(&config_file, |_| None)
             .unwrap();
@@ -444,7 +444,7 @@ fn configured_s3_history_requires_acknowledgement_before_deletion() {
     .unwrap();
     std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
     let config_file = root.path().join("service.toml");
-    std::fs::write(&config_file, format!("[history_retention]\nretention_days = 1\nmaximum_builds = 1\n[history_retention.s3]\nendpoint = '{endpoint}'\nregion = 'us-east-1'\ncredentials_file = '{}'\n", credentials.display())).unwrap();
+    std::fs::write(&config_file, format!("route_trivial_local = false\n[history_retention]\nretention_days = 1\nmaximum_builds = 1\n[history_retention.s3]\nendpoint = '{endpoint}'\nregion = 'us-east-1'\ncredentials_file = '{}'\n", credentials.display())).unwrap();
     let config =
         telchar::service::config::ServiceConfig::load_with_environment(&config_file, |_| None)
             .unwrap();

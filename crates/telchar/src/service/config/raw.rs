@@ -3,6 +3,9 @@ use super::*;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawServiceConfig {
+    pub(super) route_trivial_local: Option<bool>,
+    pub(super) local_trivial_backend: Option<String>,
+    pub(super) local_trivial_slots: Option<usize>,
     pub(super) running_disconnect_policy: Option<String>,
     pub(super) direct_store_keep_going: Option<bool>,
     pub(super) direct_store_continue_after_failure: Option<bool>,
@@ -200,6 +203,8 @@ pub(super) struct BackendConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawLocalBackendConfig {
+    #[serde(default)]
+    pub(super) trivial_only: bool,
     pub(super) name: String,
     pub(super) system: String,
     #[serde(default)]

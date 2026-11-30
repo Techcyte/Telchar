@@ -84,6 +84,7 @@
             authorizedKeysFile = "/etc/ssh/authorized_keys.d/telchar";
           };
           settings = {
+            route_trivial_local = false;
             running_disconnect_policy = "detach-and-finish";
             backends.local = {
               name = "local";

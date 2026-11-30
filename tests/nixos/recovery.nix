@@ -37,6 +37,7 @@ let
       extraConfig = {
         environment.systemPackages = [ telchar ];
         environment.etc."telchar/telchar.toml".text = ''
+          route_trivial_local = false
           [database]
           ownership_renewal_seconds = 1
           ownership_lease_seconds = 3

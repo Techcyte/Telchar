@@ -721,7 +721,7 @@ print('# decline-permanently', file=sys.stderr, flush=True)
                 .unwrap();
                 fs::set_permissions(&transport, fs::Permissions::from_mode(0o700)).unwrap();
                 let path = root.join("telchar.toml");
-                fs::write(&path, format!("[[backends.ssh]]\nssh_user = \"builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.fixture]\naddress = \"fixture\"\n", identity.display(), hosts.display(), transport.display())).unwrap();
+                fs::write(&path, format!("route_trivial_local = false\n[[backends.ssh]]\nssh_user = \"builder\"\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.fixture]\naddress = \"fixture\"\n", identity.display(), hosts.display(), transport.display())).unwrap();
                 let config = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
                 let request = admit(&build, BackendKind::StaticSsh);
                 let mut logs = Vec::new();

@@ -28,7 +28,8 @@ fn loads_optional_consul_static_ssh_discovery_without_static_inventory() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.ssh]]
 system = "x86_64-linux"
 supported_features = ["ephemeral"]

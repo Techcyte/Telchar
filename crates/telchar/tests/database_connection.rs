@@ -696,3 +696,31 @@ fn persistence_accepts_a_substituted_database_source() {
         telchar::persistence::latest_migration_version()
     );
 }
+
+#[test]
+fn streamed_query_preserves_connection_deadline_and_retires_timed_out_connection() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+    let fixture = PostgresFixture::start();
+    let database = telchar::persistence::Database::connect(fixture.url()).unwrap();
+    let request = database.for_request(
+        Instant::now() + Duration::from_millis(500),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut connection = request.connection().unwrap();
+    let mut values = Vec::new();
+    connection
+        .query_each("SELECT generate_series(1, 3)", &[], |row| {
+            values.push(row.get::<_, i32>(0))
+        })
+        .unwrap();
+    assert_eq!(values, [1, 2, 3]);
+    assert!(matches!(
+        connection.query_each("SELECT pg_sleep(10)", &[], |_| {}),
+        Err(telchar::persistence::DatabaseError::Deadline)
+    ));
+    assert!(matches!(
+        connection.simple_query("SELECT 1"),
+        Err(telchar::persistence::DatabaseError::Closed)
+    ));
+}

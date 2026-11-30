@@ -9,7 +9,7 @@ mod admission_tests {
     fn autoscaling_capacity_tracks_shared_permits_across_reload() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("service.toml");
-        std::fs::write(&path, "[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 2\n").unwrap();
+        std::fs::write(&path, "route_trivial_local = false\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 2\n").unwrap();
         let config = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
         let initial = ConfiguredBackends::new(&config, None).unwrap();
         let permit = initial
@@ -34,7 +34,7 @@ mod admission_tests {
     fn reload_preserves_occupied_objects_and_consumed_rate_tokens() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("service.toml");
-        std::fs::write(&path, "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+        std::fs::write(&path, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
         let mut config = ServiceConfig::load_from_default(&path).unwrap();
         let limits = crate::service::transfer_limits::TransferLimits {
             maximum_active_inbound_objects: 1,
@@ -116,6 +116,8 @@ pub struct ConfiguredBackends {
 
 struct ConfiguredBackendsInner {
     pool: BackendPool,
+    trivial_pool: Option<BackendPool>,
+    trivial_only_backend: Option<String>,
     object_admission: crate::service::transfer_limits::ObjectAdmissionState,
     uncertain_nomad_permits: Arc<std::sync::Mutex<Vec<crate::backend::BackendPermit>>>,
     nomad_obligations:
@@ -256,6 +258,22 @@ impl ConfiguredBackends {
         }
         Ok(Self {
             inner: Arc::new(ConfiguredBackendsInner {
+                trivial_pool: if config.route_trivial_local() {
+                    let local = targets
+                        .iter()
+                        .find(|target| Some(target.name()) == config.local_trivial_backend())
+                        .ok_or_else(|| io::Error::other("trivial local backend is unavailable"))?;
+                    Some(BackendPool::new_trivial(
+                        local.clone(),
+                        config.local_trivial_slots(),
+                    )?)
+                } else {
+                    None
+                },
+                trivial_only_backend: config
+                    .local_backend()
+                    .filter(|local| local.trivial_only())
+                    .map(|local| local.target().name().to_owned()),
                 pool: BackendPool::new(targets, maximums)?,
                 object_admission: crate::service::transfer_limits::ObjectAdmissionState::new(
                     &crate::service::transfer_limits::TransferLimits::from_environment()?,
@@ -312,6 +330,11 @@ impl ConfiguredBackends {
         )?;
         let inner = Arc::get_mut(&mut replacement.inner).expect("exclusive routing construction");
         inner.pool = inner.pool.clone().retain_capacity(&current.inner.pool)?;
+        if let (Some(desired), Some(current)) =
+            (inner.trivial_pool.take(), &current.inner.trivial_pool)
+        {
+            inner.trivial_pool = Some(desired.retain_capacity(current)?);
+        }
         inner.object_admission = current.inner.object_admission.clone();
         inner.nomad_obligations = Arc::clone(&current.inner.nomad_obligations);
         inner.nomad_cleanup_cursor = Arc::clone(&current.inner.nomad_cleanup_cursor);
@@ -325,20 +348,40 @@ impl ConfiguredBackends {
 
     pub(crate) fn capacity_snapshot(
         &self,
-    ) -> Vec<(crate::backend::BackendTarget, usize, usize, bool)> {
-        let capacity = self.inner.pool.capacity_snapshot();
+    ) -> Vec<(
+        crate::backend::BackendTarget,
+        usize,
+        usize,
+        bool,
+        &'static str,
+    )> {
+        let capacity = self
+            .inner
+            .pool
+            .capacity_snapshot()
+            .into_iter()
+            .filter(|(target, _, _)| {
+                self.inner.trivial_only_backend.as_deref() != Some(target.name())
+            })
+            .map(|(target, maximum, active)| (target, maximum, active, "ordinary"))
+            .chain(
+                self.inner
+                    .trivial_pool
+                    .iter()
+                    .flat_map(|pool| pool.capacity_snapshot())
+                    .map(|(target, maximum, active)| (target, maximum, active, "trivial")),
+            );
         let schedulable = self
             .inner
             .schedulable_static_ssh
             .read()
             .unwrap_or_else(|p| p.into_inner());
         capacity
-            .into_iter()
-            .map(|(target, maximum, active)| {
+            .map(|(target, maximum, active, capacity_class)| {
                 let healthy = target.kind() != BackendKind::StaticSsh
                     || (schedulable.contains(target.name())
                         && self.inner.static_ssh_health.is_ready(target.name()));
-                (target, maximum, active, healthy)
+                (target, maximum, active, healthy, capacity_class)
             })
             .collect()
     }
@@ -566,6 +609,25 @@ pub struct BackendExecutor {
 }
 
 impl BackendExecutor {
+    // Keep the full inventory for admission and exact-target recovery, but never
+    // expose dedicated-only local capacity to ordinary routing or execution.
+    fn ordinary_target(&self, target: &crate::backend::BackendTarget) -> bool {
+        self.backends.inner.trivial_only_backend.as_deref() != Some(target.name())
+    }
+
+    fn trivial_pool(
+        &self,
+        build: &crate::build::BuildRequest,
+        required_features: &[&str],
+    ) -> Option<&BackendPool> {
+        self.backends.inner.trivial_pool.as_ref().filter(|pool| {
+            build.trivial_reason().is_some()
+                && pool
+                    .targets()
+                    .any(|target| target.supports(build.system(), required_features))
+        })
+    }
+
     fn reserve_with_producers(
         &self,
         system: &str,
@@ -573,6 +635,20 @@ impl BackendExecutor {
         producers: &[crate::persistence::OutputProducer],
         request_backend_counts: &std::collections::BTreeMap<String, usize>,
     ) -> io::Result<Option<crate::backend::BackendPermit>> {
+        if !self.backends.targets().any(|target| {
+            self.ordinary_target(target) && target.supports(system, required_features)
+        }) {
+            crate::service::metrics::backend_selection(
+                None,
+                None,
+                "failed",
+                Some("no_compatible_backend"),
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "compatible backend is unavailable",
+            ));
+        }
         self.backends
             .inner
             .pool
@@ -581,19 +657,20 @@ impl BackendExecutor {
                 required_features,
                 self.backends.inner.permit_wait,
                 |target| {
-                    target.kind() != BackendKind::StaticSsh
-                        || (self
-                            .backends
-                            .inner
-                            .schedulable_static_ssh
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .contains(target.name())
-                            && self
+                    self.ordinary_target(target)
+                        && (target.kind() != BackendKind::StaticSsh
+                            || (self
                                 .backends
                                 .inner
-                                .static_ssh_health
-                                .is_ready(target.name()))
+                                .schedulable_static_ssh
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .contains(target.name())
+                                && self
+                                    .backends
+                                    .inner
+                                    .static_ssh_health
+                                    .is_ready(target.name())))
                 },
                 |target| {
                     let bytes = producers
@@ -684,12 +761,36 @@ impl BuildBackend for BackendExecutor {
         execution: &BuildExecution<'_>,
         required_features: &[&str],
     ) -> io::Result<Option<crate::backend::BackendPermit>> {
+        if let Some(pool) = self.trivial_pool(execution.build(), required_features) {
+            return pool
+                .acquire(
+                    execution.build().system(),
+                    required_features,
+                    self.backends.inner.permit_wait,
+                )
+                .map(Some);
+        }
         self.reserve_with_producers(
             execution.build().system(),
             required_features,
             execution.producers(),
             execution.request_backend_counts(),
         )
+    }
+
+    fn selected_build_target(
+        &self,
+        build: &crate::build::BuildRequest,
+        required_features: &[&str],
+    ) -> io::Result<crate::backend::BackendTarget> {
+        if let Some(pool) = self.trivial_pool(build, required_features) {
+            return pool
+                .targets()
+                .next()
+                .cloned()
+                .ok_or_else(|| io::Error::other("trivial local backend is unavailable"));
+        }
+        self.selected_target(build.system(), required_features)
     }
 
     fn selected_target(
@@ -703,7 +804,8 @@ impl BuildBackend for BackendExecutor {
             .pool
             .targets()
             .filter(|target| {
-                target.supports(system, required_features)
+                self.ordinary_target(target)
+                    && target.supports(system, required_features)
                     && (target.kind() != BackendKind::StaticSsh
                         || (self
                             .backends
@@ -780,14 +882,33 @@ impl BuildBackend for BackendExecutor {
         logs: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         cancelled: &mut dyn FnMut() -> io::Result<bool>,
     ) -> io::Result<BuildResult> {
-        let target_name = execution
-            .target_name()
-            .ok_or_else(|| io::Error::other("selected backend is unavailable"))?;
-        let permit = self
-            .backends
-            .inner
-            .pool
-            .acquire_target(target_name, self.backends.inner.permit_wait)?;
+        let features = execution
+            .build()
+            .required_system_features()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let permit = if let Some(pool) = self.trivial_pool(execution.build(), &features) {
+            pool.acquire(
+                execution.build().system(),
+                &features,
+                self.backends.inner.permit_wait,
+            )?
+        } else {
+            let target_name = execution
+                .target_name()
+                .ok_or_else(|| io::Error::other("selected backend is unavailable"))?;
+            if self.backends.inner.trivial_only_backend.as_deref() == Some(target_name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "backend is reserved for trivial builds",
+                ));
+            }
+            self.backends
+                .inner
+                .pool
+                .acquire_target(target_name, self.backends.inner.permit_wait)?
+        };
         self.execute_reserved(execution, permit, logs, cancelled)
     }
 
@@ -798,6 +919,24 @@ impl BuildBackend for BackendExecutor {
         logs: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         cancelled: &mut dyn FnMut() -> io::Result<bool>,
     ) -> io::Result<BuildResult> {
+        if !self.ordinary_target(permit.target()) {
+            let features = execution
+                .build()
+                .required_system_features()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let eligible = permit.is_trivial()
+                && self
+                    .trivial_pool(execution.build(), &features)
+                    .is_some_and(|pool| pool.targets().any(|target| target == permit.target()));
+            if !eligible {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "backend is reserved for trivial builds",
+                ));
+            }
+        }
         self.database.wait_for_ownership()?;
         let target_name = permit.target().name().to_owned();
         let target_kind = permit.target().kind();
@@ -809,12 +948,21 @@ impl BuildBackend for BackendExecutor {
         execution.trace_context().set_parent(&execution_span);
         let _execution_entered = execution_span.enter();
         let mut execution = execution.clone();
+        execution.set_target_name(&target_name)?;
         let routed_trace_context = telchar_telemetry::TraceContext::capture_current();
         if routed_trace_context.trace_id().is_some() {
             execution.set_trace_context(routed_trace_context);
         }
         let execution = &execution;
         let started = std::time::Instant::now();
+        let _trivial_metrics = if permit.is_trivial() {
+            execution
+                .build()
+                .trivial_reason()
+                .map(crate::service::metrics::TrivialLocalExecution::start)
+        } else {
+            None
+        };
         tracing::debug!(
             event = "backend.execution.started",
             backend_name = target_name,
@@ -1126,7 +1274,7 @@ mod request_reservation_tests {
     fn configured_reservation_uses_request_counts_then_bytes_and_defaults_to_config_priority() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("service.toml");
-        std::fs::write(&path, "[backends.local]\nname = \"configured\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+        std::fs::write(&path, "route_trivial_local = false\n[backends.local]\nname = \"configured\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
         let config = ServiceConfig::load_from_default(&path).unwrap();
         let mut backends = ConfiguredBackends::new(&config, None).unwrap();
         Arc::get_mut(&mut backends.inner).unwrap().pool = BackendPool::new(
@@ -1194,5 +1342,530 @@ mod request_reservation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(configured.target().name(), "configured");
+    }
+}
+
+#[cfg(test)]
+mod trivial_local_tests {
+    use super::*;
+    use crate::build::BuildRequest;
+    use std::time::Duration;
+
+    fn configured(enabled: bool) -> (ServiceConfig, ConfiguredBackends) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("service.toml");
+        std::fs::write(&path, format!("route_trivial_local = {enabled}\nlocal_trivial_backend = 'gateway'\nlocal_trivial_slots = 2\n[backends.local]\nname = 'gateway'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n")).unwrap();
+        let config = ServiceConfig::load_from_default(&path).unwrap();
+        let mut backends = ConfiguredBackends::new(&config, None).unwrap();
+        let inner = Arc::get_mut(&mut backends.inner).unwrap();
+        inner.permit_wait = Duration::from_millis(1);
+        inner.pool = BackendPool::new(
+            vec![
+                config.local_backend().unwrap().target().clone(),
+                crate::backend::BackendTarget::new(
+                    "remote",
+                    BackendKind::Nomad,
+                    "x86_64-linux",
+                    ["kvm"],
+                )
+                .unwrap()
+                .with_selection_priority(100)
+                .unwrap(),
+                crate::backend::BackendTarget::new(
+                    "arm",
+                    BackendKind::Nomad,
+                    "aarch64-linux",
+                    [] as [&str; 0],
+                )
+                .unwrap(),
+            ],
+            vec![1, 4, 1],
+        )
+        .unwrap();
+        (config, backends)
+    }
+
+    fn executor(backends: ConfiguredBackends) -> BackendExecutor {
+        backends
+            .executor(
+                crate::persistence::Database::connect("postgresql://127.0.0.1:1/unused").unwrap(),
+                Arc::new(crate::shared_build::SharedBuildRegistry::new()),
+            )
+            .unwrap()
+    }
+
+    fn build(
+        backends: &ConfiguredBackends,
+        system: &str,
+        trivial: bool,
+        features: &str,
+    ) -> BuildRequest {
+        let contents = format!(
+            "Derive([(\"out\",\"/nix/store/11111111111111111111111111111111-trivial\",\"\",\"\")],[],[],\"{system}\",\"/bin/sh\",[],[(\"out\",\"/nix/store/11111111111111111111111111111111-trivial\"),(\"preferLocalBuild\",\"{}\"),(\"requiredSystemFeatures\",\"{features}\")])",
+            u8::from(trivial)
+        );
+        BuildRequest::from_stored_derivation(
+            b"/nix/store/00000000000000000000000000000000-trivial.drv",
+            contents.as_bytes(),
+            &backends.targets().cloned().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn trivial_provisional_selection_uses_local_before_remote_profile_validation() {
+        let (_, backends) = configured(true);
+        let build = build(&backends, "x86_64-linux", true, "");
+        let executor = executor(backends);
+        assert_eq!(
+            executor.selected_build_target(&build, &[]).unwrap().name(),
+            "gateway"
+        );
+    }
+
+    fn trivial_only_configured() -> (ServiceConfig, ConfiguredBackends) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("service.toml");
+        std::fs::write(&path, "local_trivial_backend = 'gateway'\n[backends.local]\nname = 'gateway'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\ntrivial_only = true\n").unwrap();
+        let config = ServiceConfig::load_from_default(&path).unwrap();
+        let mut backends = ConfiguredBackends::new(&config, None).unwrap();
+        Arc::get_mut(&mut backends.inner).unwrap().permit_wait = Duration::from_millis(1);
+        (config, backends)
+    }
+
+    #[test]
+    fn default_and_explicit_false_keep_ordinary_local_capacity() {
+        for enabled in [true, false] {
+            for option in ["", "trivial_only = false\n"] {
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("service.toml");
+                std::fs::write(&path, format!("route_trivial_local = {enabled}\nlocal_trivial_backend = 'gateway'\n[backends.local]\nname = 'gateway'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n{option}")).unwrap();
+                let config = ServiceConfig::load_from_default(&path).unwrap();
+                let backends = ConfiguredBackends::new(&config, None).unwrap();
+                let ordinary = build(&backends, "x86_64-linux", false, "");
+                let executor = executor(backends);
+                assert_eq!(
+                    executor
+                        .selected_build_target(&ordinary, &[])
+                        .unwrap()
+                        .name(),
+                    "gateway"
+                );
+                let execution =
+                    BuildExecution::new("request", &ordinary, Duration::from_secs(1)).unwrap();
+                let permit = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+                assert_eq!(permit.target().name(), "gateway");
+                assert!(!permit.is_trivial());
+            }
+        }
+    }
+
+    #[test]
+    fn trivial_only_local_retains_admission_recovery_and_dedicated_capacity() {
+        use crate::shared_build::recovery::RecoveryBackend;
+        let (_, backends) = trivial_only_configured();
+        assert_eq!(backends.targets().count(), 1);
+        assert_eq!(
+            backends.capabilities("gateway"),
+            Some((BackendKind::Local, BackendKind::Local.capabilities()))
+        );
+        let ordinary = build(&backends, "x86_64-linux", false, "");
+        assert!(ordinary.trivial_reason().is_none());
+        let trivial = build(&backends, "x86_64-linux", true, "");
+        assert!(trivial.trivial_reason().is_some());
+        let incompatible = build(&configured(true).1, "x86_64-linux", true, "kvm");
+        let mut executor = executor(backends);
+        assert_eq!(
+            executor.compatible_live_log_queue_bytes("x86_64-linux", &[]),
+            64 * 1024
+        );
+        for request in [&ordinary, &incompatible] {
+            let features = request
+                .required_system_features()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                executor
+                    .selected_build_target(request, &features)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+            let mut execution =
+                BuildExecution::new("request", request, Duration::from_secs(1)).unwrap();
+            execution.set_target_name("gateway").unwrap();
+            assert_eq!(
+                executor
+                    .reserve_build(&execution, &features)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                executor.execute(&execution).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        assert!(executor.selected_target("x86_64-linux", &[]).is_err());
+        assert_eq!(
+            executor
+                .reserve_target("x86_64-linux", &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(executor.selected_target("aarch64-linux", &[]).is_err());
+        let execution = BuildExecution::new("gateway", &trivial, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            executor
+                .selected_build_target(&trivial, &[])
+                .unwrap()
+                .name(),
+            "gateway"
+        );
+        let permit = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+        assert_eq!(permit.target().name(), "gateway");
+        assert!(permit.is_trivial());
+    }
+
+    #[test]
+    fn autoscaling_capacity_tracks_independent_trivial_occupancy_and_strict_exclusion() {
+        for strict in [false, true] {
+            let (config, backends) = if strict {
+                trivial_only_configured()
+            } else {
+                configured(true)
+            };
+            let trivial = build(&backends, "x86_64-linux", true, "");
+            let executor = executor(backends.clone());
+            let execution =
+                BuildExecution::new("trivial", &trivial, Duration::from_secs(1)).unwrap();
+            let permit = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+            let snapshot = backends.capacity_snapshot();
+            let local = snapshot
+                .iter()
+                .filter(|(target, _, _, _, _)| target.name() == "gateway")
+                .collect::<Vec<_>>();
+            assert_eq!(local.len(), if strict { 1 } else { 2 });
+            let dedicated = local.iter().find(|entry| entry.4 == "trivial").unwrap();
+            assert_eq!(dedicated.2, 1);
+            if !strict {
+                assert_eq!(
+                    local.iter().find(|entry| entry.4 == "ordinary").unwrap().2,
+                    0
+                );
+            }
+            let replacement = ConfiguredBackends::new(&config, None)
+                .unwrap()
+                .retain_runtime_state(&config, &backends)
+                .unwrap();
+            assert_eq!(
+                replacement
+                    .capacity_snapshot()
+                    .iter()
+                    .find(|entry| entry.4 == "trivial")
+                    .unwrap()
+                    .2,
+                1
+            );
+            drop(permit);
+            assert_eq!(
+                replacement
+                    .capacity_snapshot()
+                    .iter()
+                    .find(|entry| entry.4 == "trivial")
+                    .unwrap()
+                    .2,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn trivial_only_reserved_execution_rejects_reused_or_ordinary_permits() {
+        let (_, backends) = trivial_only_configured();
+        let trivial = build(&backends, "x86_64-linux", true, "");
+        let ordinary = build(&backends, "x86_64-linux", false, "");
+        let incompatible = build(&configured(true).1, "x86_64-linux", true, "kvm");
+        let mut executor = executor(backends.clone());
+        let trivial_execution =
+            BuildExecution::new("trivial", &trivial, Duration::from_secs(1)).unwrap();
+        for request in [&ordinary, &incompatible] {
+            let permit = executor
+                .reserve_build(&trivial_execution, &[])
+                .unwrap()
+                .unwrap();
+            let execution =
+                BuildExecution::new("request", request, Duration::from_secs(1)).unwrap();
+            let error = executor
+                .execute_reserved(&execution, permit, &mut |_| Ok(()), &mut || Ok(false))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(error.to_string(), "backend is reserved for trivial builds");
+        }
+        let pool = BackendPool::new(backends.targets().cloned().collect(), vec![1]).unwrap();
+        let permit = pool
+            .acquire_target("gateway", Duration::from_millis(1))
+            .unwrap();
+        assert!(!permit.is_trivial());
+        let error = executor
+            .execute_reserved(&trivial_execution, permit, &mut |_| Ok(()), &mut || {
+                Ok(false)
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(error.to_string(), "backend is reserved for trivial builds");
+    }
+
+    #[test]
+    fn trivial_only_local_never_fills_in_for_busy_or_unready_remote() {
+        let (config, mut backends) = trivial_only_configured();
+        let remote = crate::backend::BackendTarget::new(
+            "remote",
+            BackendKind::StaticSsh,
+            "x86_64-linux",
+            ["kvm"],
+        )
+        .unwrap();
+        let inner = Arc::get_mut(&mut backends.inner).unwrap();
+        inner.pool = BackendPool::new(
+            vec![config.local_backend().unwrap().target().clone(), remote],
+            vec![1, 1],
+        )
+        .unwrap();
+        inner.static_ssh_health = crate::backend::static_ssh::StaticSshHealth::from_states(
+            &[],
+            [(
+                "remote",
+                crate::backend::static_ssh::StaticSshHealthState::Ready,
+            )],
+        );
+        inner
+            .schedulable_static_ssh
+            .write()
+            .unwrap()
+            .insert("remote".to_owned());
+        let ordinary = build(&backends, "x86_64-linux", false, "");
+        let trivial = build(&backends, "x86_64-linux", true, "");
+        let incompatible = build(&backends, "x86_64-linux", true, "kvm");
+        let arm = build(&configured(true).1, "aarch64-linux", true, "");
+        let executor = executor(backends.clone());
+        assert_eq!(
+            executor
+                .selected_build_target(&ordinary, &[])
+                .unwrap()
+                .name(),
+            "remote"
+        );
+        assert_eq!(
+            executor
+                .selected_build_target(&incompatible, &["kvm"])
+                .unwrap()
+                .name(),
+            "remote"
+        );
+        assert!(executor.selected_build_target(&arm, &[]).is_err());
+        let held = executor
+            .reserve_target("x86_64-linux", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.target().name(), "remote");
+        assert_eq!(
+            executor
+                .reserve_target("x86_64-linux", &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let mut ordinary_execution =
+            BuildExecution::new("ordinary", &ordinary, Duration::from_secs(1)).unwrap();
+        ordinary_execution.set_request_backend_counts(std::collections::BTreeMap::from([(
+            "gateway".to_owned(),
+            10,
+        )]));
+        assert_eq!(
+            executor
+                .reserve_build(&ordinary_execution, &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let execution = BuildExecution::new("gateway", &trivial, Duration::from_secs(1)).unwrap();
+        assert!(
+            executor
+                .reserve_build(&execution, &[])
+                .unwrap()
+                .unwrap()
+                .is_trivial()
+        );
+        drop(held);
+        backends.static_ssh_scheduling().write().unwrap().clear();
+        assert!(executor.selected_target("x86_64-linux", &[]).is_err());
+        assert_eq!(
+            executor
+                .reserve_target("x86_64-linux", &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+    }
+
+    #[test]
+    fn trivial_pins_despite_remote_priority_locality_and_full_normal_capacity() {
+        let (_, backends) = configured(true);
+        let build = build(&backends, "x86_64-linux", true, "");
+        let ordinary = backends
+            .inner
+            .pool
+            .acquire_target("gateway", Duration::from_millis(1))
+            .unwrap();
+        let executor = executor(backends);
+        let mut execution = BuildExecution::new("trivial", &build, Duration::from_secs(1)).unwrap();
+        execution.set_request_backend_counts(std::collections::BTreeMap::from([(
+            "remote".to_owned(),
+            10,
+        )]));
+        execution.set_producers(vec![crate::persistence::OutputProducer {
+            backend_name: "remote".to_owned(),
+            backend_kind: BackendKind::Nomad,
+            location: None,
+            nar_size: u64::MAX,
+        }]);
+        let first = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+        let second = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+        assert_eq!(first.target().name(), "gateway");
+        assert_eq!(second.target().name(), "gateway");
+        assert_eq!(
+            executor.reserve_build(&execution, &[]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut,
+            "must not spill onto remote when dedicated slots are full"
+        );
+        drop(first);
+        let resumed = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+        assert_eq!(resumed.target().name(), "gateway");
+        drop((ordinary, second, resumed));
+    }
+
+    #[test]
+    fn trivial_slots_do_not_consume_normal_slots_and_survive_reload() {
+        let (config, backends) = configured(true);
+        let build = build(&backends, "x86_64-linux", true, "");
+        let execution = BuildExecution::new("trivial", &build, Duration::from_secs(1)).unwrap();
+        let first = executor(backends.clone())
+            .reserve_build(&execution, &[])
+            .unwrap()
+            .unwrap();
+        let second = executor(backends.clone())
+            .reserve_build(&execution, &[])
+            .unwrap()
+            .unwrap();
+        let ordinary = backends
+            .inner
+            .pool
+            .acquire_target("gateway", Duration::from_millis(1))
+            .unwrap();
+        let mut reloaded = ConfiguredBackends::new(&config, None)
+            .unwrap()
+            .retain_runtime_state(&config, &backends)
+            .unwrap();
+        Arc::get_mut(&mut reloaded.inner).unwrap().permit_wait = Duration::from_millis(1);
+        let reloaded = executor(reloaded);
+        assert_eq!(
+            reloaded.reserve_build(&execution, &[]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(first);
+        assert_eq!(
+            reloaded
+                .reserve_build(&execution, &[])
+                .unwrap()
+                .unwrap()
+                .target()
+                .name(),
+            "gateway"
+        );
+        drop((second, ordinary));
+    }
+
+    #[test]
+    fn public_execute_path_waits_for_dedicated_capacity_without_remote_spillover() {
+        let (_, backends) = configured(true);
+        let build = build(&backends, "x86_64-linux", true, "");
+        let mut execution = BuildExecution::new("trivial", &build, Duration::from_secs(1)).unwrap();
+        execution.set_target_name("remote").unwrap();
+        let mut executor = executor(backends);
+        let first = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+        let second = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+        let error = executor
+            .execute_with_logs(&execution, &mut |_| Ok(()), &mut || Ok(false))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop((first, second));
+    }
+
+    #[test]
+    fn disabled_public_execute_path_preserves_the_exact_selected_target() {
+        let (_, backends) = configured(false);
+        let build = build(&backends, "x86_64-linux", true, "");
+        let mut execution =
+            BuildExecution::new("ordinary", &build, Duration::from_secs(1)).unwrap();
+        execution.set_target_name("gateway").unwrap();
+        let held = backends
+            .inner
+            .pool
+            .acquire_target("gateway", Duration::from_millis(1))
+            .unwrap();
+        let error = executor(backends)
+            .execute_with_logs(&execution, &mut |_| Ok(()), &mut || Ok(false))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+    }
+
+    #[test]
+    fn admitted_builtin_fetch_uses_dedicated_local_capacity() {
+        let (_, backends) = configured(true);
+        let contents = br#"Derive([("out","/nix/store/11111111111111111111111111111111-trivial","sha256","0000000000000000000000000000000000000000000000000000000000000000")],[],[],"builtin","builtin:fetchurl",[],[("out","/nix/store/11111111111111111111111111111111-trivial")])"#;
+        let build = BuildRequest::from_stored_derivation(
+            b"/nix/store/00000000000000000000000000000000-trivial.drv",
+            contents,
+            &backends.targets().cloned().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let execution = BuildExecution::new("builtin", &build, Duration::from_secs(1)).unwrap();
+        let permit = executor(backends)
+            .reserve_build(&execution, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(permit.target().name(), "gateway");
+        assert!(permit.is_trivial());
+    }
+
+    #[test]
+    fn nontrivial_incompatible_and_disabled_requests_keep_ordinary_routing() {
+        for (enabled, system, trivial, features, expected) in [
+            (true, "x86_64-linux", false, "", "remote"),
+            (true, "aarch64-linux", true, "", "arm"),
+            (true, "x86_64-linux", true, "kvm", "remote"),
+            (false, "x86_64-linux", true, "", "remote"),
+        ] {
+            let (_, backends) = configured(enabled);
+            let build = build(&backends, system, trivial, features);
+            let execution =
+                BuildExecution::new("fallback", &build, Duration::from_secs(1)).unwrap();
+            let permit = executor(backends)
+                .reserve_build(
+                    &execution,
+                    &if features.is_empty() {
+                        vec![]
+                    } else {
+                        vec![features]
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(permit.target().name(), expected);
+        }
     }
 }
