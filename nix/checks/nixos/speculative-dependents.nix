@@ -58,12 +58,20 @@ harness.mkStaticSshBuildTest {
     nix = ssh + "nix --extra-experimental-features nix-command --option substituters \"\" "
     store = "ssh-ng://telchar-ingress@gateway"
     query = "sudo -u postgres psql -d telchar-ingress -Atc "
-    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "restart", "restart-discard"]:
+    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-discard"]:
+        print("SPECULATIVE_SAMPLE " + sample, flush=True)
         enabled = sample != "disabled"
-        failed = sample == "discard"
+        failed = sample.startswith("discard")
         gateway.succeed("systemctl stop telchar-daemon; cp /etc/telchar/telchar.toml /var/lib/telchar-gates/config-base")
         gateway.succeed("printf 'direct_store_speculative_dependents = " + str(enabled).lower() + "\\n' > /var/lib/telchar-gates/config; cat /var/lib/telchar-gates/config-base >> /var/lib/telchar-gates/config; cp /var/lib/telchar-gates/config /var/lib/telchar-gates/config-base")
         gateway.succeed("mkdir -p /run/systemd/system/telchar-daemon.service.d; printf '[Service]\\nEnvironment=TELCHAR_CONFIG=/var/lib/telchar-gates/config\\n' > /run/systemd/system/telchar-daemon.service.d/speculative.conf; systemctl daemon-reload; rm -f /var/lib/telchar-gates/parent-collecting /var/lib/telchar-gates/parent-release; mkfifo /var/lib/telchar-gates/parent-release; chown telchar-ingress:telchar /var/lib/telchar-gates/config /var/lib/telchar-gates/parent-release; systemctl start telchar-daemon")
+        policy = {
+            "discard-keep-going": 'direct_store_keep_going = true\\n',
+            "discard-stop": 'direct_store_continue_after_failure = false\\n',
+            "discard-cancel": 'running_disconnect_policy = "cancel-running"\\n',
+        }.get(sample, "")
+        if policy:
+            gateway.succeed("systemctl stop telchar-daemon; printf %b " + quote(policy) + " > /var/lib/telchar-gates/policy; cat /var/lib/telchar-gates/config >> /var/lib/telchar-gates/policy; cp /var/lib/telchar-gates/policy /var/lib/telchar-gates/config; chown telchar-ingress:telchar /var/lib/telchar-gates/config; systemctl start telchar-daemon")
         if sample == "saturated":
             gateway.succeed("systemctl stop telchar-daemon; sed -i 's/maximum_concurrent_builds = 3/maximum_concurrent_builds = 1/' /var/lib/telchar-gates/config; systemctl start telchar-daemon")
         gateway.succeed("systemctl stop telchar-daemon; printf '\\n[post_build_hook]\\nexecutable = \"${hook}\"\\n' >> /var/lib/telchar-gates/config; systemctl start telchar-daemon")
