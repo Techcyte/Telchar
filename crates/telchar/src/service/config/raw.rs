@@ -210,6 +210,8 @@ pub(super) struct RawLocalBackendConfig {
 
 #[derive(Default, Deserialize)]
 pub(super) struct RawSshConfig {
+    pub(super) input_source: Option<InputSource>,
+    pub(super) input_substitution_timeout_seconds: Option<u64>,
     pub(super) system: Option<String>,
     pub(super) supported_features: Option<Vec<String>>,
     pub(super) maximum_concurrent_builds: Option<usize>,
@@ -228,6 +230,8 @@ pub(super) struct RawSshConfig {
 
 #[derive(Deserialize)]
 pub(super) struct RawSshBackendConfig {
+    pub(super) input_source: Option<InputSource>,
+    pub(super) input_substitution_timeout_seconds: Option<u64>,
     pub(super) source: String,
     pub(super) region: Option<String>,
     pub(super) address: Option<Ec2Address>,
@@ -261,6 +265,8 @@ pub(super) struct RawSshBackendConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawSshHostConfig {
+    pub(super) input_source: Option<InputSource>,
+    pub(super) input_substitution_timeout_seconds: Option<u64>,
     pub(super) address: String,
     pub(super) port: Option<u16>,
     pub(super) system: Option<String>,
@@ -279,6 +285,8 @@ pub(super) struct RawSshHostConfig {
 
 #[derive(Clone, Default, Deserialize)]
 pub(super) struct RawNomadConfig {
+    pub(super) input_source: Option<InputSource>,
+    pub(super) input_substitution_timeout_seconds: Option<u64>,
     pub(super) system: Option<String>,
     pub(super) supported_features: Option<Vec<String>>,
     pub(super) maximum_concurrent_builds: Option<usize>,
@@ -317,6 +325,8 @@ pub(super) struct RawNomadConfig {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawNomadBackendConfig {
+    pub(super) input_source: Option<InputSource>,
+    pub(super) input_substitution_timeout_seconds: Option<u64>,
     pub(super) system: Option<String>,
     pub(super) supported_features: Option<Vec<String>>,
     pub(super) maximum_concurrent_builds: Option<usize>,

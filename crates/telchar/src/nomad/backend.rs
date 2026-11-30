@@ -1449,6 +1449,8 @@ fn render_job_at<S: AsRef<str>>(
         "Config": Value::Object(config.driver_config().clone()),
         "Resources": render_resources(profile.resources()),
         "Env": {
+            "TELCHAR_INPUT_SOURCE": config.input_source().as_str(),
+            "TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS": config.input_substitution_timeout().as_secs().to_string(),
             "TELCHAR_TRANSFER_ENDPOINT": config.transfer_endpoint(),
             "TELCHAR_TRANSFER_COMPRESSION": config.transfer_compression().as_str(),
             "TELCHAR_NIX_STORE_URI": config.store().uri(),

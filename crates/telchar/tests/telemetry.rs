@@ -92,6 +92,20 @@ fn assert_grpc_signals(collector: &Collector, stderr: &str) {
             "missing OTLP metric {expected}: {names:?}"
         );
     }
+    for (kind, source, bytes) in [
+        ("static_ssh", "substituters", 17),
+        ("static_ssh", "gateway", 23),
+        ("nomad", "substituters", 31),
+        ("nomad", "gateway", 47),
+    ] {
+        let attributes = [
+            ("backend_kind", kind),
+            ("backend_name", "smoke"),
+            ("source", source),
+        ];
+        collector.assert_sum_attributes("telchar.backend.input.paths", &attributes, 1);
+        collector.assert_sum_attributes("telchar.backend.input.nar_bytes", &attributes, bytes);
+    }
     collector.assert_metric_attributes_are_bounded();
 }
 

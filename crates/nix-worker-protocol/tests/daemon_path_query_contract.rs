@@ -81,6 +81,43 @@ fn connected(response: Vec<u8>) -> WorkerClient<ScriptedStream> {
 }
 
 #[test]
+fn query_valid_paths_consumes_substitution_activity_result_type_and_fields() {
+    let mut response = Vec::new();
+    // Nix TunnelLogger::result: activity id, ResultType, then typed fields.
+    integer(&mut response, nix_worker_protocol::STDERR_RESULT);
+    integer(&mut response, 42);
+    integer(&mut response, 101); // resProgress
+    integer(&mut response, 2);
+    integer(&mut response, 0); // integer field
+    integer(&mut response, 17);
+    integer(&mut response, 1); // string field
+    byte_string(&mut response, b"substitution progress");
+    integer(&mut response, STDERR_LAST);
+    integer(&mut response, 1);
+    byte_string(&mut response, PATH);
+    integer(&mut response, STDERR_LAST);
+    integer(&mut response, 1);
+    let mut client = connected(response);
+    assert_eq!(
+        client.query_valid_paths(&[PATH.to_vec()], true).unwrap(),
+        vec![PATH.to_vec()]
+    );
+    assert!(
+        client.is_valid_path(PATH).unwrap(),
+        "next operation stays aligned"
+    );
+
+    let mut exact = expected_handshake();
+    integer(&mut exact, 31);
+    integer(&mut exact, 1);
+    byte_string(&mut exact, PATH);
+    integer(&mut exact, 1);
+    integer(&mut exact, 1);
+    byte_string(&mut exact, PATH);
+    assert_eq!(client.into_inner().output, exact);
+}
+
+#[test]
 fn is_valid_path_matches_exact_wire_and_strict_boolean() {
     for (wire, expected) in [(0, false), (1, true)] {
         let mut response = Vec::new();

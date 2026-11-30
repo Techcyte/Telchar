@@ -95,6 +95,27 @@ Truncation counters show slow readers without client/build labels. Concurrent di
 
 Attributes are operator-bounded `backend.name`, `backend.kind`, and bounded `outcome`/`failure_class`. Use permit utilization/wait for capacity pressure. Same-request completion counts precede producer-byte locality within a configured priority tier, but only compatible available capacity is preferred; a busy preferred backend permits spreading. Request history is process-local, not a metric label or durable affinity promise. `failure_class=no_compatible_backend` means missing compatible capacity, not saturation; `backend_unavailable` means configured compatible SSH capacity is not ready. SSH health gauges have no host labels.
 
+### Worker input sources
+
+| Instrument | Kind | Unit | Meaning |
+| --- | --- | --- | --- |
+| `telchar.backend.input.paths` | counter | `{path}` | Successfully supplied missing worker input paths by source. |
+| `telchar.backend.input.nar_bytes` | counter | `By` | Admitted uncompressed NAR sizes of those paths. |
+
+Attributes are `backend_kind` (`static_ssh` or `nomad`), operator-bounded
+`backend_name`, and `source` (`gateway` or `substituters`). These spellings differ
+from the older dotted backend attributes above. SSH emits in `service.name=telchar`;
+Nomad emits in `service.name=telchar-nomad-worker`, with the configured backend name,
+not an allocation ID. Aggregate both services to compare sources.
+
+Already-valid worker paths are not counted. Substituter counts use post-attempt
+validity, including partial success before an error; gateway counts require
+successful upload/import. Retransfer after later eviction counts again. Bytes are
+metadata NAR sizes, not downloaded HTTP bytes, compression savings or transport
+framing. Counts may exist for staging followed by a failed build; they are not
+build-success counters. A cache miss has no substituter bytes and does not prevent
+gateway fallback. No path, cache URL, credential, or build identity is a label.
+
 ## Allocation worker
 
 | Instrument | Kind | Unit | Meaning |

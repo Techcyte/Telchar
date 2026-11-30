@@ -249,6 +249,8 @@ fn renders_operator_selected_driver_and_stable_backend_bound_job() {
         r#"
 [[backends.nomad]]
 [backends.nomad.nomad-arm]
+input_source = "substituters"
+input_substitution_timeout_seconds = 17
 system = "aarch64-linux"
 supported_features = ["big-parallel", "telchar-ci", "telchar-memory"]
 maximum_concurrent_builds = 4
@@ -550,6 +552,11 @@ args = ["--stdio"]
     assert_eq!(environment["TELCHAR_JOB_ID"], first);
     assert_eq!(environment["TELCHAR_TASK"], "build");
     assert_eq!(environment["TELCHAR_TRANSFER_COMPRESSION"], "zstd");
+    assert_eq!(environment["TELCHAR_INPUT_SOURCE"], "substituters");
+    assert_eq!(
+        environment["TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS"],
+        "17"
+    );
     assert_eq!(
         environment["TELCHAR_SHARED_BUILD_DIGEST"],
         URL_SAFE_NO_PAD.encode(Sha256::digest(b"shared-build-key"))

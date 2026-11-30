@@ -103,8 +103,28 @@ impl LocalBackendConfig {
     }
 }
 
+/// Controls only the byte source for admitted worker inputs.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum InputSource {
+    #[default]
+    Gateway,
+    Substituters,
+}
+
+impl InputSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::Substituters => "substituters",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticSshBackendConfig {
+    pub(super) input_source: InputSource,
+    pub(super) input_substitution_timeout: Duration,
     pub(super) maximum_connections: usize,
     pub(super) target: BackendTarget,
     pub(super) maximum_concurrent_builds: usize,
@@ -119,6 +139,14 @@ pub struct StaticSshBackendConfig {
 }
 
 impl StaticSshBackendConfig {
+    pub fn input_source(&self) -> InputSource {
+        self.input_source
+    }
+
+    pub fn input_substitution_timeout(&self) -> Duration {
+        self.input_substitution_timeout
+    }
+
     pub fn maximum_connections(&self) -> usize {
         self.maximum_connections
     }
@@ -136,6 +164,8 @@ impl StaticSshBackendConfig {
         discovery: &StaticSshConsulConfig,
     ) -> Self {
         Self {
+            input_source: discovery.input_source,
+            input_substitution_timeout: discovery.input_substitution_timeout,
             target,
             maximum_concurrent_builds,
             maximum_connections: discovery.maximum_connections,
@@ -265,6 +295,8 @@ impl StaticSshEc2Config {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticSshConsulConfig {
+    pub(super) input_source: InputSource,
+    pub(super) input_substitution_timeout: Duration,
     pub(super) maximum_connections: usize,
     pub(super) name: String,
     pub(super) system: String,
@@ -287,6 +319,14 @@ pub struct StaticSshConsulConfig {
 }
 
 impl StaticSshConsulConfig {
+    pub fn input_source(&self) -> InputSource {
+        self.input_source
+    }
+
+    pub fn input_substitution_timeout(&self) -> Duration {
+        self.input_substitution_timeout
+    }
+
     pub fn maximum_connections(&self) -> usize {
         self.maximum_connections
     }
@@ -745,6 +785,8 @@ pub struct NomadTaskTemplate {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NomadBackendConfig {
+    pub(super) input_source: InputSource,
+    pub(super) input_substitution_timeout: Duration,
     pub(super) target: BackendTarget,
     pub(super) maximum_concurrent_builds: usize,
     pub(super) max_retries: usize,
@@ -777,6 +819,14 @@ pub struct NomadBackendConfig {
 }
 
 impl NomadBackendConfig {
+    pub fn input_source(&self) -> InputSource {
+        self.input_source
+    }
+
+    pub fn input_substitution_timeout(&self) -> Duration {
+        self.input_substitution_timeout
+    }
+
     pub fn target(&self) -> &BackendTarget {
         &self.target
     }

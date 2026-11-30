@@ -145,6 +145,28 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub(super) fn substitute(&mut self, paths: &[Vec<u8>], timeout: Duration) -> io::Result<()> {
+        let control = self.control.clone();
+        crate::store::input_source::interrupt_at(
+            Instant::now() + timeout,
+            move || {
+                control
+                    .child
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .kill_and_reap();
+            },
+            || {
+                let valid = self
+                    .remote
+                    .as_mut()
+                    .expect("connected worker")
+                    .query_valid_paths(paths, true)?;
+                crate::store::input_source::validate_valid_paths(paths, &valid)
+            },
+        )
+    }
+
     pub(super) fn prepare(
         lease: &mut Lease,
         config: &StaticSshBackendConfig,

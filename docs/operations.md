@@ -202,6 +202,56 @@ Failure procedure:
 
 A gateway-store interruption rejects store-dependent operations. Restore the Nix daemon first, then replace the Telchar process so all long-lived store clients reconnect cleanly.
 
+## Worker input sources
+
+SSH and Nomad backend TOML accepts:
+
+```toml
+input_source = "gateway" # default; alternatively "substituters"
+input_substitution_timeout_seconds = 60
+```
+
+These are operator-owned backend settings, not client `SetOptions`. SSH settings
+cascade from group to pool to host (including discovery pool inheritance); Nomad
+settings cascade from group to named backend. Restart to change existing backend
+policy; SIGHUP is not arbitrary backend configuration reload. Timeouts must be
+positive and at most 604800 seconds (seven days).
+
+`gateway` preserves the existing missing-input upload behavior. `substituters`
+first checks worker validity, asks its Nix daemon to substitute only missing
+admitted paths using `QueryValidPaths(substitute=true)`, then rechecks validity
+without substitution. Only still-invalid paths are uploaded from the gateway.
+Cache misses, substitution errors and deadline expiry must fall back to the
+gateway; the uncertain substitution connection is discarded, never reused for a
+build. This is input staging, not an execution retry. Already valid worker paths
+need neither source. Exact admitted closure paths and normal output validation
+remain authoritative; this does not build missing derivations or discover extra
+inputs from cache metadata.
+
+Configure reachable substituters, trusted cache keys and protected credentials
+on the **worker daemon**, not on the stock client or in submitted derivations.
+The gateway still needs the admitted input closure and retains it normally; this
+option reduces gateway-to-worker NAR traffic, not client-to-gateway admission.
+Gateway output `EnsurePath` substitution is independent and unchanged. Require
+trusted cache signatures; do not disable verification to enable this option.
+
+For Nomad, Telchar renders `TELCHAR_INPUT_SOURCE` and
+`TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS` into the build task. Do not override
+reserved `TELCHAR_*` environment variables. Use a persistent host daemon or prepare
+allocation-local daemon configuration in an operator-owned prestart task. Input
+substitution consumes worker setup time and the overall callback connection
+lifetime; size `setup_timeout_seconds`, `transfer_idle_timeout_seconds`, and
+`maximum_connection_lifetime_seconds` to permit both the attempt and gateway
+fallback. The worker caps the attempt by remaining connection lifetime; the
+configured substitution timeout does not extend setup or transfer deadlines.
+
+[Input-source counters](metrics.md#worker-input-sources) separate successful NAR
+paths/bytes by source. SSH emits them in the gateway process; Nomad emits them in
+the allocation worker, so collect both services. They are uncompressed NAR sizes,
+not HTTP, SSH, WebSocket or compressed wire bytes. Inspect fallback events
+`static_ssh.input_substitution.fallback` and `worker.input_substitution.fallback`
+without logging cache URLs or credentials.
+
 ## Stores and retention
 
 The gateway Nix daemon handles closure queries, NAR import/export, builds, `EnsurePath` substitution, and GC roots; authorize the Telchar account for these operations. Configure substituters, cache credentials, trusted keys, and store registration there. Telchar imports preserve signatures but explicitly skip signature checking; daemon signature policy does not override that flag. Authenticated clients can upload input-addressed paths reused by other clients. Hash/metadata validation is not proof of execution; see the [security boundary](design.md#security-boundary).

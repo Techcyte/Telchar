@@ -133,6 +133,35 @@ With a post-build hook configured, each durable success records an attempt-scope
 
 ## Backends
 
+### Worker input source policy
+
+Static SSH and Nomad default to `input_source = "gateway"`: only invalid worker
+inputs are uploaded. Opt-in `substituters` changes byte source, not admitted-path
+authority. Query worker validity, request substitution of missing admitted paths
+through its configured daemon, recheck validity without substitution, and supply
+all remaining paths from the gateway. The substitution attempt defaults to a
+60-second deadline; errors/expiry discard the uncertain connection and fall back,
+not fail for an input already available at the gateway. No execution retry,
+scheduler change, client protocol change or migration is involved.
+
+The gateway retains its full admitted closure. Cache contents never expand the
+manifest or change hashes, references, transfer bounds, or output validation.
+Preexisting valid paths are excluded from source counters; supplied paths count
+admitted uncompressed NAR sizes. SSH counts in the gateway, Nomad in its worker.
+Worker substitution is distinct from gateway expected-output `EnsurePath`.
+See [operations](operations.md#worker-input-sources) for inheritance, timeout and
+worker-daemon setup and [compatibility](compatibility.md#worker-input-sources)
+for supported boundaries. This uses stock Nix's builder-substitution mechanism.
+
+Bulk SSH uploads, authenticated connection reuse and independent per-NAR Nomad
+compression preserve existing validation and transfer limits; see
+[SSH operations](operations.md#static-ssh-readiness) and
+[Nomad compression](nomad.md#per-nar-transfer-compression).
+Transfer design investigation was informed by Mic92's MIT-licensed
+[nix-grpc-store latency analysis](https://github.com/Mic92/nix-grpc-store/blob/576c2ad06b765c62b5a7650dbc8392ca757f6985/docs/latency.md)
+and [protocol](https://github.com/Mic92/nix-grpc-store/blob/576c2ad06b765c62b5a7650dbc8392ca757f6985/proto/nix_remote.proto),
+Copyright (c) 2026 Jörg Thalheim; no code was copied.
+
 ### Local
 
 Sends `BuildDerivation` to the configured gateway-side Nix daemon, with connection-bound cancellation.

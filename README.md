@@ -20,6 +20,12 @@ Limits:
 - TLS termination and binary caches belong to the deployment.
 - [Autoscaling signals](docs/metrics.md#autoscaling-signals) expose demand/capacity; external operators own scaling and draining.
 
+SSH and Nomad backends default to gateway-supplied inputs. Operators can opt into
+`input_source = "substituters"` to try the worker daemon's configured caches first,
+then fetch remaining admitted paths from the gateway. The substitution attempt
+has `input_substitution_timeout_seconds = 60` by default; cache policy and
+credentials remain worker-owned. See [worker input sources](docs/operations.md#worker-input-sources).
+
 See [compatibility](docs/compatibility.md) for tested combinations and the [roadmap](docs/roadmap.md) for proposals.
 
 ## Quick start

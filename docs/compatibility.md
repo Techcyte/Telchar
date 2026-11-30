@@ -124,6 +124,20 @@ This prevents recursive Nix delegation of assigned builds. Worker hosts can stil
 
 `crates/telchar-nomad-worker/tests/execution_locality.rs` uses isolated real Nix daemons and an observable declining hook. It covers local execution, static SSH with simulated transport and real `nix-daemon --stdio`, and worker logic with a fixture callback. Ordinary connections retain their builders. This is not live Nomad or AWS qualification.
 
+## Worker input sources
+
+Per-backend `input_source = "gateway"` (default) preserves existing staging.
+Opt-in `substituters` uses the worker daemon's caches for missing exact admitted
+paths before gateway fallback. The attempt deadline defaults to 60 seconds;
+operator configuration, daemon trust and the output-validation boundary are
+unchanged. See [operations](operations.md#worker-input-sources).
+
+Cache misses, errors and attempt expiry fall back to gateway staging. The timeout
+bounds the substitution connection, not the whole build or all daemon-side work;
+setup and transfer lifetime budgets still apply. Source counters report admitted
+uncompressed NAR sizes, not wire bytes or a general latency improvement. Native
+ARM, Lix and WAN behavior are not established by the local Nix fixtures.
+
 ## Builtin fetch derivations
 
 Telchar accepts `system = "builtin"` only with `builder = "builtin:fetchurl"` and one fixed-output `out` with an expected hash. This is a derivation builder, not a `builtins.*` function. `builtin:buildenv` and `builtin:unpack-channel` are unsupported.

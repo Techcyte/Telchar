@@ -34,6 +34,46 @@ let
       args = [ "-c" "printf 'benchmark-shell-start %s\\n' $EPOCHREALTIME >&2; for path in $inputPaths; do test -s $path || exit 1; done; if test -n \"$previous\"; then read value < $previous; fi; printf 'transfer-ok\\n' > $out; if test -n \"$dev\"; then printf 'transfer-ok\\n' > $dev; printf 'transfer-ok\\n' > $doc; printf 'transfer-ok\\n' > $data; fi; printf 'benchmark-shell-finish %s\\n' $EPOCHREALTIME >&2" ];
     }
   '';
+  inputWorker = pkgs.writeShellScriptBin "telchar-nomad-worker" ''
+    export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+    export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+    exec ${nomadWorker}/bin/telchar-nomad-worker
+  '';
+  collectorConfig = pkgs.writeText "input-source-collector.yaml" ''
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+    exporters:
+      file:
+        path: /var/lib/input-source-metrics.jsonl
+    service:
+      pipelines:
+        metrics:
+          receivers: [otlp]
+          exporters: [file]
+  '';
+  inputInstruments = {
+    nix.settings.substituters = pkgs.lib.mkForce [ ];
+    environment.systemPackages = [ pkgs.python3 ];
+    systemd.services.telchar-daemon.environment = {
+      RUST_LOG = "info,telchar=debug";
+      OTEL_EXPORTER_OTLP_PROTOCOL = "http/protobuf";
+      OTEL_EXPORTER_OTLP_ENDPOINT = pkgs.lib.mkForce "http://127.0.0.1:4318";
+    };
+    systemd.services.input-collector = {
+      serviceConfig.ExecStart = "${pkgs.opentelemetry-collector}/bin/otelcol --config ${collectorConfig}";
+    };
+  };
+  inputScript = backend: ''
+    backend = "${backend}"
+    worker = ${if backend == "nomad" then "nomad_client" else "builder"}
+    workload_file = "${workload}"
+    cache_server = "${../../../tests/nixos/input-source-cache.py}"
+    ${builtins.readFile ../../../tests/nixos/input-source.py}
+    run_input_sources(gateway, worker, stock_client, backend, workload_file, cache_server, driver.out_dir)
+  '';
   instruments = {
     systemd.services.telchar-daemon.environment.RUST_LOG =
       "info,telchar=trace,nix_worker_protocol=info";
@@ -78,6 +118,26 @@ let
   '';
 in
 {
+  nixos-input-source-ssh = harness.mkStaticSshBuildTest {
+    name = "telchar-input-source-ssh";
+    builderSystem = "aarch64-linux";
+    nodeModules = {
+      gateway = inputInstruments;
+      builder = inputInstruments;
+      stock-client.environment.systemPackages = [ pkgs.python3 ];
+    };
+    testScript = inputScript "ssh";
+  };
+  nixos-input-source-nomad = harness.mkNomadGatewayTest {
+    name = "telchar-input-source-nomad";
+    worker = inputWorker;
+    nodeModules = {
+      gateway = inputInstruments;
+      nomad-client = inputInstruments;
+      stock-client.environment.systemPackages = [ pkgs.python3 ];
+    };
+    testScript = inputScript "nomad";
+  };
   nixos-transfer-benchmark-nomad = harness.mkNomadGatewayTest {
     name = "telchar-transfer-benchmark-nomad";
     worker = instrument nomadWorker;
