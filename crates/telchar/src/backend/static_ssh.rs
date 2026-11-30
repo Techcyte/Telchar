@@ -573,7 +573,10 @@ fn execute_remote_build(
     );
     remote
         .set_options(&WorkerOptions {
-            overrides: vec![(b"builders".to_vec(), Vec::new())],
+            overrides: vec![
+                (b"builders".to_vec(), Vec::new()),
+                (b"post-build-hook".to_vec(), Vec::new()),
+            ],
             ..WorkerOptions::default()
         })
         .map_err(|_| io::Error::other("static SSH execution options failed"))?;

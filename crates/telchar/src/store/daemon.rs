@@ -224,7 +224,10 @@ impl GatewayStoreConnection {
     ) -> io::Result<WorkerBuildResult> {
         super::telemetry::run("set_options", || {
             self.client.set_options(&WorkerOptions {
-                overrides: vec![(b"builders".to_vec(), Vec::new())],
+                overrides: vec![
+                    (b"builders".to_vec(), Vec::new()),
+                    (b"post-build-hook".to_vec(), Vec::new()),
+                ],
                 ..WorkerOptions::default()
             })
         })

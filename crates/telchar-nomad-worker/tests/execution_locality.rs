@@ -661,8 +661,19 @@ print('# decline-permanently', file=sys.stderr, flush=True)
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let publication_marker = root.join("published-builds");
+    let publication_hook = root.join("publication-hook");
+    fs::write(
+        &publication_hook,
+        format!(
+            "#!/bin/sh\nprintf 'published\\n' >> {}\n",
+            publication_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&publication_hook, fs::Permissions::from_mode(0o700)).unwrap();
     let config = format!(
-        "{}\nmax-jobs = 1\nbuilders = ssh-ng://fixture {}\nbuild-hook = {}\n",
+        "{}\nmax-jobs = 1\nbuilders = ssh-ng://fixture {}\nbuild-hook = {}\npost-build-hook = {}\n",
         std::env::var("NIX_CONFIG").unwrap(),
         command(&[
             "nix-instantiate",
@@ -671,7 +682,8 @@ print('# decline-permanently', file=sys.stderr, flush=True)
             "--expr",
             "builtins.currentSystem"
         ]),
-        hook.display()
+        hook.display(),
+        publication_hook.display()
     );
     command(&["nix-store", "--store", "local", "--init"]);
     let log = root.join("daemon.log");
@@ -755,6 +767,11 @@ print('# decline-permanently', file=sys.stderr, flush=True)
             "attempt\n",
             "{backend} delegated"
         );
+        assert_eq!(
+            fs::read_to_string(&publication_marker).unwrap(),
+            "published\n",
+            "{backend} published through the daemon hook"
+        );
     }
     for backend in ["local", "ssh", "worker"] {
         let name = format!("{backend}-exit-three");
@@ -808,4 +825,8 @@ print('# decline-permanently', file=sys.stderr, flush=True)
     }
     ordinary_build(&instantiate("ordinary-after"), &socket);
     assert_eq!(fs::read_to_string(&marker).unwrap(), "attempt\nattempt\n");
+    assert_eq!(
+        fs::read_to_string(&publication_marker).unwrap(),
+        "published\npublished\n"
+    );
 }
