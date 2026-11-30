@@ -101,7 +101,7 @@ let
         "d /var/lib/telchar-static-ssh 0700 telchar-ingress telchar -"
         "d /var/lib/telchar-log-spool 0700 telchar-ingress telchar -"
       ];
-      environment.etc."telchar/telchar.toml".text = ''
+      environment.etc."telchar/telchar.toml".text = pkgs.lib.mkAfter ''
         [log_retention]
         retention_days = 7
         directory = "/var/lib/telchar-log-spool"
