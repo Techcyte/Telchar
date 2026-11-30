@@ -1407,7 +1407,15 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             let expired =
                 crate::persistence::speculative_deadline_expired(database, derivation_path)
                     .map_err(io::Error::other)?;
-            if expired || (node_io.cancelled)()? {
+            let prerequisites =
+                crate::persistence::read_provisional_prerequisites(database, derivation_path)
+                    .map_err(io::Error::other)?;
+            if expired
+                || (!matches!(
+                    prerequisites,
+                    crate::persistence::PrerequisiteState::Failed(_)
+                ) && (node_io.cancelled)()?)
+            {
                 crate::persistence::complete_shared_build_failure(
                     database,
                     derivation_path,
@@ -1436,9 +1444,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 }
                 return Err(NodeSessionFatal::Detached);
             }
-            match crate::persistence::read_provisional_prerequisites(database, derivation_path)
-                .map_err(io::Error::other)?
-            {
+            match prerequisites {
                 crate::persistence::PrerequisiteState::Succeeded => break,
                 crate::persistence::PrerequisiteState::Failed(failed_prerequisite) => {
                     crate::persistence::complete_shared_build_failure(
