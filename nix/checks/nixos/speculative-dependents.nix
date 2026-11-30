@@ -27,7 +27,7 @@ let
       system = "aarch64-linux";
       builder = builtins.storePath "${pkgs.runtimeShell}";
       inherit parent;
-      args = [ "-c" "set -eu; read value < $parent || test -n \"$value\"; test \"$value\" = parent; printf started > /var/lib/telchar-gates/child-started; printf child > $out" ];
+      args = [ "-c" "set -eu; read value < $parent || test -n \"$value\"; test \"$value\" = parent; printf started > /var/lib/telchar-gates/child-started; ''${if sample == "discard-running" then "read release < /var/lib/telchar-gates/child-release;" else ""} printf child > $out" ];
       };
     in if sample == "chain" || sample == "discard-chain" then derivation {
       name = "''${sample}-speculative-grandchild";
@@ -58,7 +58,7 @@ harness.mkStaticSshBuildTest {
     nix = ssh + "nix --extra-experimental-features nix-command --option substituters \"\" "
     store = "ssh-ng://telchar-ingress@gateway"
     query = "sudo -u postgres psql -d telchar-ingress -Atc "
-    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-chain", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-wait", "restart-discard"]:
+    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-running", "discard-chain", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-wait", "restart-discard"]:
         print("SPECULATIVE_SAMPLE " + sample, flush=True)
         enabled = sample != "disabled"
         failed = sample.startswith("discard")
@@ -82,6 +82,8 @@ harness.mkStaticSshBuildTest {
         if failed:
             gateway.succeed("touch /var/lib/telchar-gates/fail-parent")
         builder.succeed("rm -f /var/lib/telchar-gates/child-started /var/lib/telchar-gates/grandchild-started")
+        if sample == "discard-running":
+            builder.succeed("mkfifo /var/lib/telchar-gates/child-release; chmod 666 /var/lib/telchar-gates/child-release")
         child = stock_client.succeed("nix-instantiate ${workload} --argstr sample " + sample).strip()
         graph = stock_client.succeed("nix-store -qR " + quote(child)).splitlines()
         parent = next(path for path in graph if path.endswith("-speculative-parent.drv"))
@@ -95,6 +97,17 @@ harness.mkStaticSshBuildTest {
         gateway.fail("nix-store --check-validity " + quote(parent_output))
         if enabled and sample != "saturated":
             builder.wait_until_succeeds("test -e /var/lib/telchar-gates/child-started")
+            if sample == "discard-running":
+                gateway.succeed(query + quote("select state from shared_builds where derivation_path = '" + child + "'") + " | grep -qx running")
+                gateway.succeed("printf release > /var/lib/telchar-gates/parent-release")
+                stock_client.wait_until_succeeds("test -e /tmp/" + sample + ".status", timeout=60)
+                stock_client.succeed("test $(cat /tmp/" + sample + ".status) -ne 0; grep -q 'BuildDerivation execution failed' /tmp/" + sample + ".err")
+                gateway.succeed(query + quote("select count(*) from shared_builds where derivation_path = '" + child + "' and state = 'failed' and failure_classification = 'dependency-failure'") + " | grep -qx 1")
+                assert child_output not in gateway.succeed("nix-store --gc --print-roots")
+                gateway.fail("grep -F " + quote(child_output) + " /var/lib/telchar-gates/published")
+                gateway.succeed(query + quote("select count(*) from output_producers where store_path = '" + child_output + "'") + " | grep -qx 0")
+                gateway.fail("nix-store --check-validity " + quote(child_output))
+                continue
             gateway.wait_until_succeeds(query + quote("select state from shared_builds where derivation_path = '" + child + "'") + " | grep -qx provisional")
             gateway.succeed("nix-store --check-validity " + quote(child_output))
             stock_client.fail(nix + "path-info --store " + store + " " + quote(child_output))
