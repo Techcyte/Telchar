@@ -111,6 +111,8 @@ harness.mkStaticSshBuildTest {
             gateway.wait_until_succeeds(query + quote("select state from shared_builds where derivation_path = '" + child + "'") + " | grep -qx provisional")
             gateway.succeed("nix-store --check-validity " + quote(child_output))
             stock_client.fail(nix + "path-info --store " + store + " " + quote(child_output))
+            if sample == "enabled":
+                stock_client.succeed("${pkgs.python3}/bin/python3 ${../../../tests/nixos/provisional-ensure-path.py} " + quote(child_output))
             missing = stock_client.succeed(command + " --dry-run 2>&1")
             assert child in missing, missing
             roots = gateway.succeed("nix-store --gc --print-roots")
