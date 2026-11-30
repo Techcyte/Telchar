@@ -16,18 +16,20 @@ let
   };
   workload = pkgs.writeText "nomad-speculative-chain.nix" ''
     { sample }:
-    let parent = derivation {
+    let reference = builtins.toFile "''${sample}-closure-reference" "reference";
+    parent = derivation {
       name = "''${sample}-speculative-parent";
       system = builtins.currentSystem;
       builder = builtins.storePath "${pkgs.runtimeShell}";
-      args = [ "-c" "printf parent > $out" ];
+      inherit reference;
+      args = [ "-c" "printf '%s' $reference > $out" ];
     };
     in derivation {
       name = "''${sample}-speculative-child";
       system = builtins.currentSystem;
       builder = builtins.storePath "${pkgs.runtimeShell}";
       inherit parent;
-      args = [ "-c" "read value < $parent || test -n \"$value\"; test \"$value\" = parent; printf child > $out" ];
+      args = [ "-c" "set -eu; read path < $parent || test -n \"$path\"; read value < $path || test -n \"$value\"; test \"$value\" = reference; printf '%s' $path > $out" ];
     }
   '';
 in
@@ -69,6 +71,10 @@ harness.mkNomadGatewayTest {
                 print(stock_client.succeed("cat /tmp/chain.err"))
                 raise
             gateway.succeed(query + quote("select state from shared_builds where derivation_path = '" + parent + "'") + " | grep -qx collecting")
+            reference = next(path for path in stock_client.succeed("nix-store -qR " + quote(child)).splitlines() if path.endswith("-closure-reference"))
+            parent_output = stock_client.succeed("nix-store -q --outputs " + quote(parent)).strip()
+            gateway.fail("nix-store --check-validity " + quote(parent_output))
+            assert reference in gateway.succeed("nix-store -q --references " + quote(child_output)), "child must retain indirect parent reference"
             roots = gateway.succeed("nix-store --gc --print-roots")
             assert child_output not in roots, roots
             stock_client.fail("test -e /tmp/chain.status")
