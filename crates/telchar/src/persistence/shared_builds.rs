@@ -1788,7 +1788,11 @@ pub fn record_provisional_prerequisites(
         .map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
     transaction
         .commit()
-        .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
+    if existing.is_empty() {
+        crate::service::metrics::speculative_started();
+    }
+    Ok(())
 }
 
 pub fn read_shared_build_attempt_by_id(
@@ -2188,6 +2192,18 @@ fn complete_shared_build(
             }
         }
     }
+    let speculative = transaction.query_opt(
+        "SELECT EXTRACT(EPOCH FROM (max(parent.completed_at) - child.started_at))::double precision
+         FROM shared_build_attempts child
+         JOIN provisional_prerequisites p ON p.attempt_id = child.attempt_id
+         JOIN shared_build_attempts parent ON parent.attempt_id = p.prerequisite_attempt_id
+         JOIN shared_builds b ON b.derivation_path = child.derivation_path
+         WHERE child.derivation_path = $1 AND child.state = $2
+           AND child.completed_at = b.completed_at
+         GROUP BY child.attempt_id, child.started_at
+         ORDER BY child.attempt_id DESC LIMIT 1",
+        &[&derivation_path, &state],
+    ).map_err(|_| SharedBuildError(SharedBuildFailure::Query))?;
     let previous_state = match current_state.as_str() {
         "running" => SharedBuildState::Running,
         "collecting" | "provisional" => SharedBuildState::Collecting,
@@ -2197,6 +2213,25 @@ fn complete_shared_build(
     transaction
         .commit()
         .map_err(|_| SharedBuildError(SharedBuildFailure::Commit))?;
+    if let Some(row) = speculative {
+        let promoted = terminal_state == SharedBuildState::Succeeded;
+        crate::service::metrics::speculative_finished(
+            promoted,
+            if promoted { row.get(0) } else { None },
+        );
+        if !promoted {
+            tracing::info!(
+                event = "shared_build.provisional.discarded",
+                derivation_path,
+                failed_prerequisite = result_metadata
+                    .get("failed_prerequisite")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("none"),
+                failure_classification,
+                "speculative build discarded"
+            );
+        }
+    }
     crate::service::metrics::shared_build_finished(previous_state);
     if hook_delivery_backlog_full {
         crate::service::metrics::hook_delivery_abandoned("backlog-full");

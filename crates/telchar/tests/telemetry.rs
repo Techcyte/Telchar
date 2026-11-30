@@ -108,6 +108,10 @@ fn assert_grpc_signals(collector: &Collector, stderr: &str) {
         collector.assert_sum_attributes("telchar.backend.input.paths", &attributes, 1);
         collector.assert_sum_attributes("telchar.backend.input.nar_bytes", &attributes, bytes);
     }
+    collector.assert_sum_attributes("telchar.speculative.starts", &[], 1);
+    collector.assert_sum_attributes("telchar.speculative.promotions", &[], 1);
+    collector.assert_sum_attributes("telchar.speculative.discards", &[], 1);
+    collector.assert_histogram_attributes("telchar.speculative.readiness_overlap", &[], 0.25);
     collector.assert_metric_attributes_are_bounded();
 }
 
