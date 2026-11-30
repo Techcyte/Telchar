@@ -29,7 +29,7 @@ let
       inherit parent;
       args = [ "-c" "set -eu; read value < $parent || test -n \"$value\"; test \"$value\" = parent; printf started > /var/lib/telchar-gates/child-started; printf child > $out" ];
       };
-    in if sample == "chain" then derivation {
+    in if sample == "chain" || sample == "discard-chain" then derivation {
       name = "''${sample}-speculative-grandchild";
       system = "aarch64-linux";
       builder = builtins.storePath "${pkgs.runtimeShell}";
@@ -58,7 +58,7 @@ harness.mkStaticSshBuildTest {
     nix = ssh + "nix --extra-experimental-features nix-command --option substituters \"\" "
     store = "ssh-ng://telchar-ingress@gateway"
     query = "sudo -u postgres psql -d telchar-ingress -Atc "
-    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-wait", "restart-discard"]:
+    for sample in ["enabled", "disabled", "saturated", "chain", "timeout", "promotion", "discard", "discard-chain", "discard-keep-going", "discard-stop", "discard-cancel", "restart", "restart-wait", "restart-discard"]:
         print("SPECULATIVE_SAMPLE " + sample, flush=True)
         enabled = sample != "disabled"
         failed = sample.startswith("discard")
@@ -110,6 +110,7 @@ harness.mkStaticSshBuildTest {
                 stock_client.succeed(nix + "copy --to " + store + " " + quote(descendant))
                 descendant_plan = stock_client.succeed(nix + "build --store " + store + " --no-link --dry-run " + quote(descendant + "^*") + " 2>&1")
                 assert child in descendant_plan, descendant_plan
+            if sample in ["chain", "discard-chain"]:
                 middle = next(path for path in graph if path.endswith("-speculative-child.drv"))
                 builder.succeed("test -e /var/lib/telchar-gates/grandchild-started")
                 gateway.succeed(query + quote("select state from shared_builds where derivation_path = '" + middle + "'") + " | grep -qx provisional")
@@ -196,8 +197,15 @@ harness.mkStaticSshBuildTest {
             roots = gateway.succeed("nix-store --gc --print-roots")
             assert child_output not in roots, roots
             gateway.succeed(query + quote("select count(*) from output_producers where store_path = '" + child_output + "'") + " | grep -qx 0")
+            if sample == "discard-chain":
+                gateway.wait_until_succeeds(query + quote("select count(*) from shared_builds where derivation_path = '" + middle + "' and state = 'failed' and failure_classification = 'dependency-failure'") + " | grep -qx 1", timeout=60)
+                assert middle_output not in gateway.succeed("nix-store --gc --print-roots")
+                gateway.fail("grep -F " + quote(middle_output) + " /var/lib/telchar-gates/published")
+                gateway.succeed(query + quote("select count(*) from output_producers where store_path = '" + middle_output + "'") + " | grep -qx 0")
             gateway.succeed("nix-store --gc")
             gateway.fail("nix-store --check-validity " + quote(child_output))
+            if sample == "discard-chain":
+                gateway.fail("nix-store --check-validity " + quote(middle_output))
         else:
             stock_client.succeed("test $(cat /tmp/" + sample + ".status) -eq 0 || { cat /tmp/" + sample + ".err >&2; exit 1; }")
             gateway.succeed(query + quote("select count(*) from shared_builds where derivation_path in ('" + parent + "','" + child + "') and state = 'succeeded'") + " | grep -qx 2")
