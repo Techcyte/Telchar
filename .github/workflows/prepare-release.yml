@@ -4,7 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: CalVer release version (YYYY.M.PATCH); defaults to the current month with patch 0
+        description: >-
+          Version (YYYY.M.PATCH, optionally -alpha.N, -beta.N or -rc.N);
+          blank promotes a prerelease or selects the next stable version
         required: false
         type: string
 

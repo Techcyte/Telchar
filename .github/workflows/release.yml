@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Prepared CalVer release version (YYYY.M.PATCH)
+        description: >-
+          Prepared version (YYYY.M.PATCH, optionally -alpha.N, -beta.N or -rc.N)
         required: true
         type: string
 
@@ -81,7 +82,12 @@ jobs:
               telchar-nomad-worker "$RELEASE_VERSION" \
               telchar-nix-daemon "$RELEASE_VERSION" \
               telchar-ssh-ingress "$RELEASE_VERSION")
+          release_flags=()
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
           gh release create "$tag" \
+            "${release_flags[@]}" \
             --target "$GITHUB_SHA" \
             --title "$tag" \
             --generate-notes \

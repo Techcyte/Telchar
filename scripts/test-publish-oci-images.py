@@ -42,7 +42,8 @@ class PublishOciImagesTest(unittest.TestCase):
 
     def test_images_are_published_with_selected_tag(self) -> None:
         cases = [(system, tag) for system in ("x86_64-linux", "aarch64-linux")
-                 for tag in ("main", self.release_version)]
+                 for tag in ("main", self.release_version,
+                             "2026.9.1-alpha.1", "2026.9.1-beta.2", "2026.9.1-rc.1")]
         for system, tag in cases:
             images = (["telchar-nomad-worker"] if system == "aarch64-linux" else
                       ["telchar", "telchar-nomad-worker", "telchar-nix-daemon", "telchar-ssh-ingress"])
@@ -66,7 +67,8 @@ class PublishOciImagesTest(unittest.TestCase):
                 result = subprocess.run(
                     [PUBLISH], cwd=ROOT, text=True, capture_output=True,
                     env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                         "CAPTURED_CALLS": str(calls), "PACKAGE_VERSION": self.release_version,
+                         "CAPTURED_CALLS": str(calls),
+                         "PACKAGE_VERSION": self.release_version if tag == "main" else tag,
                          "IMAGE_TAG": tag, "IMAGE_SYSTEM": system,
                          "GITHUB_ACTOR": "test-actor", "GHCR_TOKEN": "test-token"},
                     check=False,

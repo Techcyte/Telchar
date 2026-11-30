@@ -9,7 +9,7 @@ stock Nix client → OpenSSH forced command → Telchar daemon
 
 ## Status
 
-Releases use `YYYY.M.PATCH` versions. Telchar supports classic input-addressed and fixed-output derivations in normal build mode, with PostgreSQL coordination, gateway substitution, per-subject queues, and exact-target restart recovery. Admitted builds can finish after the client disconnects.
+Releases use `YYYY.M.PATCH` versions, with optional `-alpha.N`, `-beta.N`, or `-rc.N` prerelease suffixes. Telchar supports classic input-addressed and fixed-output derivations in normal build mode, with PostgreSQL coordination, gateway substitution, per-subject queues, and exact-target restart recovery. Admitted builds can finish after the client disconnects.
 
 Limits:
 
@@ -169,7 +169,7 @@ nix build --no-link --builders '' .#packages.aarch64-linux.telchar-nomad-worker-
 
 See [ARM64 worker images](docs/nomad.md#arm64-worker-image) for publication and deployment details.
 
-Images are published under `ghcr.io/techcyte/` as `telchar`, `telchar-nomad-worker`, `telchar-nix-daemon`, and `telchar-ssh-ingress`. Use an exact release tag (`YYYY.M.PATCH`) or `main` for an unreleased main build. Gateway and worker images contain application runtimes; the daemon image supplies an isolated store sidecar, and the ingress image supplies restricted SSH access.
+Images are published under `ghcr.io/techcyte/` as `telchar`, `telchar-nomad-worker`, `telchar-nix-daemon`, and `telchar-ssh-ingress`. Use an exact release tag (`YYYY.M.PATCH`, optionally suffixed with `-alpha.N`, `-beta.N`, or `-rc.N`) or `main` for an unreleased main build. See [release preparation and promotion](docs/operations.md#release-preparation-and-promotion). Gateway and worker images contain application runtimes; the daemon image supplies an isolated store sidecar, and the ingress image supplies restricted SSH access.
 
 ## Documentation
 

@@ -7,14 +7,14 @@ cd "$(dirname "$0")/.."
 : "${IMAGE_TAG:?IMAGE_TAG is required}"
 if [[ $IMAGE_TAG == main ]]; then
   :
-elif [[ $IMAGE_TAG =~ ^[1-9][0-9]{3}\.([1-9]|1[0-2])\.[0-9]+$ ]]; then
+elif [[ $IMAGE_TAG =~ ^[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
   manifest_version=$(nix eval --raw .#packages.x86_64-linux.telchar.version)
   if [[ $IMAGE_TAG != "$manifest_version" ]]; then
     echo "image tag $IMAGE_TAG does not match package version $manifest_version" >&2
     exit 1
   fi
 else
-  echo "image tag must be main or match YYYY.M.PATCH" >&2
+  echo "image tag must be main or match YYYY.M.PATCH with optional -alpha.N, -beta.N or -rc.N" >&2
   exit 1
 fi
 

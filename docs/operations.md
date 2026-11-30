@@ -587,6 +587,30 @@ Run the curated release verification:
 
 The script runs formatting, workspace checks, Clippy, isolated integration tests, release-tooling tests, live security scans, packages, OCI checks, and selected NixOS workload/recovery contracts. `NIXPKGS_ALLOW_UNFREE=1 nix flake check --impure --no-build` is useful as an evaluation-only check; it does not build or execute the release suite.
 
+### Release preparation and promotion
+
+Run **Prepare release** with an explicit version such as `2026.11.6-rc.1`.
+Versions use `YYYY.M.PATCH`, optionally followed by `-alpha.N`, `-beta.N`, or
+`-rc.N`; numeric fields have no leading zeroes. Merge the resulting version
+pull request, then run **Publish release** on that revision with the same version.
+Publication creates a GitHub prerelease for suffixed versions, excludes it from
+latest, and publishes exact-version OCI tags. The ARM64 worker tag retains its
+`-arm64` suffix, for example `2026.11.6-rc.1-arm64`. No moving prerelease tag is
+published.
+
+To promote a candidate, run **Prepare release** with version blank on the revision
+containing the candidate version. It removes the prerelease suffix, even if the
+calendar month has changed: `2026.11.6-rc.1` becomes `2026.11.6`. Merge that version
+pull request, then run **Publish release** with `2026.11.6`. This builds distinct
+stable artifacts with matching embedded versions; it does not relabel or remove
+the candidate. For another candidate, specify its version explicitly, such as
+`2026.11.6-rc.2`.
+
+On a stable version, a blank preparation version increments the patch within the
+current month, or selects patch zero in the current month when the month changes.
+Publication remains manually initiated and requires the requested version to
+match the prepared package version.
+
 ## Unsupported expectations
 
 Do not rely on Telchar for:

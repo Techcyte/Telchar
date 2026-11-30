@@ -8,7 +8,10 @@ import datetime as dt
 import re
 from pathlib import Path
 
-CALVER = re.compile(r"^[1-9][0-9]{3}\.([1-9]|1[0-2])\.[0-9]+$")
+CALVER = re.compile(
+    r"^(?P<base>[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*))"
+    r"(?P<prerelease>-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$"
+)
 PACKAGE_MANIFESTS = (
     Path("crates/nix-worker-protocol/Cargo.toml"),
     Path("crates/telchar/Cargo.toml"),
@@ -92,8 +95,11 @@ def next_version(root: Path, today: dt.date) -> str:
     if match is None:
         return f"{today.year}.{today.month}.0"
 
+    if match.group("prerelease") is not None:
+        return match.group("base")
+
     try:
-        year, month, patch = (int(part) for part in match.group(0).split("."))
+        year, month, patch = (int(part) for part in match.group("base").split("."))
     except ValueError as error:
         raise SystemExit(
             "current package version contains an invalid CalVer number"
@@ -118,7 +124,9 @@ def main() -> None:
     version = arguments.version or next_version(root, dt.date.today())
     if CALVER.fullmatch(version) is None:
         raise SystemExit(
-            "release version must match YYYY.M.PATCH with a month from 1 through 12"
+            "release version must match YYYY.M.PATCH, optionally followed by "
+            "-alpha.N, -beta.N or -rc.N, with a month from 1 through 12 "
+            "and no leading zeroes"
         )
     prepare_release(root, version)
     print(version)
