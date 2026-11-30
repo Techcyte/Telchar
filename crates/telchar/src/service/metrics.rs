@@ -21,6 +21,10 @@ struct Instruments {
     build_executions: Counter<u64>,
     build_execution_duration: Histogram<f64>,
     build_output_count: Histogram<u64>,
+    speculative_starts: Counter<u64>,
+    speculative_promotions: Counter<u64>,
+    speculative_discards: Counter<u64>,
+    speculative_overlap: Histogram<f64>,
     shared_build_leaders: Counter<u64>,
     shared_build_followers: Counter<u64>,
     shared_build_reused_results: Counter<u64>,
@@ -124,6 +128,23 @@ impl GaugeState {
     }
 }
 
+pub(crate) fn speculative_started() {
+    instruments().speculative_starts.add(1, &[]);
+}
+
+pub(crate) fn speculative_finished(promoted: bool, overlap: Option<f64>) {
+    if promoted {
+        instruments().speculative_promotions.add(1, &[]);
+    } else {
+        instruments().speculative_discards.add(1, &[]);
+    }
+    if let Some(seconds) = overlap {
+        instruments()
+            .speculative_overlap
+            .record(seconds.max(0.0), &[]);
+    }
+}
+
 fn instruments() -> &'static Instruments {
     static INSTRUMENTS: OnceLock<Instruments> = OnceLock::new();
     INSTRUMENTS.get_or_init(|| {
@@ -172,6 +193,22 @@ fn instruments() -> &'static Instruments {
             build_output_count: meter
                 .u64_histogram("telchar.build.output.count")
                 .with_unit("{output}")
+                .build(),
+            speculative_starts: meter
+                .u64_counter("telchar.speculative.starts")
+                .with_unit("{build}")
+                .build(),
+            speculative_promotions: meter
+                .u64_counter("telchar.speculative.promotions")
+                .with_unit("{build}")
+                .build(),
+            speculative_discards: meter
+                .u64_counter("telchar.speculative.discards")
+                .with_unit("{build}")
+                .build(),
+            speculative_overlap: meter
+                .f64_histogram("telchar.speculative.readiness_overlap")
+                .with_unit("s")
                 .build(),
             shared_build_leaders: meter
                 .u64_counter("telchar.shared_build.leaders")
@@ -1237,6 +1274,9 @@ pub fn emit_smoke_metrics() {
     nomad_pending_changed("smoke", 1);
     nomad_placed("smoke", Duration::from_millis(3));
     nomad_pending_changed("smoke", -1);
+    speculative_started();
+    speculative_finished(true, Some(0.25));
+    speculative_finished(false, None);
     nomad_execution_finished("smoke", Duration::from_millis(9), "succeeded");
     nomad_callback_started();
     nomad_callback_finished("succeeded");

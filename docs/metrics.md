@@ -55,6 +55,23 @@ Except for the exact configuration/admission-derived autoscaling dimensions belo
 
 `telchar.build.requests` and `telchar.build.output.count` carry the bounded `build_mode` and `fixed_output` attributes. Request and execution terminal instruments carry `outcome` and optional `failure_class`; they do not carry build-mode attributes. Request duration currently also records successful already-valid `BuildPathsWithResults` handling, so it is broader than pure backend execution latency.
 
+## Speculative execution
+
+| Instrument | Kind | Unit | Meaning |
+| --- | --- | --- | --- |
+| `telchar.speculative.starts` | counter | `{build}` | First committed exact prerequisite links for an early attempt. |
+| `telchar.speculative.promotions` | counter | `{build}` | Linked attempts committed as successful after prerequisite validation. |
+| `telchar.speculative.discards` | counter | `{build}` | Linked attempts committed as failed, including timeout and cancellation. |
+| `telchar.speculative.readiness_overlap` | histogram | `s` | Successful attempt start to last exact prerequisite completion, clamped to zero. |
+
+These instruments have no path or attempt labels. Readiness overlap measures the
+head start against normal dependency readiness, not end-to-end latency reduction.
+Failed attempts do not contribute overlap samples. Live completion and recovery
+use the same durable transition instrumentation. Process loss between database
+commit and metric export can lose observations; metrics are not a durable ledger.
+`shared_build.provisional.discarded` records derivation, failure classification
+and `failed_prerequisite` when available; paths belong in events, not labels.
+
 ## Shared-build scheduling
 
 | Instrument | Kind | Unit | Meaning |
