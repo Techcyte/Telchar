@@ -15,6 +15,7 @@
             systemd.tmpfiles.rules = [ "f /run/telchar-build-role 0444 root root - upstream" ];
             systemd.services.telchar-daemon.wantedBy = lib.mkForce [ ];
             environment.etc."telchar/telchar.toml".text = lib.mkForce ''
+              route_trivial_local = false
               [[backends.ssh]]
               system = "${pkgs.stdenv.hostPlatform.system}"
               maximum_concurrent_builds = 1

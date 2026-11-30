@@ -577,6 +577,14 @@ fn loads_builtin_fetch_from_stored_derivation() {
         &backends("aarch64-linux", &[]),
     )
     .expect("worker builtin fetch admits");
+    assert_eq!(
+        request.trivial_reason(),
+        Some(telchar::build::TrivialBuildReason::Builtin)
+    );
+    assert_eq!(
+        worker.trivial_reason(),
+        Some(telchar::build::TrivialBuildReason::Builtin)
+    );
     assert_eq!(request.output_authorities(), worker.output_authorities());
     assert_eq!(request.system(), worker.system());
     assert_eq!(request.builder(), worker.builder());

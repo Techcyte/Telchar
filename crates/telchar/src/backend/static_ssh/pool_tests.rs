@@ -29,7 +29,7 @@ impl Fixture {
         std::fs::write(&ssh, script).unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = root.path().join("service.toml");
-        std::fs::write(&path, format!("[[backends.ssh]]\nidentity_file = {:?}\nknown_hosts_file = {:?}\nssh_program = {:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"host\"\n", identity, hosts, ssh)).unwrap();
+        std::fs::write(&path, format!("route_trivial_local = false\n[[backends.ssh]]\nidentity_file = {:?}\nknown_hosts_file = {:?}\nssh_program = {:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"host\"\n", identity, hosts, ssh)).unwrap();
         let config = crate::service::config::ServiceConfig::load_with_environment(&path, |_| None)
             .unwrap()
             .static_ssh_backends()[0]

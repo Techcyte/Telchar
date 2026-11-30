@@ -1,0 +1,2 @@
+# The SSH frontend has no backend routing authority; the daemon owns policy.
+route_trivial_local = false

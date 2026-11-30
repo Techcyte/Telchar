@@ -7,6 +7,7 @@ fn separate_frontend_and_daemon_processes_complete_worker_handshake() {
     let fixture = Fixture::start();
     let mut frontend = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", fixture.socket.with_extension("toml"))
         .env("TELCHAR_IPC_SOCKET", &fixture.socket)
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
         .stdin(Stdio::piped())
@@ -54,6 +55,7 @@ fn frontend_delivers_response_after_request_half_close() {
         std::os::unix::net::UnixListener::bind(&socket).expect("fixture daemon socket binds");
     let mut frontend = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", frontend_config(&socket))
         .env("TELCHAR_IPC_SOCKET", &socket)
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
         .stdin(Stdio::piped())
@@ -137,6 +139,7 @@ fn rejection_delivery(close_before_trailer: bool) {
         std::os::unix::net::UnixListener::bind(&socket).expect("fixture daemon socket binds");
     let mut frontend = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", frontend_config(&socket))
         .env("TELCHAR_IPC_SOCKET", &socket)
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
         .stdin(Stdio::piped())
@@ -222,7 +225,8 @@ fn frontend_applies_configured_identity_mapping() {
     let config = fixture.root.join("frontend.toml");
     fs::write(
         &config,
-        r#"
+        r#"route_trivial_local = false
+
 [ipc]
 socket = "/unused/by-environment-override.sock"
 
@@ -273,7 +277,8 @@ fn frontend_preserves_certificate_identity_and_mapping() {
     let config = fixture.root.join("certificate.toml");
     fs::write(
         &config,
-        r#"
+        r#"route_trivial_local = false
+
 [identity.credentials."ssh-cert:9:SHA256:ca:7:builder"]
 audit_subject = "release-engineering"
 quota_subject = "shared-build-farm"
@@ -315,7 +320,8 @@ fn frontend_maps_multiple_credentials_to_one_quota_subject() {
     let config = fixture.root.join("shared-quota.toml");
     fs::write(
         &config,
-        r#"
+        r#"route_trivial_local = false
+
 [identity.credentials."ssh-pubkey:SHA256:first"]
 audit_subject = "first-owner"
 quota_subject = "shared-build-farm"

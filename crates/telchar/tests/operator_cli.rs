@@ -15,7 +15,7 @@ fn config_check_reports_configured_backends_without_database_access() {
     let config = root.join("telchar.toml");
     fs::write(
         &config,
-        "[backends.local]\nname = \"local-main\"\nsystem = \"x86_64-linux\"\nsupported_features = [\"kvm\"]\nmaximum_concurrent_builds = 2\n",
+        "route_trivial_local = false\n[backends.local]\nname = \"local-main\"\nsystem = \"x86_64-linux\"\nsupported_features = [\"kvm\"]\nmaximum_concurrent_builds = 2\n",
     )
     .expect("configuration writes");
 
@@ -47,7 +47,7 @@ fn durable_commands_report_empty_authoritative_state() {
     fs::write(
         &config,
         format!(
-            "[database]\nurl_file = \"{}\"\n\n[backends.local]\nname = \"local-main\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n",
+            "route_trivial_local = false\n[database]\nurl_file = \"{}\"\n\n[backends.local]\nname = \"local-main\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n",
             database_url_file.display()
         ),
     )
@@ -138,7 +138,7 @@ fn operator_rejects_mutating_and_unbounded_requests() {
     let config = root.join("telchar.toml");
     fs::write(
         &config,
-        "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
+        "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n",
     )
     .expect("configuration writes");
 

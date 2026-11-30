@@ -41,6 +41,7 @@ Minimal local-backend service configuration, assuming PostgreSQL, gateway-store 
     package = inputs.telchar.packages.${pkgs.system}.telchar;
     database.urlFile = "/run/secrets/telchar-database-url";
     settings = {
+      local_trivial_backend = "local";
       backends.local = {
         name = "local";
         system = pkgs.system;
@@ -598,3 +599,63 @@ Do not rely on Telchar for:
 - active/active scheduling;
 - client-selected infrastructure;
 - native TLS termination.
+
+## Trivial-local routing
+
+These top-level TOML settings require a daemon restart, not SIGHUP:
+
+```toml
+route_trivial_local = true        # default
+local_trivial_backend = "local"   # required when enabled; exact configured local name
+local_trivial_slots = 4           # default; positive, at most 65536
+
+[backends.local]
+name = "local"
+system = "x86_64-linux"
+maximum_concurrent_builds = 2     # ordinary capacity, independent of trivial slots
+trivial_only = false             # default; true reserves this backend for trivial builds
+```
+
+Set `[backends.local].trivial_only = true` to exclude that backend from all
+ordinary selection and fallback, including when remote backends are busy or
+unready. Compatible trivial builds still use the same named backend and dedicated
+`local_trivial_slots`; system/feature checks remain mandatory. With no compatible
+remote target, ordinary builds cannot execute. The local target remains in the
+admission and recovery inventory. This option defaults to `false` (unchanged
+ordinary local capacity) and requires a daemon restart. Combining it with
+`route_trivial_local = false` fails startup; the exact local name requirement is
+unchanged.
+
+Startup fails when enabled without the named configured local backend, including
+remote-only and empty configurations. To preserve ordinary routing explicitly use
+`route_trivial_local = false`. Existing remote-only examples opt out; no implicit
+fallback is provided. Enabling adds up to `local_trivial_slots` concurrent local
+executions beyond ordinary local capacity: size the gateway's CPU, memory, Nix
+build capacity and store connections accordingly.
+
+Admission classifies `preferLocalBuild = "1"`, JSON boolean
+`preferLocalBuild: true` in Nix’s `__json` environment field for
+`__structuredAttrs` derivations, or a `builtin:` builder as trivial. Structured
+required features are validated before checking local eligibility.
+This is a routing hint, not a resource-size or trust guarantee. Compatible system
+and required features pin the build to this local backend regardless of remote
+priority, producer locality or free remote capacity. A full trivial pool waits
+within the existing backend permit timeout and never spills remotely. Incompatible
+trivial and all nontrivial builds retain ordinary selection; disabling the setting
+retains ordinary routing exactly. Subject admission and shared-build coalescing
+still apply. Dispatch persists the real local backend name, so restart recovery
+remains output-only with no automatic resubmission.
+
+Both direct-store and `--builders` requests use this policy. Nix normally keeps
+`preferLocalBuild` jobs on the requesting machine in `--builders` mode; requests
+that actually reach Telchar (for example with client `max-jobs = 0`) are classified
+there too. Keep requesting and gateway stores separate as described under
+[assigned execution](compatibility.md#assigned-execution). This does not broaden
+builtin admission: only the already-supported fixed-output `builtin:fetchurl`
+form is accepted; other builtin builders remain unsupported.
+
+The shipped SSH ingress adapter selects `/etc/telchar/frontend.toml` with routing
+explicitly off: a frontend has no backend policy. This does not disable routing
+on the daemon or relax its required explicit local identity. See the
+[executable qualification and bounded measurements](compatibility.md#trivial-local-routing-qualification)
+for tested modes, capacity limits and evidence boundaries.

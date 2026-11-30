@@ -56,7 +56,7 @@ fn running_work_survives_submitter_disconnect(outage: bool, renewal_blocked: boo
     let config = root.join("executor.toml");
     fs::write(
         &config,
-        "[database]\nownership_renewal_seconds = 1\nownership_lease_seconds = 10\n",
+        "route_trivial_local = false\n[database]\nownership_renewal_seconds = 1\nownership_lease_seconds = 10\n",
     )
     .unwrap();
     let mut executor = executor_command(&socket, database.url(), &helper)

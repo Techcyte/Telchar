@@ -246,7 +246,8 @@ fn renders_operator_selected_driver_and_stable_backend_bound_job() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad-arm]
 input_source = "substituters"
@@ -624,7 +625,8 @@ fn renders_short_lived_hmac_capability_without_backend_secret() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad-hmac]
 system = "x86_64-linux"

@@ -66,7 +66,8 @@ let
     builtins.readFile ../deploy/ssh/telchar-ssh-forced-command.sh
   );
   sshIngressEtc = pkgs.runCommand "telchar-ssh-ingress-etc" { } ''
-        mkdir -p "$out/etc/ssh" "$out/var/empty" "$out/tmp"
+        mkdir -p "$out/etc/ssh" "$out/etc/telchar" "$out/var/empty" "$out/tmp"
+        cp ${../deploy/ssh/frontend.toml} "$out/etc/telchar/frontend.toml"
         chmod 1777 "$out/tmp"
         cp ${../deploy/ssh/sshd_config} "$out/etc/ssh/sshd_config"
         cat > "$out/etc/passwd" <<'EOF'

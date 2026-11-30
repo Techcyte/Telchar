@@ -39,7 +39,7 @@ This is single-active exclusion, not high availability. A standby also needs cal
 2. Check system, features, quotas, transfer limits, and disk reserve; make inputs valid in the gateway store.
 3. Join or lead an equivalent durable shared build.
 4. Admit leaders round-robin across subjects; within a subject prefer the request with the fewest running builds, FIFO on ties, then its highest-priority ready node.
-5. Acquire compatible backend capacity, ordered by configured priority, completed nodes of the same request, dependency-producer bytes, then configuration order.
+5. Acquire compatible backend capacity: pin compatible trivial requests to dedicated local slots when enabled; otherwise use ordinary priority/locality selection.
 6. Execute independently of requester attachment.
 7. Return, validate, import, and confirm every declared output in the gateway store.
 8. Record the terminal result and reply through the Nix worker protocol.
@@ -130,6 +130,38 @@ Input-addressed validation establishes transport/store consistency with a truste
 After leadership and subject admission, gateway `EnsurePath` substitution can satisfy expected outputs without backend capacity. Hits use the same validation and retention path; misses execute normally.
 
 With a post-build hook configured, each durable success records an attempt-scoped delivery obligation and immutable output set. A bounded worker claims delivery across restarts, retries with capped backoff, and protects pending outputs with dedicated roots. Delivery is at least once. Optional `post_build_hook.wait` gates client-facing success on that same outbox acknowledgement, shared by followers; it does not reverse durable execution success or gateway output validation. Timeout and publication failure use operator-selected warning or failed response policy. The acknowledged-publication design references Mic92's [nix-grpc-store](https://github.com/Mic92/nix-grpc-store/blob/master/src/daemon/push.hh) (MIT).
+
+## Trivial-local dispatch
+
+The admitted `BuildRequest` carries the validated builder and environment from
+either stored derivations or worker requests. Classification recognizes a
+`builtin:` builder (reason `builtin`), otherwise `preferLocalBuild = "1"` or JSON
+boolean `preferLocalBuild: true` in Nix’s `__json` environment field for
+`__structuredAttrs` derivations (reason `preferLocalBuild`). Required features in
+that field are validated with the same bounds as ordinary environment features. Builtin admission remains unchanged: only fixed-output
+`builtin:fetchurl` is supported. Classification never changes the semantic build
+identity or grants new builder compatibility.
+
+`backends.local.trivial_only = true` excludes that local target from every ordinary
+selector and reservation, including fallback when remote capacity is busy or
+unready. The full target inventory remains available to admission and exact
+recovery capability lookup. This restart-required option defaults to false and
+requires trivial-local routing enabled.
+
+With `route_trivial_local` enabled (default), configuration must name the local
+backend explicitly. A compatible trivial build reserves from a separate pool of
+`local_trivial_slots` (default four), using that same backend identity. This bypasses
+remote priority and locality and never spills when full. Ordinary local occupancy
+does not consume trivial slots, nor vice versa. Incompatible trivial requests and
+nontrivial requests retain ordinary routing; explicit opt-out preserves the prior
+policy. System/feature compatibility is the same predicate used by ordinary
+routing. Runtime reload retains both pools' occupancy; these settings themselves
+are restart-required.
+
+Provisional selection is request-aware too, so a compatible trivial build never
+passes through remote resource-profile selection. The final permit's target is
+persisted before backend dispatch. Subject quotas, coalescing, output validation and exact local
+output-only recovery are unchanged; followers do not reserve another slot.
 
 ## Backends
 

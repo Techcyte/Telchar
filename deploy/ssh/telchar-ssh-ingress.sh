@@ -61,7 +61,7 @@ certificate)
 esac
 
 credential_files=("${host_files[@]}" "${client_files[@]}")
-sshd_options=("${host_options[@]}" "${client_options[@]}" -o "LogLevel=$sshd_log_level" -o "SetEnv=TELCHAR_IPC_SOCKET=$TELCHAR_IPC_SOCKET" -f "$sshd_config")
+sshd_options=("${host_options[@]}" "${client_options[@]}" -o "LogLevel=$sshd_log_level" -o "SetEnv=TELCHAR_IPC_SOCKET=$TELCHAR_IPC_SOCKET TELCHAR_CONFIG=/etc/telchar/frontend.toml" -f "$sshd_config")
 
 credential_digest() {
 	sha256sum "${credential_files[@]}"

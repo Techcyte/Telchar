@@ -41,7 +41,11 @@ fn forced_command_preserves_public_key_and_certificate_identities() {
     };
     let ca = fingerprint("ca.pub");
     let config = root.path().join("telchar.toml");
-    fs::write(&config, "[audit]\nenabled = true\n").unwrap();
+    fs::write(
+        &config,
+        "route_trivial_local = false\n[audit]\nenabled = true\n",
+    )
+    .unwrap();
     for (file, expected_id, audit) in [
         (
             "client.pub",

@@ -1142,7 +1142,7 @@ fn validated_producer_survives_restart_without_fabricating_cache_production() {
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let config_path = root.path().join("service.toml");
     std::fs::write(&config_path, format!(
-        "[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[[backends.ssh]]\nidentity_file = {:?}\nknown_hosts_file = {:?}\nssh_program = {:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", identity, known_hosts, ssh,
+        "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[[backends.ssh]]\nidentity_file = {:?}\nknown_hosts_file = {:?}\nssh_program = {:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n", identity, known_hosts, ssh,
     )).unwrap();
     let config =
         telchar::service::config::ServiceConfig::load_with_environment(&config_path, |_| None)
@@ -1475,6 +1475,7 @@ fn autoscaling_demand_counts_shared_executions_and_restores_after_restart() {
     claim(); // Equivalent follower does not add a shared execution.
     telchar::persistence::enqueue_shared_build(fixture.url(), derivation, "quota", 4).unwrap();
     let queued = vec![telchar::persistence::SharedBuildDemand {
+        trivial: false,
         system: "x86_64-linux".into(),
         features: vec![],
         queued: 1,
@@ -1487,6 +1488,7 @@ fn autoscaling_demand_counts_shared_executions_and_restores_after_restart() {
     assert_eq!(
         read(&fixture),
         [telchar::persistence::SharedBuildDemand {
+            trivial: false,
             system: "x86_64-linux".into(),
             features: vec![],
             queued: 0,
@@ -1504,4 +1506,69 @@ fn autoscaling_demand_counts_shared_executions_and_restores_after_restart() {
     )
     .unwrap();
     assert!(read(&fixture).is_empty());
+}
+
+#[test]
+fn autoscaling_demand_classifies_admitted_specs_and_rejects_unknown_active_specs() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    for (index, environment, builder) in [
+        (
+            0,
+            vec![(b"preferLocalBuild".to_vec(), b"1".to_vec())],
+            b"/bin/sh".to_vec(),
+        ),
+        (
+            1,
+            vec![(b"__json".to_vec(), br#"{"preferLocalBuild":true}"#.to_vec())],
+            b"/bin/sh".to_vec(),
+        ),
+        (2, vec![], b"builtin:fetchurl".to_vec()),
+        (3, vec![], b"/bin/sh".to_vec()),
+    ] {
+        let mut value = serde_json::to_value(durable_build_request()).unwrap();
+        let derivation =
+            format!("/nix/store/11111111111111111111111111111111-demand-class-{index}.drv");
+        value["derivation_path"] = serde_json::json!(derivation.as_bytes());
+        if index == 2 {
+            value["system"] = serde_json::json!("builtin");
+        }
+        value["builder"] = serde_json::json!(builder);
+        value["environment"] = serde_json::json!(environment);
+        let request = serde_json::from_value::<telchar::build::BuildRequest>(value).unwrap();
+        telchar::persistence::claim_shared_build_with_request(
+            fixture.url(),
+            &derivation,
+            &request.shared_build_digest(),
+            "local",
+            BackendKind::Local,
+            BackendKind::Local.capabilities(),
+            None,
+            &["/nix/store/22222222222222222222222222222222-shared"],
+            &request,
+        )
+        .unwrap();
+        telchar::persistence::enqueue_shared_build(fixture.url(), &derivation, "quota", 16)
+            .unwrap();
+    }
+    let demand = telchar::persistence::read_shared_build_demand(fixture.url()).unwrap();
+    assert_eq!(demand.len(), 3);
+    assert_eq!(
+        demand
+            .iter()
+            .filter(|entry| entry.trivial)
+            .map(|entry| entry.queued)
+            .sum::<u64>(),
+        3
+    );
+    assert_eq!(
+        demand.iter().find(|entry| !entry.trivial).unwrap().queued,
+        1
+    );
+    let path = "/nix/store/11111111111111111111111111111111-demand-class-0.drv";
+    let mut client = fixture.connect();
+    for specification in [None, Some("{}".to_owned())] {
+        client.execute("UPDATE shared_builds SET build_request = $1::text::jsonb WHERE derivation_path = $2", &[&specification, &path]).unwrap();
+        assert!(telchar::persistence::read_shared_build_demand(fixture.url()).is_err());
+    }
 }

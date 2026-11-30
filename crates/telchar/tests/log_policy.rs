@@ -9,7 +9,7 @@ fn load(contents: &str) -> std::io::Result<ServiceConfig> {
 
 #[test]
 fn log_policy_requires_explicit_bounded_configuration_and_restart() {
-    let disabled = load("").unwrap();
+    let disabled = load("route_trivial_local = false\n").unwrap();
     assert!(disabled.log_retention().is_none());
     let fields = [
         ("retention_days", "7"),
@@ -20,7 +20,7 @@ fn log_policy_requires_explicit_bounded_configuration_and_restart() {
         ("maximum_spool_bytes", "67584"),
     ];
     let policy = |replacement: Option<(&str, &str)>| {
-        let mut text = "[log_retention]\n".to_owned();
+        let mut text = "route_trivial_local = false\n[log_retention]\n".to_owned();
         for (name, value) in fields {
             let value = replacement
                 .filter(|(key, _)| *key == name)

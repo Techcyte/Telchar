@@ -14,7 +14,8 @@ fn environment_overrides_toml_scalars() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 running_disconnect_policy = "detach-and-finish"
 output_retention_seconds = 3600
 [database]
@@ -73,7 +74,8 @@ fn identity_mapping_file_replaces_toml_mapping_set() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [identity.credentials."ssh-pubkey:SHA256:file"]
 audit_subject = "file-owner"
 "#,

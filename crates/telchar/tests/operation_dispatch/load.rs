@@ -21,7 +21,7 @@ fn mixed_batches(duration: Duration) {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("telchar.toml");
     let mut source = String::from(
-        "[scheduling.default]\nmaximum_queued_builds = 64\nmaximum_active_builds = 2\n\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 4\n",
+        "route_trivial_local = false\n[scheduling.default]\nmaximum_queued_builds = 64\nmaximum_active_builds = 2\n\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 4\n",
     );
     for subject in 0..4 {
         source.push_str(&format!("\n[identity.credentials.\"ssh-pubkey:SHA256:load{subject}\"]\naudit_subject = \"load{subject}\"\nquota_subject = \"load{subject}\"\n"));

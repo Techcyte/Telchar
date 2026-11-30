@@ -157,7 +157,8 @@ fn rejects_invalid_configured_tls_material() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad-tls]
 system = "x86_64-linux"

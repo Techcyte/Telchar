@@ -50,6 +50,7 @@ import ./nixos/oci.nix {
   );
   nixos-direct-store-example = import ./nixos/direct-store-example.nix checkArgs;
   nixos-cached-output = import ./nixos/cached-output.nix checkArgs;
+  nixos-trivial-local = import ./nixos/trivial-local.nix checkArgs;
   nixos-export-connections = import ./nixos/export-connections.nix checkArgs;
   nixos-import-connections = import ./nixos/import-connections.nix checkArgs;
   nixos-query-trace = import ./nixos/import-connections.nix (checkArgs // { traceQueries = true; });

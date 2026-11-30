@@ -40,6 +40,7 @@ in
                 systemd.services.telchar-daemon.environment.TELCHAR_CONFIG =
                   pkgs.lib.mkForce "/var/lib/telchar-import/telchar.toml";
                 environment.etc."telchar/nomad.toml".text = ''
+                  route_trivial_local = false
                   running_disconnect_policy = "detach-and-finish"
 
                   [[backends.nomad]]

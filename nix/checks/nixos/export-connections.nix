@@ -50,6 +50,7 @@ pkgs.testers.nixosTest {
           hostKeyFile = "/etc/ssh/ssh_host_ed25519_key";
           authorizedKeysFile = "/etc/ssh/authorized_keys.d/telchar";
         };
+        settings.route_trivial_local = false;
         settings.backends.local = {
           name = "local";
           inherit system;

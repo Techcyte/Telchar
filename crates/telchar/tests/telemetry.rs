@@ -64,6 +64,8 @@ fn assert_grpc_signals(collector: &Collector, stderr: &str) {
     assert!(stderr.contains(&format!("trace_id={trace_id}")));
     let names = collector.metric_names();
     for expected in [
+        "telchar.build.trivial_local.dispatches",
+        "telchar.build.trivial_local.duration",
         "telchar.build.requests",
         "telchar.build.request.duration",
         "telchar.service.session.rejections",
@@ -129,7 +131,7 @@ fn frontend_relay(outage: bool) {
     std::fs::create_dir(&root).expect("isolated frontend directory creates");
     let socket = root.join("ipc");
     let config = root.join("service.toml");
-    std::fs::write(&config, "").unwrap();
+    std::fs::write(&config, "route_trivial_local = false\n").unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_telchar"))

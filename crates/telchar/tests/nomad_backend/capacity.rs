@@ -21,11 +21,14 @@ fn restored_capacity(stalled: bool) {
     fs::write(
         &path,
         format!(
-            "[backends]\npermit_wait_seconds = 1\n{}",
-            fs::read_to_string(&path).unwrap().replace(
-                "runtime_limit_seconds = 60",
-                "runtime_limit_seconds = 60\ncleanup_timeout_seconds = 1"
-            )
+            "route_trivial_local = false\n[backends]\npermit_wait_seconds = 1\n{}",
+            fs::read_to_string(&path)
+                .unwrap()
+                .replace("route_trivial_local = false\n", "")
+                .replace(
+                    "runtime_limit_seconds = 60",
+                    "runtime_limit_seconds = 60\ncleanup_timeout_seconds = 1"
+                )
         ),
     )
     .unwrap();

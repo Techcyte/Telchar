@@ -89,11 +89,16 @@ impl SchedulingLimits {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalBackendConfig {
+    pub(super) trivial_only: bool,
     pub(super) target: BackendTarget,
     pub(super) maximum_concurrent_builds: usize,
 }
 
 impl LocalBackendConfig {
+    pub fn trivial_only(&self) -> bool {
+        self.trivial_only
+    }
+
     pub fn target(&self) -> &BackendTarget {
         &self.target
     }

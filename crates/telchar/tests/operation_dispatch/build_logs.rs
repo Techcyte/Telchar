@@ -8,7 +8,7 @@ fn configured_log_capture_finishes_while_frontend_is_unread() {
     let logs = root.path().join("logs");
     fs::create_dir(&logs).unwrap();
     let config = root.path().join("service.toml");
-    fs::write(&config, format!("[log_retention]\nretention_days = 7\ndirectory = '{}'\nmaximum_bytes = 1048576\nmaximum_queue_bytes = 1048576\nmaximum_captures = 1\nmaximum_spool_bytes = 4194304\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n", logs.display())).unwrap();
+    fs::write(&config, format!("route_trivial_local = false\n[log_retention]\nretention_days = 7\ndirectory = '{}'\nmaximum_bytes = 1048576\nmaximum_queue_bytes = 1048576\nmaximum_captures = 1\nmaximum_spool_bytes = 4194304\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n", logs.display())).unwrap();
     let helper = root.path().join("helper");
     fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nprintf 'archived-build-output' >&2\nprintf '%s' '{\"version\":1,\"success\":true,\"status\":\"built\",\"outputs\":[[\"out\",\"/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract\"]]}'\n").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();

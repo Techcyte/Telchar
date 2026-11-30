@@ -47,7 +47,11 @@ fn reload_publishes_inventory_generation_and_disables_removed_hosts_in_old_snaps
     };
     fs::write(
         &config_path,
-        format!("{}{}", backend("builder-a"), backend("builder-b")),
+        format!(
+            "route_trivial_local = false\n{}{}",
+            backend("builder-a"),
+            backend("builder-b")
+        ),
     )
     .expect("initial configuration writes");
     let mut current = ServiceConfig::load_with_environment(&config_path, |_| None)
@@ -79,7 +83,11 @@ fn reload_publishes_inventory_generation_and_disables_removed_hosts_in_old_snaps
 
     fs::write(
         &config_path,
-        format!("{}{}", backend("builder-b"), backend("builder-c")),
+        format!(
+            "route_trivial_local = false\n{}{}",
+            backend("builder-b"),
+            backend("builder-c")
+        ),
     )
     .expect("replacement configuration writes");
     let replacement = ServiceConfig::load_with_environment(&config_path, |_| None)
@@ -145,7 +153,7 @@ fn reload_preserves_discovered_inventory_while_replacing_static_leaves() {
     let config_path = root.path().join("telchar.toml");
     let config = |host: &str| {
         format!(
-            "[[backends.ssh]]\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.{host}]\naddress = \"{host}\"\n[backends.ssh.dynamic]\nsource = \"consul\"\nendpoint = \"http://127.0.0.1:8500\"\nservice = \"builder\"\n",
+            "route_trivial_local = false\n[[backends.ssh]]\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.{host}]\naddress = \"{host}\"\n[backends.ssh.dynamic]\nsource = \"consul\"\nendpoint = \"http://127.0.0.1:8500\"\nservice = \"builder\"\n",
             identity.display(),
             known_hosts.display(),
             ssh.display()
@@ -256,7 +264,8 @@ fn reload_refreshes_nomad_token_file_contents() {
 
 fn nomad_config(endpoint: &str, token_file: &std::path::Path) -> String {
     format!(
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.nomad]]
 [backends.nomad.nomad-test]
 system = "x86_64-linux"

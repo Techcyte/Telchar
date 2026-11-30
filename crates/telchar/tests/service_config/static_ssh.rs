@@ -20,7 +20,8 @@ fn loads_multiple_named_ssh_pools_with_cascading_static_host_overrides() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.ssh]]
 system = "x86_64-linux"
 maximum_concurrent_builds = 1
@@ -135,7 +136,8 @@ fn rejects_ssh_pool_that_mixes_consul_source_with_static_hosts() {
     let config_path = root.join("telchar.toml");
     fs::write(
         &config_path,
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.ssh]]
 
 [backends.ssh.any_name]
@@ -178,7 +180,8 @@ fn loads_static_ssh_backend_with_fixed_credentials_and_pinned_host_keys() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.ssh]]
 system = "aarch64-darwin"
 supported_features = ["apple-virt", "big-parallel"]
@@ -249,13 +252,21 @@ fn reload_accepts_static_ssh_inventory_additions_and_removals() {
             ssh_program.display()
         )
     };
-    fs::write(&config_path, backend("builder-a", 1)).expect("initial configuration writes");
+    fs::write(
+        &config_path,
+        format!("route_trivial_local = false\n{}", backend("builder-a", 1)),
+    )
+    .expect("initial configuration writes");
     environment.set("TELCHAR_CONFIG", &config_path);
     let original = load(&environment).expect("initial configuration loads");
 
     fs::write(
         &config_path,
-        format!("{}{}", backend("builder-a", 1), backend("builder-b", 2)),
+        format!(
+            "route_trivial_local = false\n{}{}",
+            backend("builder-a", 1),
+            backend("builder-b", 2)
+        ),
     )
     .expect("additive configuration writes");
     let additive = load(&environment).expect("additive configuration loads");
@@ -269,11 +280,15 @@ fn reload_accepts_static_ssh_inventory_additions_and_removals() {
         }
     );
 
-    fs::write(&config_path, backend("builder-a", 2)).expect("changed configuration writes");
+    fs::write(
+        &config_path,
+        format!("route_trivial_local = false\n{}", backend("builder-a", 2)),
+    )
+    .expect("changed configuration writes");
     let changed = load(&environment).expect("changed configuration loads");
     assert!(original.validate_static_ssh_reload(&changed).is_err());
 
-    fs::write(&config_path, "").expect("removed configuration writes");
+    fs::write(&config_path, "route_trivial_local = false\n").expect("removed configuration writes");
     let removed = load(&environment).expect("removed configuration loads");
     assert_eq!(
         original
@@ -306,7 +321,7 @@ fn static_ssh_backend_defaults_health_check_intervals() {
     fs::write(
         &config_path,
         format!(
-            "[[backends.ssh]]\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder.example\"\n",
+            "route_trivial_local = false\n[[backends.ssh]]\nidentity_file = \"{}\"\nknown_hosts_file = \"{}\"\nssh_program = \"{}\"\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.builder]\naddress = \"builder.example\"\n",
             identity_file.display(),
             known_hosts_file.display(),
             ssh_program.display()
@@ -346,7 +361,8 @@ fn static_ssh_backend_rejects_unpinned_or_unsafe_credentials() {
     fs::write(
         &config_path,
         format!(
-            r#"
+            r#"route_trivial_local = false
+
 [[backends.ssh]]
 identity_file = "{}"
 known_hosts_file = "relative-known-hosts"
@@ -385,7 +401,8 @@ fn static_ssh_backend_rejects_duplicate_names_and_missing_host_keys() {
     fs::write(&known_hosts_file, "\n# no pinned keys\n").expect("known hosts writes");
     let config_path = root.join("telchar.toml");
     let backend = format!(
-        r#"
+        r#"route_trivial_local = false
+
 [[backends.ssh]]
 identity_file = "{}"
 known_hosts_file = "{}"

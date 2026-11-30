@@ -41,6 +41,7 @@ The flake includes a NixOS module:
     package = inputs.telchar.packages.${pkgs.system}.telchar;
     database.urlFile = "/run/secrets/telchar-database-url";
     settings = {
+      local_trivial_backend = "local";
       backends.local = {
         name = "local";
         system = pkgs.system;
@@ -50,6 +51,15 @@ The flake includes a NixOS module:
   };
 }
 ```
+
+By default, compatible trivial derivations (`preferLocalBuild` or admitted Nix
+builtins) are pinned to the named local backend, with four independent slots.
+Set `local_trivial_backend` to that backend's name, or explicitly set
+`route_trivial_local = false` to retain ordinary routing (required for remote-only
+configurations). Set `[backends.local].trivial_only = true` (default `false`) to
+keep ordinary builds off that local backend even when remotes are unavailable.
+This requires trivial-local routing enabled and a restart. See
+[trivial-local routing](docs/operations.md#trivial-local-routing).
 
 The module manages the daemon, account, runtime/state directories, configuration, and credential inputs. This example assumes the deployment already supplies PostgreSQL, host Nix permissions, retained GC-root directories, SSH ingress, and credentials.
 

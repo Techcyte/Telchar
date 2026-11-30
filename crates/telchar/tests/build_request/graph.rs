@@ -162,7 +162,7 @@ fn several_roots_share_graph_order_and_request_limits() {
 #[test]
 fn configured_limits_control_graph_admission() {
     let root = std::env::temp_dir().join(format!("telchar-graph-config-{}", std::process::id()));
-    std::fs::write(&root, "maximum_stored_build_nodes = 2\nmaximum_stored_build_depth = 2\nmaximum_stored_build_bytes = 1048576\n").unwrap();
+    std::fs::write(&root, "route_trivial_local = false\nmaximum_stored_build_nodes = 2\nmaximum_stored_build_depth = 2\nmaximum_stored_build_bytes = 1048576\n").unwrap();
     let config =
         telchar::service::config::ServiceConfig::load_with_environment(&root, |_| None).unwrap();
     std::fs::remove_file(root).unwrap();

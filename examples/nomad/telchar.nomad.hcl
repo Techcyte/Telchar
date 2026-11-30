@@ -303,6 +303,7 @@ EOH
 
 # OPERATOR POLICY: detached requests continue to completion. This prevents a
 # transient client disconnect from cancelling already-dispatched execution.
+route_trivial_local = false
 running_disconnect_policy = "detach-and-finish"
 
 # OPERATOR POLICY: defaults are 3600 seconds and i64::MAX bytes respectively.

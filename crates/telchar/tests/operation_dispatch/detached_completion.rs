@@ -216,7 +216,7 @@ fn detached_frontend_finishes_valid_output_and_retains_output_resources() {
     ));
     fs::create_dir(&root).expect("fixture root creates");
     let config = root.join("audit.toml");
-    fs::write(&config, "[audit]\nenabled = true\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\n[audit]\nenabled = true\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let helper = root.join("build-helper");
     let pid_path = root.join("pid");
     let started = root.join("started");

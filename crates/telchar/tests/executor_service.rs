@@ -223,9 +223,16 @@ fn request(
 }
 
 fn executor_command(socket: &Path, database_url: &str) -> Command {
+    // The standalone executor owns no gateway dispatch policy.
+    fs::create_dir_all(socket.parent().unwrap()).expect("executor directory creates");
+    fs::set_permissions(socket.parent().unwrap(), fs::Permissions::from_mode(0o700))
+        .expect("executor directory is private");
+    let config = socket.parent().unwrap().join("executor-config.toml");
+    fs::write(&config, "route_trivial_local = false\n").expect("executor config writes");
     let mut command = Command::new(env!("CARGO_BIN_EXE_telchar"));
     command
         .arg("executor")
+        .env("TELCHAR_CONFIG", config)
         .env("TELCHAR_DATABASE_URL", database_url)
         .env("TELCHAR_EXECUTOR_SOCKET", socket)
         .env(
@@ -296,7 +303,7 @@ fn executor_exits_at_expiry_even_with_a_silent_ipc_connection() {
     let config = root.join("executor.toml");
     fs::write(
         &config,
-        "[database]\nownership_renewal_seconds = 1\nownership_lease_seconds = 3\n",
+        "route_trivial_local = false\n[database]\nownership_renewal_seconds = 1\nownership_lease_seconds = 3\n",
     )
     .unwrap();
     let socket = root.join("executor.sock");

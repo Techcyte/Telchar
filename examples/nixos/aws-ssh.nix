@@ -9,6 +9,7 @@ in
   services.telchar = {
     enable = true;
     database.url = "host=/run/postgresql user=${cfg.user} dbname=${cfg.user}";
+    settings.route_trivial_local = false;
     settings.backends.ssh = [
       {
         system = "x86_64-linux";

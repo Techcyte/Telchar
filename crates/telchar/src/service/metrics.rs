@@ -39,6 +39,8 @@ struct Instruments {
     backend_permits_waiting: Gauge<u64>,
     backend_permit_wait_duration: Histogram<f64>,
     backend_selections: Counter<u64>,
+    trivial_local_builds: Counter<u64>,
+    trivial_local_duration: Histogram<f64>,
     backend_executions: Counter<u64>,
     backend_execution_duration: Histogram<f64>,
     static_ssh_available: Gauge<u64>,
@@ -88,7 +90,7 @@ struct GaugeState {
     shared_build_collecting: u64,
     shared_build_in_flight: u64,
     shared_build_waiting_followers: u64,
-    backend_permits: BTreeMap<String, (String, u64, u64, u64)>,
+    backend_permits: BTreeMap<(String, &'static str), (String, u64, u64, u64)>,
     static_ssh_health: (u64, u64),
     transfer_active: BTreeMap<(String, String, String), u64>,
     recovery_monitoring: u64,
@@ -236,6 +238,14 @@ fn instruments() -> &'static Instruments {
                 .build(),
             backend_permit_wait_duration: meter
                 .f64_histogram("telchar.backend.permit.wait.duration")
+                .with_unit("s")
+                .build(),
+            trivial_local_builds: meter
+                .u64_counter("telchar.build.trivial_local.dispatches")
+                .with_unit("{build}")
+                .build(),
+            trivial_local_duration: meter
+                .f64_histogram("telchar.build.trivial_local.duration")
                 .with_unit("s")
                 .build(),
             backend_selections: meter
@@ -655,15 +665,19 @@ pub fn shared_build_left_queue() {
         .record(state.shared_build_queue_depth, &[]);
 }
 
-pub fn backend_configured(name: &str, kind: &str, limit: u64) {
+pub fn backend_configured(name: &str, kind: &str, limit: u64, capacity_class: &'static str) {
     let mut state = gauge_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state
+    let entry = state
         .backend_permits
-        .insert(name.to_owned(), (kind.to_owned(), 0, limit, 0));
-    let attributes = backend_attributes(name, kind);
-    instruments().backend_permits_active.record(0, &attributes);
+        .entry((name.to_owned(), capacity_class))
+        .or_insert((kind.to_owned(), 0, limit, 0));
+    entry.2 = limit;
+    let attributes = capacity_attributes(name, kind, capacity_class);
+    instruments()
+        .backend_permits_active
+        .record(entry.1, &attributes);
     instruments()
         .backend_permits_limit
         .record(limit, &attributes);
@@ -728,44 +742,49 @@ pub fn backend_selection(
     instruments().backend_selections.add(1, &attributes);
 }
 
-pub fn backend_permit_wait_started(name: &str, kind: &str) {
+pub fn backend_permit_wait_started(name: &str, kind: &str, capacity_class: &'static str) {
     let mut state = gauge_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let entry = state
         .backend_permits
-        .entry(name.to_owned())
+        .entry((name.to_owned(), capacity_class))
         .or_insert_with(|| (kind.to_owned(), 0, 0, 0));
     entry.3 = entry.3.saturating_add(1);
     instruments()
         .backend_permits_waiting
-        .record(entry.3, &backend_attributes(name, kind));
+        .record(entry.3, &capacity_attributes(name, kind, capacity_class));
 }
 
-pub fn backend_permit_wait_finished(name: &str, kind: &str) {
+pub fn backend_permit_wait_finished(name: &str, kind: &str, capacity_class: &'static str) {
     let mut state = gauge_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let entry = state
         .backend_permits
-        .entry(name.to_owned())
+        .entry((name.to_owned(), capacity_class))
         .or_insert_with(|| (kind.to_owned(), 0, 0, 0));
     entry.3 = entry.3.saturating_sub(1);
     instruments()
         .backend_permits_waiting
-        .record(entry.3, &backend_attributes(name, kind));
+        .record(entry.3, &capacity_attributes(name, kind, capacity_class));
 }
 
-pub fn backend_permit_acquired(name: &str, kind: &str, wait: Duration) {
+pub fn backend_permit_acquired(
+    name: &str,
+    kind: &str,
+    wait: Duration,
+    capacity_class: &'static str,
+) {
     let mut state = gauge_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let entry = state
         .backend_permits
-        .entry(name.to_owned())
+        .entry((name.to_owned(), capacity_class))
         .or_insert_with(|| (kind.to_owned(), 0, 0, 0));
     entry.1 = entry.1.saturating_add(1);
-    let attributes = backend_attributes(name, kind);
+    let attributes = capacity_attributes(name, kind, capacity_class);
     instruments()
         .backend_permits_active
         .record(entry.1, &attributes);
@@ -774,18 +793,18 @@ pub fn backend_permit_acquired(name: &str, kind: &str, wait: Duration) {
         .record(seconds(wait), &attributes);
 }
 
-pub fn backend_permit_released(name: &str, kind: &str) {
+pub fn backend_permit_released(name: &str, kind: &str, capacity_class: &'static str) {
     let mut state = gauge_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let entry = state
         .backend_permits
-        .entry(name.to_owned())
+        .entry((name.to_owned(), capacity_class))
         .or_insert_with(|| (kind.to_owned(), 0, 0, 0));
     entry.1 = entry.1.saturating_sub(1);
     instruments()
         .backend_permits_active
-        .record(entry.1, &backend_attributes(name, kind));
+        .record(entry.1, &capacity_attributes(name, kind, capacity_class));
 }
 
 pub fn backend_execution_finished(
@@ -1094,6 +1113,28 @@ mod tests {
     }
 
     #[test]
+    fn backend_permit_gauges_keep_capacity_classes_independent_across_reload() {
+        use super::*;
+        let name = "capacity-class-test";
+        backend_configured(name, "local", 1, "ordinary");
+        backend_configured(name, "local", 4, "trivial");
+        backend_permit_acquired(name, "local", Duration::ZERO, "ordinary");
+        backend_permit_acquired(name, "local", Duration::ZERO, "trivial");
+        backend_permit_acquired(name, "local", Duration::ZERO, "trivial");
+        backend_configured(name, "local", 4, "trivial");
+        {
+            let state = gauge_state().lock().unwrap();
+            assert_eq!(state.backend_permits[&(name.to_owned(), "ordinary")].1, 1);
+            assert_eq!(state.backend_permits[&(name.to_owned(), "ordinary")].2, 1);
+            assert_eq!(state.backend_permits[&(name.to_owned(), "trivial")].1, 2);
+            assert_eq!(state.backend_permits[&(name.to_owned(), "trivial")].2, 4);
+        }
+        backend_permit_released(name, "local", "ordinary");
+        backend_permit_released(name, "local", "trivial");
+        backend_permit_released(name, "local", "trivial");
+    }
+
+    #[test]
     fn failed_claim_does_not_change_running_or_collecting_gauges() {
         let mut state = GaugeState::default();
 
@@ -1105,6 +1146,12 @@ mod tests {
 }
 
 pub fn emit_smoke_metrics() {
+    drop(TrivialLocalExecution::start(
+        crate::build::TrivialBuildReason::PreferLocalBuild,
+    ));
+    drop(TrivialLocalExecution::start(
+        crate::build::TrivialBuildReason::Builtin,
+    ));
     input_supplied("static_ssh", "smoke", "substituters", 17);
     input_supplied("static_ssh", "smoke", "gateway", 23);
     input_supplied("nomad", "smoke", "substituters", 31);
@@ -1131,12 +1178,12 @@ pub fn emit_smoke_metrics() {
     });
     shared_build_enqueued();
     shared_build_admitted(Duration::from_millis(5));
-    backend_configured("smoke", "local", 2);
+    backend_configured("smoke", "local", 2, "ordinary");
     backend_selection(Some("smoke"), Some("local"), "selected", None);
-    backend_permit_wait_started("smoke", "local");
-    backend_permit_wait_finished("smoke", "local");
-    backend_permit_acquired("smoke", "local", Duration::from_millis(2));
-    backend_permit_released("smoke", "local");
+    backend_permit_wait_started("smoke", "local", "ordinary");
+    backend_permit_wait_finished("smoke", "local", "ordinary");
+    backend_permit_acquired("smoke", "local", Duration::from_millis(2), "ordinary");
+    backend_permit_released("smoke", "local", "ordinary");
     backend_execution_finished(
         "smoke",
         "local",
@@ -1200,6 +1247,38 @@ pub fn refresh_autoscaling(
     backends: &crate::backend::routing::ConfiguredBackends,
 ) -> std::io::Result<()> {
     autoscaling::refresh(database, backends)
+}
+
+fn capacity_attributes(name: &str, kind: &str, capacity_class: &'static str) -> Vec<KeyValue> {
+    let mut attributes = backend_attributes(name, kind).to_vec();
+    attributes.push(KeyValue::new("capacity_class", capacity_class));
+    attributes
+}
+
+pub(crate) struct TrivialLocalExecution {
+    reason: crate::build::TrivialBuildReason,
+    started: std::time::Instant,
+}
+
+impl TrivialLocalExecution {
+    pub(crate) fn start(reason: crate::build::TrivialBuildReason) -> Self {
+        instruments()
+            .trivial_local_builds
+            .add(1, &[KeyValue::new("reason", reason.as_str())]);
+        Self {
+            reason,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for TrivialLocalExecution {
+    fn drop(&mut self) {
+        instruments().trivial_local_duration.record(
+            seconds(self.started.elapsed()),
+            &[KeyValue::new("reason", self.reason.as_str())],
+        );
+    }
 }
 
 /// Successfully supplied inputs only; preexisting valid paths are excluded.

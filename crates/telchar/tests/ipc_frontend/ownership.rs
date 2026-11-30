@@ -313,6 +313,7 @@ fn second_daemon_cannot_replace_live_socket() {
 
     let mut frontend = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", frontend_config(&socket))
         .env("TELCHAR_IPC_SOCKET", &socket)
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
         .stdin(Stdio::piped())
@@ -362,6 +363,7 @@ fn daemon_pauses_new_sessions_during_outage_and_recovers_without_takeover() {
     );
     let mut frontend = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", frontend_config(&socket))
         .env("TELCHAR_IPC_SOCKET", &socket)
         .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
         .stdin(Stdio::piped())

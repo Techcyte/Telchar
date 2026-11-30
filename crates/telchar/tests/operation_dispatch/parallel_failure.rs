@@ -37,7 +37,7 @@ fn running_failure_case(keep_going: bool, continuation: bool, cancel_running: bo
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let config = root.path().join("config.toml");
-    fs::write(&config, format!("direct_store_max_concurrent_nodes = 2\ndirect_store_keep_going = {keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 2\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
+    fs::write(&config, format!("route_trivial_local = false\ndirect_store_max_concurrent_nodes = 2\ndirect_store_keep_going = {keep_going}\ndirect_store_continue_after_failure = {continuation}\nrunning_disconnect_policy = \"{}\"\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 2\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n", if cancel_running { "cancel-running" } else { "detach-and-finish" })).unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],

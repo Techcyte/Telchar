@@ -17,7 +17,7 @@ fn disconnected_graph_cancels_queued_node_without_waiting_for_subject_capacity()
         .trim()
         .to_owned();
     let config = root.path().join("config.toml");
-    fs::write(&config, "running_disconnect_policy = \"cancel-running\"\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
+    fs::write(&config, "route_trivial_local = false\nrunning_disconnect_policy = \"cancel-running\"\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 2\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [("TELCHAR_CONFIG", config.display().to_string())],
