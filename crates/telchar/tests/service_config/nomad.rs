@@ -56,6 +56,9 @@ job_name_scope = "telchar"
 poll_interval_seconds = 1
 runtime_limit_seconds = 3600
 
+input_source = "substituters"
+input_substitution_timeout_seconds = 17
+
 [backends.nomad.transfer_limits]
 stream_buffer_bytes = 131072
 
@@ -76,6 +79,8 @@ mode = "daemon"
 uri = "unix:///nix/var/nix/daemon-socket/socket"
 
 [backends.nomad.secondary]
+input_source = "gateway"
+input_substitution_timeout_seconds = 23
 [backends.nomad.secondary.driver_config]
 command = "/bin/true"
 [backends.nomad.secondary.resources]
@@ -98,6 +103,27 @@ output_collection_timeout_seconds = 900
     environment.set("TELCHAR_CONFIG", &config_path);
 
     let config = load(&environment).expect("configuration loads");
+    use telchar::service::config::InputSource;
+    assert_eq!(
+        config.nomad_backends()[0].input_source(),
+        InputSource::Substituters
+    );
+    assert_eq!(
+        config.nomad_backends()[0]
+            .input_substitution_timeout()
+            .as_secs(),
+        17
+    );
+    assert_eq!(
+        config.nomad_backends()[1].input_source(),
+        InputSource::Gateway
+    );
+    assert_eq!(
+        config.nomad_backends()[1]
+            .input_substitution_timeout()
+            .as_secs(),
+        23
+    );
     let primary = config
         .nomad_backends()
         .iter()

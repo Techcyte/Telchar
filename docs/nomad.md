@@ -87,7 +87,24 @@ The gateway can use a host daemon socket or a dedicated sibling Nix-daemon task.
 
 Operators control privileged socket/directory mounts. Telchar does not create arbitrary mounts or let clients select stores.
 
-The worker checks every path in the admitted closure manifest and requests only invalid paths. Allocation-side Nix configuration can warm the store before callback startup; the callback does not substitute or realize paths between validity checks and requests.
+The worker checks every path in the admitted closure manifest and requests only
+invalid paths. With the default `input_source = "gateway"`, it does not substitute
+between validity checks and requests. Opt-in `input_source = "substituters"` asks
+its own daemon to substitute missing manifest paths, then requests only those
+still invalid. `input_substitution_timeout_seconds` defaults to `60` (positive,
+at most `604800`); errors and expiry fall back to gateway staging on a fresh
+connection. Both options inherit from Nomad group to named backend. Telchar
+renders them as reserved `TELCHAR_INPUT_SOURCE` and
+`TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS` task variables.
+
+Configure caches, trust and credentials on that daemon, using host configuration
+or an operator-owned prestart task; client cache settings do not configure it.
+Substitution consumes setup and callback lifetime rather than extending them;
+allow room for both the attempt and gateway fallback in setup/idle/overall limits.
+The attempt is capped by remaining overall connection lifetime. See
+[worker input sources](operations.md#worker-input-sources) and
+[source counter locations and semantics](metrics.md#worker-input-sources).
+Allocation-side Nix configuration may also warm the store before callback startup.
 
 Only manifest paths may be requested, regardless of store availability. NAR chunks carry exact paths, offsets, sizes, and final markers in non-interleaved order. Empty chunks, gaps, overlaps, interleaving, duplicates, early/late completion, and aggregate-limit violations fail closed. Memory and output spooling are bounded; small complete NARs may remain in memory before spilling to disk.
 

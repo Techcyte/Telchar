@@ -63,6 +63,13 @@ for name in [
     source = source[: opening + 1] + probe + source[end - 1 :]
 client.write_text(source)
 
+# Count actual gateway NAR exports by exact path, independently of source counters.
+replace(
+    "crates/telchar/src/store/daemon.rs",
+    'event = "store.daemon.nar_from_path.completed",\n            nar_size,',
+    'event = "store.daemon.nar_from_path.completed",\n            path = %String::from_utf8_lossy(path),\n            nar_size,',
+)
+
 # Observe actual WebSocket I/O, not repeated in-memory frame validation.
 replace(
     "crates/telchar/src/nomad/callback_http.rs",

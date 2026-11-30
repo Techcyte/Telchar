@@ -274,13 +274,9 @@ impl StaticSshBackend {
                 let result = (|| {
                     pool::Connection::prepare(&mut lease, &self.config, &active)?;
                     execute_remote_build(
-                        lease
-                            .connection
-                            .as_mut()
-                            .expect("prepared connection")
-                            .remote
-                            .as_mut()
-                            .expect("connected worker"),
+                        &mut lease,
+                        &self.config,
+                        &active,
                         &gateway,
                         execution,
                         &log_sender,
@@ -353,7 +349,9 @@ impl BuildBackend for StaticSshBackend {
 }
 
 fn execute_remote_build(
-    remote: &mut WorkerClient<WorkerStream>,
+    lease: &mut pool::Lease,
+    config: &StaticSshBackendConfig,
+    active: &std::sync::Mutex<pool::ActiveConnection>,
     gateway: &GatewayStoreEndpoint,
     execution: &BuildExecution<'_>,
     logs: &std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -380,8 +378,14 @@ fn execute_remote_build(
         .map(|path| path.store_path.as_bytes().to_vec())
         .collect::<Vec<_>>();
     let missing_started = Instant::now();
-    let missing = remote.query_missing(&closure_paths)?;
-    let inputs = select_missing_inputs(&closure, &missing)?;
+    let inputs = select_remote_inputs(lease, config, active, &closure)?;
+    let remote = lease
+        .connection
+        .as_mut()
+        .expect("prepared connection")
+        .remote
+        .as_mut()
+        .expect("connected worker");
     tracing::debug!(
         event = "backend.static_ssh.inputs.selected",
         closure_path_count = closure_paths.len(),
@@ -470,6 +474,14 @@ fn execute_remote_build(
             false,
             true,
         )?;
+        for path in &inputs {
+            crate::service::metrics::input_supplied(
+                "static_ssh",
+                config.target().name(),
+                "gateway",
+                path.nar_size,
+            );
+        }
     }
 
     tracing::debug!(
@@ -570,6 +582,75 @@ fn execute_remote_build(
         build.expected_outputs().to_vec(),
         OutputTrust::TrustedExecutor,
     )
+}
+
+fn select_remote_inputs(
+    lease: &mut pool::Lease,
+    config: &StaticSshBackendConfig,
+    active: &std::sync::Mutex<pool::ActiveConnection>,
+    closure: &[crate::store::closure::ClosurePath],
+) -> io::Result<Vec<crate::store::closure::ClosurePath>> {
+    let closure_paths = closure
+        .iter()
+        .map(|path| path.store_path.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    let remote = lease
+        .connection
+        .as_mut()
+        .expect("prepared connection")
+        .remote
+        .as_mut()
+        .expect("connected worker");
+    let missing = remote.query_missing(&closure_paths)?;
+    let mut inputs = select_missing_inputs(closure, &missing)?;
+    if config.input_source() == crate::service::config::InputSource::Substituters
+        && !inputs.is_empty()
+    {
+        let paths = inputs
+            .iter()
+            .map(|path| path.store_path.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        let result = lease
+            .connection
+            .as_mut()
+            .expect("prepared connection")
+            .substitute(&paths, config.input_substitution_timeout());
+        if result.is_err() {
+            tracing::warn!(
+                event = "static_ssh.input_substitution.fallback",
+                backend = config.target().name(),
+                "worker input substitution failed; falling back to gateway"
+            );
+            lease.connection = None;
+            pool::Connection::prepare(lease, config, active)?;
+        }
+        let remote = lease
+            .connection
+            .as_mut()
+            .expect("prepared connection")
+            .remote
+            .as_mut()
+            .expect("connected worker");
+        let valid = remote.query_valid_paths(&paths, false)?;
+        crate::store::input_source::validate_valid_paths(&paths, &valid)?;
+        inputs.retain(|path| {
+            if valid
+                .iter()
+                .any(|valid| valid == path.store_path.as_bytes())
+            {
+                crate::service::metrics::input_supplied(
+                    "static_ssh",
+                    config.target().name(),
+                    "substituters",
+                    path.nar_size,
+                );
+                false
+            } else {
+                true
+            }
+        });
+    }
+    Ok(inputs)
 }
 
 fn select_missing_inputs(
@@ -1116,3 +1197,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "static_ssh/input_tests.rs"]
+mod input_tests;

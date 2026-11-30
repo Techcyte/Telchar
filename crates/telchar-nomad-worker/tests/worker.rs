@@ -820,6 +820,15 @@ fn resolve_inputs_with_daemon(
     valid_indices: &[usize],
     invalid_response: Option<Vec<Vec<u8>>>,
 ) {
+    resolve_inputs_with_substitution(path_count, valid_indices, invalid_response, None);
+}
+
+fn resolve_inputs_with_substitution(
+    path_count: usize,
+    valid_indices: &[usize],
+    invalid_response: Option<Vec<Vec<u8>>>,
+    substitution: Option<&str>,
+) {
     use nix_worker_protocol::{
         CLIENT_WORKER_MAGIC, LATEST_WORKER_VERSION, SERVER_WORKER_MAGIC, STDERR_LAST,
     };
@@ -876,14 +885,20 @@ fn resolve_inputs_with_daemon(
         .map(|entry| entry.path.clone())
         .collect::<Vec<_>>();
     // Reverse response order to exercise set semantics, not positional matching.
+    let substitute = substitution.is_some();
     let valid = valid_indices
         .iter()
         .rev()
         .map(|&index| paths[index].clone())
         .collect::<Vec<_>>();
+    let mut final_valid = valid.clone();
+    let hit = matches!(substitution, Some("hit" | "error" | "timeout"));
+    if hit {
+        final_valid.push(paths[1].clone());
+    }
     let mut requested = paths
         .iter()
-        .filter(|path| !valid.contains(path))
+        .filter(|path| !final_valid.contains(path))
         .cloned()
         .collect::<Vec<_>>();
     requested.sort();
@@ -894,65 +909,91 @@ fn resolve_inputs_with_daemon(
     let socket_path = directory.path().join("daemon.sock");
     let daemon = UnixListener::bind(&socket_path).unwrap();
     let queried_paths = paths.clone();
+    let daemon_valid = valid.clone();
+    let mode = substitution.map(str::to_owned);
     let daemon_thread = thread::spawn(move || {
-        let (mut stream, _) = daemon.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        assert_eq!(integer(&mut stream), CLIENT_WORKER_MAGIC);
-        assert_eq!(integer(&mut stream), LATEST_WORKER_VERSION.to_wire());
-        write_integer(&mut stream, SERVER_WORKER_MAGIC);
-        write_integer(&mut stream, LATEST_WORKER_VERSION.to_wire());
-        assert_eq!(integer(&mut stream), 0); // feature negotiation
-        write_integer(&mut stream, 0);
-        assert_eq!(integer(&mut stream), 0); // obsolete CPU affinity
-        assert_eq!(integer(&mut stream), 0); // obsolete reserve space
-        write_string(&mut stream, b"2.34.8");
-        write_integer(&mut stream, 1); // trusted
-        write_integer(&mut stream, STDERR_LAST);
         let mut queries = 0;
         let mut individual_queries = 0;
-        loop {
-            let mut operation = [0; 8];
-            match stream.read_exact(&mut operation) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(error) => panic!("daemon operation read failed: {error}"),
-            }
-            let operation = u64::from_le_bytes(operation);
-            if operation == QUERY_VALID_PATHS {
-                queries += 1;
-                let count = integer(&mut stream) as usize;
-                assert!(count <= nix_worker_protocol::MAXIMUM_QUERY_VALID_PATHS);
-                let actual = (0..count).map(|_| string(&mut stream)).collect::<Vec<_>>();
-                assert_eq!(
-                    actual,
-                    queried_paths
-                        .iter()
-                        .map(|path| path.as_bytes().to_vec())
-                        .collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    integer(&mut stream),
-                    0,
-                    "validity query must not substitute"
-                );
-                write_integer(&mut stream, STDERR_LAST);
-                write_integer(&mut stream, response.len() as u64);
-                for path in &response {
-                    write_string(&mut stream, path);
+        for connection in 0..if substitute { 3 } else { 1 } {
+            let (mut stream, _) = daemon.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(integer(&mut stream), CLIENT_WORKER_MAGIC);
+            assert_eq!(integer(&mut stream), LATEST_WORKER_VERSION.to_wire());
+            write_integer(&mut stream, SERVER_WORKER_MAGIC);
+            write_integer(&mut stream, LATEST_WORKER_VERSION.to_wire());
+            assert_eq!(integer(&mut stream), 0);
+            write_integer(&mut stream, 0);
+            assert_eq!(integer(&mut stream), 0);
+            assert_eq!(integer(&mut stream), 0);
+            write_string(&mut stream, b"2.34.8");
+            write_integer(&mut stream, 1);
+            write_integer(&mut stream, STDERR_LAST);
+            loop {
+                let mut operation = [0; 8];
+                match stream.read_exact(&mut operation) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(error) => panic!("daemon operation read failed: {error}"),
                 }
-            } else if operation == IS_VALID_PATH {
-                // Support the old production path so red failures measure behavior.
-                individual_queries += 1;
-                let path = string(&mut stream);
-                write_integer(&mut stream, STDERR_LAST);
-                write_integer(&mut stream, u64::from(response.contains(&path)));
-            } else {
-                panic!("unexpected daemon operation {operation}");
+                let operation = u64::from_le_bytes(operation);
+                if operation == QUERY_VALID_PATHS {
+                    queries += 1;
+                    let count = integer(&mut stream) as usize;
+                    assert!(count <= nix_worker_protocol::MAXIMUM_QUERY_VALID_PATHS);
+                    let actual = (0..count).map(|_| string(&mut stream)).collect::<Vec<_>>();
+                    let expected_paths = if connection == 0 {
+                        queried_paths.clone()
+                    } else {
+                        queried_paths
+                            .iter()
+                            .filter(|path| !daemon_valid.contains(path))
+                            .cloned()
+                            .collect()
+                    };
+                    assert_eq!(
+                        actual,
+                        expected_paths
+                            .iter()
+                            .map(|p| p.as_bytes().to_vec())
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(integer(&mut stream), u64::from(connection == 1));
+                    if connection == 1 && mode.as_deref() == Some("error") {
+                        break;
+                    }
+                    if connection == 1 && mode.as_deref() == Some("timeout") {
+                        let mut byte = [0];
+                        assert_eq!(
+                            stream.read(&mut byte).unwrap(),
+                            0,
+                            "deadline must shutdown blocked I/O"
+                        );
+                        break;
+                    }
+                    let hits = if hit {
+                        vec![queried_paths[1].as_bytes().to_vec()]
+                    } else {
+                        vec![]
+                    };
+                    let response = if connection == 0 { &response } else { &hits };
+                    write_integer(&mut stream, STDERR_LAST);
+                    write_integer(&mut stream, response.len() as u64);
+                    for path in response {
+                        write_string(&mut stream, path);
+                    }
+                } else if operation == IS_VALID_PATH {
+                    individual_queries += 1;
+                    let path = string(&mut stream);
+                    write_integer(&mut stream, STDERR_LAST);
+                    write_integer(&mut stream, u64::from(response.contains(&path)));
+                } else {
+                    panic!("unexpected daemon operation {operation}");
+                }
             }
         }
         (queries, individual_queries)
@@ -965,7 +1006,8 @@ fn resolve_inputs_with_daemon(
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut socket = tungstenite::accept(stream).unwrap();
+        let mut socket = tungstenite::accept_hdr(stream, select_protocol).unwrap();
+        let _authentication = socket.read().unwrap();
         let mut bytes = Vec::new();
         write_frame(
             &mut bytes,
@@ -998,14 +1040,16 @@ fn resolve_inputs_with_daemon(
         }
         frames
     });
-    let (socket, _) = tungstenite::connect(endpoint).unwrap();
-    let mut session = telchar_nomad_worker::receive_authenticated_manifest(
-        socket,
-        8 * 1024 * 1024,
-        262144,
-        Duration::from_secs(60),
-    )
-    .unwrap();
+    let mut environment = workload_environment(&endpoint);
+    if substitute {
+        environment.insert("TELCHAR_INPUT_SOURCE".into(), "substituters".into());
+        environment.insert(
+            "TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS".into(),
+            "1".into(),
+        );
+    }
+    let config = WorkerConfig::from_lookup(|name| environment.get(name).cloned()).unwrap();
+    let mut session = receive_manifest(&config).unwrap();
     let result = session.resolve_inputs(&format!("unix://{}", socket_path.display()));
     drop(session);
     let (queries, individual_queries) = daemon_thread.join().unwrap();
@@ -1032,15 +1076,16 @@ fn resolve_inputs_with_daemon(
                 .paths
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
-            valid.into_iter().collect()
+            final_valid.into_iter().collect()
         );
         assert_eq!(frames[1].kind(), FrameKind::InputRequest);
         let actual: PathSet = decode_metadata(frames[1].metadata(), 8 * 1024 * 1024).unwrap();
         assert_eq!(actual.paths, requested);
     }
     assert_eq!(
-        queries, 1,
-        "resolve_inputs must issue one bounded QueryValidPaths"
+        queries,
+        if substitute { 3 } else { 1 },
+        "resolve_inputs uses batched queries and fresh connections"
     );
     assert_eq!(
         individual_queries, 0,
@@ -1148,5 +1193,39 @@ fn capability_gates_auth_offer_and_backend_can_decline() {
                 server.join().unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn resolve_inputs_substitutes_missing_before_gateway_request() {
+    resolve_inputs_with_substitution(3, &[0], None, Some("hit"));
+}
+
+#[test]
+fn resolve_inputs_cache_misses_fall_back_to_gateway() {
+    resolve_inputs_with_substitution(3, &[0], None, Some("miss"));
+}
+
+#[test]
+fn resolve_inputs_substitution_error_rechecks_partial_success_on_fresh_connection() {
+    resolve_inputs_with_substitution(3, &[0], None, Some("error"));
+}
+
+#[test]
+fn resolve_inputs_substitution_deadline_interrupts_io_and_reconnects() {
+    resolve_inputs_with_substitution(3, &[0], None, Some("timeout"));
+}
+
+#[test]
+fn worker_rejects_unknown_input_source_and_unbounded_substitution_timeout() {
+    for (key, value) in [
+        ("TELCHAR_INPUT_SOURCE", "unknown"),
+        ("TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS", "0"),
+        ("TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS", "604801"),
+        ("TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS", "bad"),
+    ] {
+        let mut environment = workload_environment("ws://127.0.0.1:1/fixture");
+        environment.insert(key.into(), value.into());
+        assert!(WorkerConfig::from_lookup(|name| environment.get(name).cloned()).is_err());
     }
 }

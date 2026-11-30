@@ -56,6 +56,9 @@ pub struct WorkerSession {
     transfer_chunk_bytes: usize,
     maximum_failure_message_bytes: usize,
     connection_deadline: Instant,
+    input_source: telchar::service::config::InputSource,
+    input_substitution_timeout: std::time::Duration,
+    input_backend: String,
 }
 
 impl WorkerSession {
@@ -88,9 +91,49 @@ impl WorkerSession {
             .iter()
             .map(|entry| entry.path.as_bytes().to_vec())
             .collect::<Vec<_>>();
-        let valid = store
-            .query_valid_paths(&paths, false)
-            .map_err(|_| io::Error::other("worker Nix store query failed"))?
+        let mut valid = store.query_valid_paths(&paths, false)?;
+        telchar::store::input_source::validate_valid_paths(&paths, &valid)?;
+        if self.input_source == telchar::service::config::InputSource::Substituters {
+            let missing = paths
+                .iter()
+                .filter(|path| !valid.contains(path))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                drop(store);
+                let timeout = self.input_substitution_timeout.min(
+                    self.connection_deadline
+                        .saturating_duration_since(Instant::now()),
+                );
+                let result =
+                    telchar::store::input_source::substitute_inputs(&endpoint, &missing, timeout);
+                if result.is_err() {
+                    tracing::warn!(
+                        event = "worker.input_substitution.fallback",
+                        "worker input substitution failed; falling back to gateway"
+                    );
+                }
+                store = GatewayStoreConnection::connect(&endpoint)?;
+                let substituted = store.query_valid_paths(&missing, false)?;
+                telchar::store::input_source::validate_valid_paths(&missing, &substituted)?;
+                for path in &substituted {
+                    let entry = self
+                        .manifest
+                        .paths
+                        .iter()
+                        .find(|entry| entry.path.as_bytes() == path)
+                        .expect("validated input");
+                    telchar::service::metrics::input_supplied(
+                        "nomad",
+                        &self.input_backend,
+                        "substituters",
+                        entry.nar_size,
+                    );
+                }
+                valid.extend(substituted);
+            }
+        }
+        let valid = valid
             .into_iter()
             .map(|path| {
                 String::from_utf8(path)
@@ -404,6 +447,12 @@ impl WorkerSession {
                 )));
             }
             source.finish()?;
+            telchar::service::metrics::input_supplied(
+                "nomad",
+                &self.input_backend,
+                "gateway",
+                entry.nar_size,
+            );
             opentelemetry::global::meter("telchar-worker")
                 .u64_counter("telchar.worker.input.validated_bytes")
                 .with_unit("By")
@@ -580,6 +629,8 @@ impl io::Write for OutputNarWriter<'_> {
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
+    input_source: telchar::service::config::InputSource,
+    input_substitution_timeout: std::time::Duration,
     endpoint: Url,
     store_uri: String,
     transfer_chunk_bytes: usize,
@@ -600,6 +651,22 @@ impl WorkerConfig {
     }
 
     pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> io::Result<Self> {
+        let input_source = match lookup("TELCHAR_INPUT_SOURCE")
+            .as_deref()
+            .unwrap_or("gateway")
+        {
+            "gateway" => telchar::service::config::InputSource::Gateway,
+            "substituters" => telchar::service::config::InputSource::Substituters,
+            _ => return Err(invalid("worker input source is invalid")),
+        };
+        let seconds = lookup("TELCHAR_INPUT_SUBSTITUTION_TIMEOUT_SECONDS")
+            .unwrap_or_else(|| "60".into())
+            .parse::<u64>()
+            .map_err(|_| invalid("worker substitution timeout is invalid"))?;
+        if seconds == 0 || seconds > 7 * 24 * 60 * 60 {
+            return Err(invalid("worker substitution timeout is invalid"));
+        }
+        let input_substitution_timeout = std::time::Duration::from_secs(seconds);
         let endpoint = required(&mut lookup, "TELCHAR_TRANSFER_ENDPOINT")?;
         let endpoint =
             Url::parse(&endpoint).map_err(|_| invalid("worker callback endpoint is invalid"))?;
@@ -745,6 +812,8 @@ impl WorkerConfig {
             _ => return Err(invalid("worker transfer compression is invalid")),
         };
         Ok(Self {
+            input_source,
+            input_substitution_timeout,
             transfer_compression,
             endpoint,
             store_uri,
@@ -1016,6 +1085,9 @@ pub fn receive_manifest(config: &WorkerConfig) -> io::Result<WorkerSession> {
         config.transfer_chunk_bytes(),
         config.maximum_connection_lifetime(),
     )?;
+    session.input_source = config.input_source;
+    session.input_substitution_timeout = config.input_substitution_timeout;
+    session.input_backend = config.authentication.backend.clone();
     session.maximum_failure_message_bytes = config
         .maximum_diagnostic_bytes()
         .min(nix_worker_protocol::MAXIMUM_BUILD_FAILURE_MESSAGE_BYTES);
@@ -1099,6 +1171,9 @@ fn receive_negotiated_manifest(
         .accept(Direction::GatewayToWorker, FrameKind::InputManifest)
         .map_err(|error| startup_error("manifest-phase", error))?;
     Ok(WorkerSession {
+        input_source: telchar::service::config::InputSource::Gateway,
+        input_substitution_timeout: std::time::Duration::from_secs(60),
+        input_backend: String::new(),
         socket,
         compression,
         manifest,

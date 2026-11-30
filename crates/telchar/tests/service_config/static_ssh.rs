@@ -25,6 +25,8 @@ fn loads_multiple_named_ssh_pools_with_cascading_static_host_overrides() {
 system = "x86_64-linux"
 maximum_concurrent_builds = 1
 maximum_connections = 3
+input_source = "substituters"
+input_substitution_timeout_seconds = 17
 ssh_user = "telchar"
 identity_file = "{}"
 known_hosts_file = "{}"
@@ -33,11 +35,13 @@ ssh_program = "{}"
 [backends.ssh.consul]
 source = "static"
 maximum_connections = 4
+input_substitution_timeout_seconds = 19
 supported_features = ["kvm"]
 
 [backends.ssh.consul.host_1]
 address = "builder-1.example"
 maximum_connections = 1
+input_source = "gateway"
 selection_priority = 9
 
 [backends.ssh.consul.host_2]
@@ -78,7 +82,32 @@ address = "builder-3.example"
     assert_eq!(backends[0].maximum_connections(), 1);
     assert_eq!(backends[1].maximum_connections(), 4);
     assert_eq!(backends[2].maximum_connections(), 3);
+    use telchar::service::config::InputSource;
+    assert_eq!(backends[0].input_source(), InputSource::Gateway);
+    assert_eq!(backends[1].input_source(), InputSource::Substituters);
+    assert_eq!(backends[0].input_substitution_timeout().as_secs(), 19);
+    assert_eq!(backends[2].input_substitution_timeout().as_secs(), 17);
     let valid = fs::read_to_string(&config_path).unwrap();
+    for value in ["0", "604801"] {
+        fs::write(
+            &config_path,
+            valid.replace(
+                "input_substitution_timeout_seconds = 17",
+                &format!("input_substitution_timeout_seconds = {value}"),
+            ),
+        )
+        .unwrap();
+        assert!(load(&environment).is_err());
+    }
+    fs::write(
+        &config_path,
+        valid.replace(
+            "input_source = \"substituters\"",
+            "input_source = \"invalid\"",
+        ),
+    )
+    .unwrap();
+    assert!(load(&environment).is_err());
     for limit in [0, 65_537] {
         for inherited in [1, 3, 4] {
             fs::write(
@@ -292,6 +321,16 @@ fn static_ssh_backend_defaults_health_check_intervals() {
     assert_eq!(backend.unavailable_check_interval().as_secs(), 60);
     assert_eq!(backend.check_timeout().as_secs(), 10);
 
+    assert_eq!(
+        config.static_ssh_backends()[0].input_source(),
+        telchar::service::config::InputSource::Gateway
+    );
+    assert_eq!(
+        config.static_ssh_backends()[0]
+            .input_substitution_timeout()
+            .as_secs(),
+        60
+    );
     fs::remove_dir_all(root).expect("fixture removes");
 }
 

@@ -151,6 +151,11 @@ pub(super) fn validate_ssh_backends(
                 .maximum_concurrent_builds
                 .or(group.maximum_concurrent_builds)
                 .unwrap_or(1);
+            let input_source = pool.input_source.or(group.input_source).unwrap_or_default();
+            let input_substitution_timeout = validate_input_substitution_timeout(
+                pool.input_substitution_timeout_seconds
+                    .or(group.input_substitution_timeout_seconds),
+            )?;
             let maximum_connections = pool
                 .maximum_connections
                 .or(group.maximum_connections)
@@ -242,6 +247,11 @@ pub(super) fn validate_ssh_backends(
                             return Err(invalid("static SSH destination is invalid"));
                         }
                         static_backends.push(StaticSshBackendConfig {
+                            input_source: host.input_source.unwrap_or(input_source),
+                            input_substitution_timeout: validate_input_substitution_timeout(
+                                host.input_substitution_timeout_seconds
+                                    .or(Some(input_substitution_timeout.as_secs())),
+                            )?,
                             target: BackendTarget::new(
                                 &backend_name,
                                 BackendKind::StaticSsh,
@@ -301,6 +311,8 @@ pub(super) fn validate_ssh_backends(
                         return Err(invalid("Consul SSH backend is invalid"));
                     }
                     consul_sources.push(StaticSshConsulConfig {
+                        input_source,
+                        input_substitution_timeout,
                         name,
                         system,
                         supported_features: features,
@@ -411,6 +423,8 @@ pub(super) fn validate_ssh_backends(
                     }
                     ec2_sources.push(StaticSshEc2Config {
                         template: StaticSshBackendConfig {
+                            input_source,
+                            input_substitution_timeout,
                             target: BackendTarget::new(
                                 &name,
                                 BackendKind::StaticSsh,
@@ -691,6 +705,15 @@ pub(super) fn validate_nomad_backends(
                     .unwrap_or_default(),
             )?;
             backends.push(NomadBackendConfig {
+                input_source: backend
+                    .input_source
+                    .or(group.input_source)
+                    .unwrap_or_default(),
+                input_substitution_timeout: validate_input_substitution_timeout(
+                    backend
+                        .input_substitution_timeout_seconds
+                        .or(group.input_substitution_timeout_seconds),
+                )?,
                 target: BackendTarget::new(
                     &name,
                     BackendKind::Nomad,
@@ -1286,4 +1309,12 @@ pub(super) fn valid_nomad_endpoint(value: &str) -> bool {
 
 pub(super) fn valid_nomad_transfer_endpoint(value: &str) -> bool {
     valid_endpoint(value, &["ws://", "wss://"])
+}
+
+fn validate_input_substitution_timeout(seconds: Option<u64>) -> io::Result<Duration> {
+    let seconds = seconds.unwrap_or(60);
+    if seconds == 0 || seconds > MAXIMUM_NOMAD_RUNTIME_LIMIT_SECONDS {
+        return Err(invalid("input substitution timeout is invalid"));
+    }
+    Ok(Duration::from_secs(seconds))
 }

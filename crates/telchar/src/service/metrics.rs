@@ -10,6 +10,8 @@ use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use opentelemetry::{KeyValue, global};
 
 struct Instruments {
+    input_paths: Counter<u64>,
+    input_nar_bytes: Counter<u64>,
     service_sessions: Gauge<u64>,
     service_session_limit: Gauge<u64>,
     service_session_rejections: Counter<u64>,
@@ -124,6 +126,14 @@ fn instruments() -> &'static Instruments {
     INSTRUMENTS.get_or_init(|| {
         let meter = global::meter("telchar");
         Instruments {
+            input_paths: meter
+                .u64_counter("telchar.backend.input.paths")
+                .with_unit("{path}")
+                .build(),
+            input_nar_bytes: meter
+                .u64_counter("telchar.backend.input.nar_bytes")
+                .with_unit("By")
+                .build(),
             service_sessions: meter
                 .u64_gauge("telchar.service.sessions")
                 .with_unit("{session}")
@@ -1095,6 +1105,10 @@ mod tests {
 }
 
 pub fn emit_smoke_metrics() {
+    input_supplied("static_ssh", "smoke", "substituters", 17);
+    input_supplied("static_ssh", "smoke", "gateway", 23);
+    input_supplied("nomad", "smoke", "substituters", 31);
+    input_supplied("nomad", "smoke", "gateway", 47);
     record_service_session_limit(8);
     session_rejected("capacity");
     session_started();
@@ -1186,4 +1200,21 @@ pub fn refresh_autoscaling(
     backends: &crate::backend::routing::ConfiguredBackends,
 ) -> std::io::Result<()> {
     autoscaling::refresh(database, backends)
+}
+
+/// Successfully supplied inputs only; preexisting valid paths are excluded.
+/// Bytes are admitted uncompressed NAR sizes, not cache wire/compression bytes.
+pub fn input_supplied(
+    backend_kind: &'static str,
+    backend_name: &str,
+    source: &'static str,
+    nar_bytes: u64,
+) {
+    let attributes = [
+        KeyValue::new("backend_kind", backend_kind),
+        KeyValue::new("backend_name", backend_name.to_owned()),
+        KeyValue::new("source", source),
+    ];
+    instruments().input_paths.add(1, &attributes);
+    instruments().input_nar_bytes.add(nar_bytes, &attributes);
 }

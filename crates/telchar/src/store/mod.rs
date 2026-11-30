@@ -4,6 +4,7 @@ pub mod closure;
 pub mod daemon;
 pub mod export;
 pub mod import;
+pub mod input_source;
 pub mod nar;
 pub mod promotion;
 pub mod query;

@@ -318,6 +318,39 @@ impl Drop for GatewayStoreConnection {
     }
 }
 
+/// Nonblocking connect bounds even a full listener backlog by the substitution deadline.
+pub(super) fn connect_until(
+    endpoint: &GatewayStoreEndpoint,
+    deadline: std::time::Instant,
+) -> io::Result<UnixStream> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    let address = SocketAddrUnix::new(&endpoint.socket_path)?;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "input substitution connect timed out",
+            ));
+        }
+        match connect(&fd, &address) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::AGAIN) => std::thread::sleep(Duration::from_millis(1)),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 fn connection_error() -> io::Error {
     io::Error::other(CONNECTION_ERROR)
 }
