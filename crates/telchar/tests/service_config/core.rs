@@ -105,10 +105,14 @@ fn speculative_dependents_default_enabled_and_require_restart() {
     let root = fixture_root("speculative-dependents");
     let path = root.join("telchar.toml");
     environment.set("TELCHAR_CONFIG", &path);
-    fs::write(&path, "").unwrap();
+    fs::write(&path, "route_trivial_local = false\n").unwrap();
     let defaults = load(&environment).unwrap();
     assert!(defaults.direct_store_speculative_dependents());
-    fs::write(&path, "direct_store_speculative_dependents = false\n").unwrap();
+    fs::write(
+        &path,
+        "route_trivial_local = false\ndirect_store_speculative_dependents = false\n",
+    )
+    .unwrap();
     let disabled = load(&environment).unwrap();
     assert!(!disabled.direct_store_speculative_dependents());
     assert!(defaults.validate_static_ssh_reload(&disabled).is_err());
