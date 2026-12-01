@@ -256,8 +256,10 @@ build connections, and Nomad workers consuming the required manifest policy,
 set pinned Nix `substitute` and `always-allow-substitutes` explicitly after input
 preparation. Deploy matching gateway/worker versions together; existing worker
 images do not implement this contract. No worker image is published automatically.
-Migration 43 retains the historical downstream passthrough behavior for existing
-attempts; new attempts bind their configured policy before submission.
+Migration 43 leaves existing attempts' policy NULL (unknown); callbacks fail closed
+when no exact policy was recorded. Upgrade only after draining active attempts.
+New attempts bind their configured policy before submission. The deployment drain
+is an operator gate, not destructive startup cleanup or inferred historical mapping.
 
 ### Original derivation storage
 

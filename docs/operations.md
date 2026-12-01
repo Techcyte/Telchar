@@ -296,6 +296,9 @@ publication rules. A miss falls through to backend dispatch.
 Executors prepare inputs first using the configured input-source policy:
 substitution and gateway upload fallback remain allowed during this explicit phase.
 All admitted inputs are rooted and rechecked without fetching before execution.
+Static SSH applies build options on the same rooted, pool-accounted connection;
+no extra authenticated worker is opened beyond `maximum_connections`. Local
+preparation and execution share one absolute deadline and cancellation supervisor.
 Only then does the build connection set `substitute=false` and
 `always-allow-substitutes=false` for `force_off`. A missing input fails; execution
 never re-enables substitution or falls back to an output fetch. `force_on` sets
@@ -303,6 +306,9 @@ never re-enables substitution or falls back to an output fetch. `force_on` sets
 override false. No derivation attributes are rewritten. The selected policy is
 bound once to the durable exact attempt; restart/config changes cannot change an
 already-owned attempt or its followers.
+For the initial migration to attempt-bound policy, drain active attempts before
+upgrading. Existing rows remain NULL/unknown and their callbacks fail closed;
+startup does not infer a policy or delete active work.
 
 **This is not a rebuild/check mode or a ban on all cache traffic.** To benchmark
 execution with `force_off`, use a cold target: already-valid outputs, durable

@@ -262,6 +262,23 @@ fn postgres_resolver_requires_exact_active_nomad_execution() {
             .collect::<String>()
     )));
 
+    database
+        .connect()
+        .execute(
+            "UPDATE shared_build_attempts SET output_substitution=NULL WHERE attempt_id=$1",
+            &[&attempt.attempt_id],
+        )
+        .unwrap();
+    assert!(
+        resolver.resolve(&exact).is_err(),
+        "unknown historical policy must fail closed, not infer current configuration"
+    );
+    telchar::persistence::set_attempt_output_substitution(
+        database.url(),
+        attempt.attempt_id,
+        telchar::service::config::OutputSubstitution::ForceOff,
+    )
+    .unwrap();
     let execution = resolver
         .resolve(&exact)
         .expect("active execution resolves")

@@ -707,3 +707,36 @@ fn concurrent_runners_apply_the_migration_once() {
         44
     );
 }
+
+#[test]
+fn attempt_policy_migration_keeps_existing_executions_unknown() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let path = "/nix/store/77777777777777777777777777777777-unknown-policy.drv";
+    let kind = telchar::backend::BackendKind::Nomad;
+    telchar::persistence::claim_shared_build(
+        fixture.url(),
+        path,
+        &[7; 32],
+        "nomad",
+        kind,
+        kind.capabilities(),
+        Some("existing-job"),
+        &["/nix/store/88888888888888888888888888888888-output"],
+    )
+    .unwrap();
+    telchar::persistence::start_shared_build(fixture.url(), path).unwrap();
+    let mut client = fixture.connect();
+    let mut transaction = client.transaction().unwrap();
+    // Recreate the pre-migration column boundary around a genuine active attempt.
+    transaction
+        .batch_execute("ALTER TABLE shared_build_attempts DROP COLUMN output_substitution")
+        .unwrap();
+    transaction
+        .batch_execute(include_str!(
+            "../migrations/0043_attempt_output_substitution.sql"
+        ))
+        .unwrap();
+    assert!(transaction.query_one("SELECT output_substitution IS NULL FROM shared_build_attempts WHERE derivation_path=$1",&[&path]).unwrap().get::<_,bool>(0),"migration must not infer historical execution policy");
+    transaction.rollback().unwrap();
+}
