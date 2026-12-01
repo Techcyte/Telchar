@@ -22,6 +22,21 @@ use telchar::service::config::ServiceConfig;
 
 const TEST: &str = "rendered_environment_connects_real_worker_and_callback";
 
+fn bind_selected_attempt_policy(
+    database: &(impl db::DatabaseSource + ?Sized),
+    derivation_path: &str,
+    policy: telchar::service::config::OutputSubstitution,
+) {
+    let attempt = db::read_shared_build_attempt(database, derivation_path)
+        .unwrap()
+        .unwrap();
+    db::set_attempt_output_substitution(database, attempt.attempt_id, policy).unwrap();
+    assert_eq!(
+        db::read_attempt_output_substitution(database, attempt.attempt_id).unwrap(),
+        policy
+    );
+}
+
 #[test]
 fn rendered_environment_connects_real_worker_and_callback() {
     connected_callback(None, "zstd", false, false);
@@ -324,6 +339,7 @@ uri = "{worker_store_uri}"
     )
     .unwrap();
     db::start_shared_build(&database, drv).unwrap();
+    bind_selected_attempt_policy(&database, drv, config.output_substitution());
     db::retry_shared_build(
         &database,
         drv,
@@ -333,6 +349,7 @@ uri = "{worker_store_uri}"
         &serde_json::json!({"reason": "predecessor terminated"}),
     )
     .unwrap();
+    bind_selected_attempt_policy(&database, drv, config.output_substitution());
     db::record_shared_build_attempt_trace_context(&database, drv, &job_id, &context).unwrap();
     let scheduler_job = job_id.clone();
     let scheduler_thread = std::thread::spawn(move || {
@@ -558,6 +575,7 @@ uri = "{worker_store_uri}"
             &serde_json::json!({"reason": "fixture rotation"}),
         )
         .unwrap();
+        bind_selected_attempt_policy(&database, drv, config.output_substitution());
         let successor = db::read_shared_build(&database, drv).unwrap().unwrap();
         release_pipe
             .as_mut()
@@ -760,6 +778,7 @@ uri = "{worker_store_uri}"
     )
     .unwrap();
     db::start_shared_build(&owned_database, expired_drv).unwrap();
+    bind_selected_attempt_policy(&owned_database, expired_drv, config.output_substitution());
     db::collect_shared_build(&owned_database, expired_drv).unwrap();
     telchar::service::hook_delivery::prepare_outputs(
         &owned_database,
