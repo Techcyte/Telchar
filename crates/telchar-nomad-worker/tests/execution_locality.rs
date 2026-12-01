@@ -955,8 +955,9 @@ fn force_off_prepares_cold_cached_inputs_but_executes_cached_outputs() {
     }
     let copied = copy.output().unwrap();
     assert!(copied.status.success(), "{copied:?}");
-    // Drop fixture drv roots/registrations before making inputs cold. The executor
-    // receives the admitted BasicDerivation, not a reconstruction or remote drv read.
+    // Release each fixture root, then its seeded output before its derivation:
+    // Nix's keep-derivations policy can retain a drv while its output is valid.
+    // The executor receives the admitted BasicDerivation, not a remote drv read.
     for build in &builds {
         let name = build
             .environment
@@ -971,11 +972,23 @@ fn force_off_prepares_cold_cached_inputs_but_executes_cached_outputs() {
                 "--store",
                 "local",
                 "--delete",
+                std::str::from_utf8(&build.outputs[0].path).unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(deleted.status.success(), "{deleted:?}");
+        assert!(!Path::new(std::str::from_utf8(&build.outputs[0].path).unwrap()).exists());
+        let deleted = Command::new("nix-store")
+            .args([
+                "--store",
+                "local",
+                "--delete",
                 std::str::from_utf8(&build.derivation_path).unwrap(),
             ])
             .output()
             .unwrap();
         assert!(deleted.status.success(), "{deleted:?}");
+        assert!(!Path::new(std::str::from_utf8(&build.derivation_path).unwrap()).exists());
     }
     let config = format!(
         "{}\nmax-jobs = 1\nsubstituters = {cache_uri}\nrequire-sigs = false\n",
@@ -1008,15 +1021,9 @@ fn force_off_prepares_cold_cached_inputs_but_executes_cached_outputs() {
             &build.input_sources,
         )
         .unwrap();
-        let deleted = Command::new("nix-store")
-            .args(["--store", "local", "--delete", &output])
-            .output()
-            .unwrap();
-        assert!(deleted.status.success(), "{deleted:?}");
-        // The input is needed by retained drv roots. In this isolated store remove only
-        // its fixture root relationship while deleting the cold input explicitly.
+        // All fixture drv roots and registrations are gone before cooling the input.
         let delete = Command::new("nix-store")
-            .args(["--store", "local", "--delete", "--ignore-liveness", &input])
+            .args(["--store", "local", "--delete", &input])
             .output()
             .unwrap();
         assert!(delete.status.success(), "{delete:?}");
