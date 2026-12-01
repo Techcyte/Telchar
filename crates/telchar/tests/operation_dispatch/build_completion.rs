@@ -186,6 +186,28 @@ fn attachment_completion(wait: bool) {
             let frame = read_integer(&mut reused_output);
             follower_sender.send((frame, reused_output)).unwrap();
         });
+        // No response can also mean validation is still running. Observe both
+        // publication waiters before releasing the hook, rather than racing their
+        // first database status query against a fixed no-response interval.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let diagnostic = fs::read_to_string(fixture.root.join("daemon.stderr")).unwrap();
+            let pending_waiters = diagnostic
+                .lines()
+                .filter(|line| {
+                    line.contains("event=\"publication.wait.decision\"")
+                        && line.contains("reason=\"delivery-pending\"")
+                })
+                .count();
+            if pending_waiters == 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "leader and follower did not reach publication wait: {diagnostic}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(matches!(
             receiver.recv_timeout(Duration::from_millis(100)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
