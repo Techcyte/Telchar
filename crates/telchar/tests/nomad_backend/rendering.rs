@@ -32,6 +32,8 @@ fn speculative_execution_requires_exact_node_in_job_constraints() {
             && constraint["Operand"] == "="
             && constraint["RTarget"] == "producer-node"
     ));
+    assert_eq!(job["Job"]["Priority"], 55);
+    assert_eq!(job["Job"]["Affinities"][0]["Weight"], 50);
     assert!(execution.set_required_node("invalid node").is_err());
     fs::remove_dir_all(root).unwrap();
 }
