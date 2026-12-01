@@ -133,6 +133,33 @@ impl BuildGraph {
         failed
     }
 
+    pub(super) fn report_stall(&self) {
+        tracing::warn!(
+            event = "worker.graph.stalled",
+            pending_nodes = self.pending.len(),
+            running_nodes = self.running.len(),
+            completed_nodes = self.completed.len(),
+            "stored build graph stalled"
+        );
+        for path in self.pending.keys().take(8) {
+            let unresolved = self.dependencies[path]
+                .difference(&self.completed)
+                .collect::<Vec<_>>();
+            for dependency in unresolved.iter().take(8) {
+                tracing::warn!(
+                    event = "worker.graph.blocked_dependency",
+                    derivation_path = %String::from_utf8_lossy(path),
+                    dependency_path = %String::from_utf8_lossy(dependency),
+                    unresolved_dependencies = unresolved.len(),
+                    dependency_pending = self.pending.contains_key(*dependency),
+                    dependency_running = self.running.contains(*dependency),
+                    self_dependency = path == *dependency,
+                    "stored build node waits for dependency"
+                );
+            }
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.running.is_empty()
     }

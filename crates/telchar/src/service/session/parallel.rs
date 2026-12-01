@@ -379,6 +379,7 @@ pub(super) fn execute_graph(
             }
             if graph.running() == 0 {
                 if !stopped && !graph.is_empty() {
+                    graph.report_stall();
                     fatal = Some(NodeSessionFatal::Io(io::Error::other(
                         "stored build graph has no ready node",
                     )));
