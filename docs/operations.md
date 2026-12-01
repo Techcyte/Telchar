@@ -462,6 +462,10 @@ When multiple gateways share a cache, configure `narinfo-cache-negative-ttl = 0`
 
 Configure cache-publication hooks through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol. The [direct-store example](../examples/direct-store/README.md) includes a JSON-consuming publication script, client copy-back signing requirements, and graph admission log interpretation. Gateway signing keys belong in protected files outside the Nix store; configure `secret-key-files` on the gateway Nix daemon and `trusted-public-keys` on clients, not in Telchar TOML.
 
+## Cached build identity diagnostics
+
+`worker.build.cache_identity_mismatch` rejects cached metadata before output reuse. It records the incoming and persisted request digests, differing request field names, input counts, and counts of input paths unique to each request. These are admitted inputs after any cache-lookup closure normalization. `differing_fields=["build_request"]` with absent persisted counts means no request specification was retained; absent counts are not zero. An `input_sources` difference with zero set differences can indicate ordering or duplicate entries. Request values, environment keys/values, arguments, and differing input paths are not logged. Preserve the rejection and investigate the differing identity; do not bypass validation or delete cached metadata to hide the mismatch.
+
 ## Read-only operator CLI
 
 `operator` reads configuration and durable PostgreSQL state without acquiring ownership, migrating, submitting, retrying, or cancelling work. `backends` also probes SSH/Nix readiness. Each command returns one bounded JSON value:

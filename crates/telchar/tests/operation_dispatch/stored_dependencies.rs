@@ -1107,8 +1107,17 @@ fn stored_dependency_build(fail: bool, collect: bool) {
 
 #[test]
 fn conflicting_cached_request_returns_protocol_error() {
+    conflicting_cached_request(false);
+}
+
+#[test]
+fn conflicting_cached_request_reports_secret_safe_identity_differences() {
+    conflicting_cached_request(true);
+}
+
+fn conflicting_cached_request(private_fields: bool) {
     let instantiated = Command::new("nix-instantiate")
-        .args(["--store", "local", "--expr", r#"let dependency = derivation { name = "telchar-cross-operation-input"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf input > $out" ]; }; in derivation { name = "telchar-cross-operation-cache"; system = builtins.currentSystem; builder = "/bin/sh"; inherit dependency; args = [ "-c" "printf cached > $out" ]; }"#])
+        .args(["--store", "local", "--expr", &r#"let dependency = derivation { name = "telchar-cross-operation-input"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf input > $out" ]; }; in derivation { name = "telchar-cross-operation-cache"; system = builtins.currentSystem; builder = "/bin/sh"; inherit dependency; args = [ "-c" "printf cached > $out" ]; }"#.replace("telchar-cross-operation-", if private_fields { "telchar-private-field-conflict-" } else { "telchar-cross-operation-" })])
         .output()
         .unwrap();
     assert!(instantiated.status.success(), "{instantiated:?}");
@@ -1168,6 +1177,13 @@ fn conflicting_cached_request_returns_protocol_error() {
             .unwrap()
             .push(serde_json::to_value(path.as_bytes()).unwrap());
     }
+    if private_fields {
+        persisted["arguments"] =
+            serde_json::to_value([b"private-argument-sentinel".to_vec()]).unwrap();
+        persisted["environment"].as_array_mut().unwrap().push(
+            serde_json::to_value((b"PRIVATE_KEY_SENTINEL", b"private-value-sentinel")).unwrap(),
+        );
+    }
     let persisted: telchar::build::BuildRequest = serde_json::from_value(persisted).unwrap();
     let mut database = fixture.database.connect();
     database.execute("UPDATE shared_builds SET build_request=$1::text::jsonb, request_digest=$2 WHERE derivation_path=$3", &[&serde_json::to_string(&persisted).unwrap(), &&persisted.shared_build_digest()[..], &drv]).unwrap();
@@ -1197,6 +1213,60 @@ fn conflicting_cached_request_returns_protocol_error() {
     let status = fixture.frontend.wait().unwrap();
     let diagnostic = fixture.finish();
     assert!(status.success(), "{status}: {diagnostic}");
+    let mismatch = diagnostic
+        .lines()
+        .find(|line| line.contains("event=\"worker.build.cache_identity_mismatch\""))
+        .expect("identity mismatch diagnostic");
+    let fields = if private_fields {
+        "differing_fields=[\"input_sources\", \"arguments\", \"environment\"]"
+    } else {
+        "differing_fields=[\"input_sources\"]"
+    };
+    assert!(mismatch.contains(fields), "{mismatch}");
+    assert!(
+        mismatch.contains(&format!(
+            "incoming_input_count={}",
+            request.input_sources().len()
+        )),
+        "{mismatch}"
+    );
+    assert!(
+        mismatch.contains(&format!(
+            "persisted_input_count=Some({})",
+            persisted.input_sources().len()
+        )),
+        "{mismatch}"
+    );
+    assert!(
+        mismatch.contains("incoming_only_input_count=Some(0)"),
+        "{mismatch}"
+    );
+    assert!(
+        mismatch.contains("persisted_only_input_count=Some(1)"),
+        "{mismatch}"
+    );
+    let digest_hex = |request: &telchar::build::BuildRequest| {
+        request
+            .shared_build_digest()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    assert!(
+        mismatch.contains(&format!("incoming_digest={}", digest_hex(&request))),
+        "{mismatch}"
+    );
+    assert!(
+        mismatch.contains(&format!("persisted_digest={}", digest_hex(&persisted))),
+        "{mismatch}"
+    );
+    for secret in [
+        "PRIVATE_KEY_SENTINEL",
+        "private-value-sentinel",
+        "private-argument-sentinel",
+    ] {
+        assert!(!diagnostic.contains(secret), "private request data leaked");
+    }
 }
 
 fn stored_dependency_request(fail: bool, collect: bool, operation: u64) {

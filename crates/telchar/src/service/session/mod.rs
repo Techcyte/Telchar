@@ -1453,14 +1453,44 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
     if build.state != crate::persistence::SharedBuildState::Succeeded {
         return Ok(false);
     }
-    if build.request_digest != request.shared_build_digest()
-        || build.build_request.as_ref() != Some(request)
-    {
+    let incoming_digest = request.shared_build_digest();
+    if build.request_digest != incoming_digest || build.build_request.as_ref() != Some(request) {
+        let persisted = build.build_request.as_ref();
+        let differing_fields = request.differing_fields(persisted);
+        let incoming_inputs = request
+            .input_sources()
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let persisted_inputs = persisted.map(|request| {
+            request
+                .input_sources()
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        let incoming_only_input_count = persisted_inputs
+            .as_ref()
+            .map(|inputs| incoming_inputs.difference(inputs).count());
+        let persisted_only_input_count = persisted_inputs
+            .as_ref()
+            .map(|inputs| inputs.difference(&incoming_inputs).count());
+        let digest_hex = |digest: &[u8; 32]| {
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
         tracing::warn!(
             event = "worker.build.cache_identity_mismatch",
             derivation_path,
-            digest_matches = build.request_digest == request.shared_build_digest(),
-            request_matches = build.build_request.as_ref() == Some(request),
+            digest_matches = build.request_digest == incoming_digest,
+            request_matches = persisted == Some(request),
+            differing_fields = ?differing_fields,
+            incoming_input_count = request.input_sources().len(),
+            persisted_input_count = ?persisted.map(|request| request.input_sources().len()),
+            incoming_only_input_count = ?incoming_only_input_count,
+            persisted_only_input_count = ?persisted_only_input_count,
+            incoming_digest = %digest_hex(&incoming_digest),
+            persisted_digest = %digest_hex(&build.request_digest),
             "cached build request identity mismatch"
         );
         return Err(io::Error::other("cached build request identity mismatch"));

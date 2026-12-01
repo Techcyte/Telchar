@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::backend::BackendTarget;
 
 mod derivation;
+#[cfg(test)]
+mod identity_tests;
 mod outputs;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -868,6 +870,45 @@ impl BuildRequest {
         update_digest_values(&mut digest, &self.arguments);
         update_digest_pairs(&mut digest, &self.environment);
         digest.finalize().into()
+    }
+
+    /// Report only schema field names; request contents can contain credentials.
+    pub(crate) fn differing_fields(&self, persisted: Option<&Self>) -> Vec<&'static str> {
+        let Some(persisted) = persisted else {
+            return vec!["build_request"];
+        };
+        let mut fields = Vec::new();
+        for (name, differs) in [
+            (
+                "derivation_path",
+                self.derivation_path != persisted.derivation_path,
+            ),
+            (
+                "expected_outputs",
+                self.expected_outputs != persisted.expected_outputs,
+            ),
+            (
+                "output_authorities",
+                self.output_authorities != persisted.output_authorities,
+            ),
+            (
+                "input_sources",
+                self.input_sources != persisted.input_sources,
+            ),
+            ("system", self.system != persisted.system),
+            (
+                "required_system_features",
+                self.required_system_features != persisted.required_system_features,
+            ),
+            ("builder", self.builder != persisted.builder),
+            ("arguments", self.arguments != persisted.arguments),
+            ("environment", self.environment != persisted.environment),
+        ] {
+            if differs {
+                fields.push(name);
+            }
+        }
+        fields
     }
 
     pub fn shared_build_key(&self) -> String {
