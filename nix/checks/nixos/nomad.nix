@@ -126,6 +126,85 @@
         direct_spec = json.loads(nomad_server.succeed("nomad job inspect -namespace telchar -json " + shlex.quote(direct_job)))
         assert direct_spec["Priority"] == 55, direct_spec
         assert direct_spec["Affinities"] == consumer_spec["Affinities"], direct_spec
+        # Hold the one subject slot and real worker with a file gate. This tests
+        # admission ordering, not reordering of already-admitted permit waiters.
+        gateway.succeed("systemctl stop telchar-daemon.service; printf '\\n[scheduling.default]\\nmaximum_queued_builds = 16\\nmaximum_active_builds = 1\\n' >> /var/lib/telchar-import/telchar.toml; systemctl start telchar-daemon.service")
+        gateway.wait_until_succeeds("test -S /run/telchar/daemon.sock")
+        nomad_client.succeed("cp /etc/nix/nix.conf /tmp/locality-nix.conf; cp --remove-destination /tmp/locality-nix.conf /etc/nix/nix.conf; mkdir -p /run/locality-gates; chmod 777 /run/locality-gates; printf '\\nextra-sandbox-paths = /run/locality-gates\\n' >> /etc/nix/nix.conf; systemctl restart nix-daemon.service")
+
+        def state_query(drv, state):
+            return "sudo -u postgres psql -d telchar-ingress -Atc \"select state from shared_builds where derivation_path = '" + drv + "'\" | grep -qx " + state
+
+        def job_for(drv):
+            return gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select backend_execution_id from shared_builds where derivation_path = '" + drv + "'\"").strip()
+
+        def instantiate_gated(name, dependency, gate):
+            expr = 'derivation { name = "' + name + '"; system = builtins.currentSystem; builder = builtins.storePath "${pkgs.runtimeShell}"; tools = builtins.storePath "${pkgs.coreutils}"; dependency = builtins.storePath ' + dependency + '; args = [ "-c" "$tools/bin/touch /run/locality-gates/' + gate + '-started; while test ! -e /run/locality-gates/' + gate + '-release; do $tools/bin/sleep 0.05; done; $tools/bin/cat $dependency > $out" ]; }'
+            drv = stock_client.succeed("nix-instantiate --expr " + shlex.quote(expr)).strip()
+            exported = stock_client.succeed("nix-store --export " + shlex.quote(drv) + " | base64 -w0").strip()
+            gateway.succeed("printf '%s' " + shlex.quote(exported) + " | base64 -d | nix-store --import >/dev/null")
+            return drv
+
+        def launch_gated(command, label):
+            stock_client.succeed("(status=0; " + command + " > /tmp/" + label + ".log 2>&1 || status=$?; echo $status > /tmp/" + label + ".status) </dev/null >/dev/null 2>&1 &")
+
+        def completed_gated(label):
+            stock_client.wait_for_file("/tmp/" + label + ".status", timeout=120)
+            stock_client.succeed("test $(cat /tmp/" + label + ".status) = 0 || { cat /tmp/" + label + ".log >&2; exit 1; }")
+
+        # Ordinary inputs have no producer metadata, unlike the validated output.
+        ordinary_input = stock_client.succeed("nix-instantiate --eval --strict --json --expr 'builtins.toFile \"locality-ordinary\" \"ordinary\"'").strip()
+        ordinary_input = json.loads(ordinary_input)
+        exported = stock_client.succeed("nix-store --export " + shlex.quote(ordinary_input) + " | base64 -w0").strip()
+        gateway.succeed("printf '%s' " + shlex.quote(exported) + " | base64 -d | nix-store --import >/dev/null")
+        direct_prefix = direct_build[:direct_build.index(shlex.quote(direct_drv + "^*"))]
+        # Allow independent stock-client delegations to reach the Telchar queue.
+        gated_build = build.replace(" - 1 1'", " - 4 1'")
+        for mode in ["builders", "direct"]:
+            blocker = instantiate_gated("locality-blocker-" + mode, ordinary_input, mode + "-blocker")
+            affinity = instantiate_gated("locality-preferred-" + mode, output_path, mode + "-preferred")
+            # Same-request direct-store baseline is path order, below request fairness.
+            for suffix in range(100):
+                baseline = instantiate_gated("locality-baseline-" + mode + str(suffix), ordinary_input, mode + "-baseline")
+                if baseline < affinity:
+                    break
+            assert baseline < affinity
+            launch_gated(gated_build.replace(derivation_path, blocker), mode + "-blocker")
+            nomad_client.wait_for_file("/run/locality-gates/" + mode + "-blocker-started", timeout=60)
+            gateway.wait_until_succeeds(state_query(blocker, "running"))
+            if mode == "builders":
+                launch_gated(gated_build.replace(derivation_path, baseline), mode + "-baseline")
+                gateway.wait_until_succeeds(state_query(baseline, "claimed"))
+                launch_gated(gated_build.replace(derivation_path, affinity), mode + "-preferred")
+            else:
+                launch_gated(direct_prefix + shlex.quote(baseline + "^*") + " " + shlex.quote(affinity + "^*"), mode + "-graph")
+            gateway.wait_until_succeeds(state_query(baseline, "claimed"))
+            gateway.wait_until_succeeds(state_query(affinity, "claimed"))
+            nomad_client.succeed("touch /run/locality-gates/" + mode + "-blocker-release")
+            nomad_client.wait_for_file("/run/locality-gates/" + mode + "-preferred-started", timeout=60)
+            gateway.succeed(state_query(affinity, "running"))
+            gateway.succeed(state_query(baseline, "claimed"))
+            preferred_job = job_for(affinity)
+            preferred_spec = json.loads(nomad_server.succeed("nomad job inspect -namespace telchar -json " + shlex.quote(preferred_job)))
+            assert preferred_spec["Priority"] == 55, preferred_spec
+            allocations = json.loads(nomad_server.succeed("nomad job allocs -namespace telchar -json " + shlex.quote(preferred_job)))
+            assert len(allocations) == 1 and allocations[0]["NodeID"] == producer_node, allocations
+            nomad_client.succeed("touch /run/locality-gates/" + mode + "-preferred-release")
+            gateway.wait_until_succeeds(state_query(affinity, "succeeded"), timeout=60)
+            preferred_output = stock_client.succeed("nix-store -q --outputs " + shlex.quote(affinity)).strip()
+            actual_producer = gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select location from output_producers where store_path = '" + preferred_output + "'\"").strip()
+            assert actual_producer == producer_node, actual_producer
+            nomad_client.wait_for_file("/run/locality-gates/" + mode + "-baseline-started", timeout=60)
+            nomad_client.succeed("touch /run/locality-gates/" + mode + "-baseline-release")
+            gateway.wait_until_succeeds(state_query(baseline, "succeeded"), timeout=60)
+            baseline_spec = json.loads(nomad_server.succeed("nomad job inspect -namespace telchar -json " + shlex.quote(job_for(baseline))))
+            assert baseline_spec["Priority"] == 50, baseline_spec
+            completed_gated(mode + "-blocker")
+            if mode == "builders":
+                completed_gated(mode + "-baseline")
+                completed_gated(mode + "-preferred")
+            else:
+                completed_gated(mode + "-graph")
         # A sole request and four joined stock clients must see the actual Nix
         # failure, not a transfer error. A later request executes a new attempt.
         failed_drv = stock_client.succeed("nix-instantiate ${failingDerivation}").strip()

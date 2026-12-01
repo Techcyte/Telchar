@@ -33,7 +33,12 @@ struct SchedulerState {
     preparing: BTreeMap<u64, ReadyCohort>,
     reported_decisions: Option<[usize; 4]>,
     affinities: BTreeMap<u64, (String, ProducerAvailability)>,
-    locality_bypasses: BTreeMap<(String, Option<String>), u8>,
+    locality_bypasses: BTreeMap<(String, Option<String>), LocalityBypasses>,
+}
+
+struct LocalityBypasses {
+    count: u8,
+    oldest_path: String,
 }
 
 struct ReadyCohort {
@@ -128,6 +133,7 @@ struct SelectedNode {
     entry: persistence::SharedBuildQueueEntry,
     tier: (String, Option<String>),
     boosted: bool,
+    oldest_path: String,
 }
 
 impl SharedBuildScheduler {
@@ -354,6 +360,7 @@ impl SharedBuildScheduler {
         {
             return Ok(Some(SelectedNode {
                 tier: (first.quota_subject.clone(), None),
+                oldest_path: first.derivation_path.clone(),
                 entry: first,
                 boosted: false,
             }));
@@ -478,7 +485,10 @@ impl SharedBuildScheduler {
             .find(|(_, id)| **id == tier_rank.2)
             .map(|(request, _)| (*request).to_owned());
         let tier = (first.quota_subject.clone(), request);
-        let bypasses = state.locality_bypasses.get(&tier).copied().unwrap_or(0);
+        let bypasses = state
+            .locality_bypasses
+            .get(&tier)
+            .map_or(0, |bypasses| bypasses.count);
         let candidates = ranked
             .iter()
             .map(|(entry, _, priority)| {
@@ -497,7 +507,15 @@ impl SharedBuildScheduler {
                 .min_by_key(|index| ranked[*index].0.queue_position)
                 .unwrap();
         }
+        let oldest_path = ranked
+            .iter()
+            .min_by_key(|(entry, _, _)| entry.queue_position)
+            .unwrap()
+            .0
+            .derivation_path
+            .clone();
         Ok(Some(SelectedNode {
+            oldest_path,
             entry: ranked.swap_remove(index).0,
             tier,
             boosted,
@@ -505,6 +523,30 @@ impl SharedBuildScheduler {
     }
 
     fn admit_eligible_builds(&self, state: &mut SchedulerState) -> io::Result<()> {
+        // A completed/cancelled baseline cannot leave an unregistered subject tier
+        // retained forever. Preserve counters across individual affinity guards so
+        // sustained arrivals still owe the oldest waiting build its bounded turn.
+        let paths = state
+            .locality_bypasses
+            .values()
+            .map(|bypass| bypass.oldest_path.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut queued = BTreeSet::new();
+        for batch in paths.chunks(256) {
+            for (path, build_state, _) in
+                persistence::read_shared_build_scheduling_states(&self.database, batch)
+                    .map_err(shared_build_error)?
+            {
+                if build_state == SharedBuildState::Claimed {
+                    queued.insert(path);
+                }
+            }
+        }
+        state
+            .locality_bypasses
+            .retain(|_, bypass| queued.contains(&bypass.oldest_path));
         let started = Instant::now();
         let mut examined_subjects = 0;
         let mut admitted_builds = 0_usize;
@@ -590,7 +632,13 @@ impl SharedBuildScheduler {
             match admission {
                 Ok(_) => {
                     if selection.boosted {
-                        *state.locality_bypasses.entry(selection.tier).or_default() += 1;
+                        let bypass = state.locality_bypasses.entry(selection.tier).or_insert(
+                            LocalityBypasses {
+                                count: 0,
+                                oldest_path: selection.oldest_path,
+                            },
+                        );
+                        bypass.count += 1;
                     } else {
                         state.locality_bypasses.remove(&selection.tier);
                     }
@@ -678,6 +726,48 @@ fn choose_locality_node(
 #[cfg(test)]
 mod locality_tests {
     use super::*;
+
+    #[test]
+    fn cancelled_unregistered_baselines_release_bypass_state_on_next_examination() {
+        let fixture = telchar_test_support::postgres::PostgresFixture::start();
+        persistence::migrate(fixture.url()).unwrap();
+        let scheduler =
+            SharedBuildScheduler::new(Database::connect(fixture.url()).unwrap(), |_| {
+                SchedulingLimits::new(16, 1).unwrap()
+            })
+            .unwrap();
+        let path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cancelled.drv";
+        persistence::claim_shared_build(
+            fixture.url(),
+            path,
+            &[1; 32],
+            "local",
+            crate::backend::BackendKind::Local,
+            crate::backend::BackendKind::Local.capabilities(),
+            None,
+            &["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-output"],
+        )
+        .unwrap();
+        persistence::enqueue_shared_build(fixture.url(), path, "retired", 16).unwrap();
+        let mut state = scheduler.state.lock().unwrap();
+        state.locality_bypasses.insert(
+            ("retired".into(), None),
+            LocalityBypasses {
+                count: 3,
+                oldest_path: path.into(),
+            },
+        );
+        persistence::complete_shared_build_failure(
+            fixture.url(),
+            path,
+            "cancelled",
+            &serde_json::json!({}),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        scheduler.admit_eligible_builds(&mut state).unwrap();
+        assert!(state.locality_bypasses.is_empty());
+    }
 
     #[test]
     fn locality_advances_only_one_fifo_position_and_forces_oldest_after_three_bypasses() {

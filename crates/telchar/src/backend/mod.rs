@@ -1041,7 +1041,8 @@ impl BuildResult {
 }
 
 pub trait BuildBackend: Send {
-    /// Advisory queue locality only: never reserve capacity or probe the network.
+    /// Called under the scheduler lock: bounded local checks only, never database
+    /// I/O, network probes, capacity reservation, or re-entry into the scheduler.
     fn producer_affinity_available(
         &self,
         _execution: &BuildExecution<'_>,
