@@ -132,6 +132,8 @@ checks exact expected gateway outputs first. Valid outputs win regardless of the
 
 Backends are interchangeable only before dispatch. Recovery never migrates active work or blindly resubmits it. Direct-store graph readiness, priorities, and unstarted nodes are process-local: restart recovers running nodes through the same durable identities but drops unstarted nodes. Resubmission reconstructs the graph and priorities and joins or reuses existing work; no migration or retry mechanism is added.
 
+Producer locality adds one saturating chain-priority point below subject/request fairness. Three locality-driven bypasses force the oldest eligible work in the same request tier next; unregistered FIFO work has one-place lookahead. Hints are scoped to queued execution and rechecked against compatibility and SSH health/inventory without reserving capacity. The restart-only `producer_affinity_priority` switch defaults to enabled and controls queue and Nomad priority bonuses, not soft placement affinity or recovery identity.
+
 ## Gateway store
 
 The gateway store is authoritative for inputs, outputs, retention, and recovery. Production I/O uses typed worker-protocol operations, not the Nix C++ ABI or shell import commands.

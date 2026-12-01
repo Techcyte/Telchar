@@ -878,6 +878,18 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 }
             } else {
                 durable_execution_owned.set(true);
+                execution.set_producers(crate::persistence::read_output_producers(
+                    database,
+                    execution.input_closure().unwrap_or_default(),
+                ).unwrap_or_else(|error| {
+                    tracing::warn!(event = "shared_build.locality.unavailable", diagnostic = %error,
+                        "producer locality unavailable; using ordinary scheduling");
+                    Vec::new()
+                }));
+                let queue_affinity = shared_build_scheduler.register_producer_affinity(
+                    derivation_path,
+                    build_executor.producer_affinity_available(&execution),
+                );
                 let queue_started = std::time::Instant::now();
                 crate::service::metrics::shared_build_enqueued();
                 tracing::info!(
@@ -957,6 +969,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                         "shared build scheduling failed",
                     ));
                 }
+                drop(queue_affinity);
                 crate::service::metrics::shared_build_admitted(queue_started.elapsed());
                 tracing::info!(
                     event = "shared_build.queue.admitted",
@@ -1028,17 +1041,6 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                 // return would leave the shared build unfinished, and later
                                 // requests for the derivation would wait on it until they time out.
                                 (|| -> io::Result<_> {
-                                    check_cancelled(node_io.cancelled)?;
-                                    execution.set_producers(
-                                        crate::persistence::read_output_producers(
-                                            database,
-                                            execution.input_closure().ok_or_else(|| {
-                                                io::Error::other(
-                                                    "retained input closure is unavailable",
-                                                )
-                                            })?,
-                                        )?,
-                                    );
                                     check_cancelled(node_io.cancelled)?;
                                     let permit = match speculative
                                         .as_mut()

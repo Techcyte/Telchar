@@ -31,6 +31,8 @@ struct SchedulerState {
     next_preparation: u64,
     preparing: BTreeMap<u64, ReadyCohort>,
     reported_decisions: Option<[usize; 4]>,
+    affinities: BTreeMap<u64, (String, Box<dyn Fn() -> bool + Send + Sync>)>,
+    locality_bypasses: BTreeMap<(String, Vec<String>), u8>,
 }
 
 struct ReadyCohort {
@@ -94,10 +96,37 @@ impl Drop for RequestNodeRegistration<'_> {
                 .any(|other| other.request_id == node.request_id)
         {
             state.request_fifo.remove(&node.request_id);
+            state
+                .locality_bypasses
+                .retain(|(_, requests), _| !requests.contains(&node.request_id));
         }
         state.next_examination = Instant::now();
         self.scheduler.changed.notify_all();
     }
+}
+
+/// Keeps validated producer hints visible only for this queued execution.
+#[must_use = "keep affinity registered while queued"]
+pub struct QueueProducerAffinity<'a> {
+    scheduler: &'a SharedBuildScheduler,
+    id: u64,
+}
+
+impl Drop for QueueProducerAffinity<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.affinities.remove(&self.id);
+    }
+}
+
+struct SelectedNode {
+    entry: persistence::SharedBuildQueueEntry,
+    tier: (String, Vec<String>),
+    boosted: bool,
 }
 
 impl SharedBuildScheduler {
@@ -120,9 +149,29 @@ impl SharedBuildScheduler {
                 next_preparation: 0,
                 preparing: BTreeMap::new(),
                 reported_decisions: None,
+                affinities: BTreeMap::new(),
+                locality_bypasses: BTreeMap::new(),
             }),
             changed: Condvar::new(),
         })
+    }
+
+    pub fn register_producer_affinity(
+        &self,
+        derivation_path: &str,
+        available: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> QueueProducerAffinity<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let id = state.next_registration;
+        state.next_registration = id.checked_add(1).expect("queue registration overflow");
+        state
+            .affinities
+            .insert(id, (derivation_path.to_owned(), available));
+        state.next_examination = Instant::now();
+        QueueProducerAffinity {
+            scheduler: self,
+            id,
+        }
     }
 
     pub fn register_request_node(
@@ -297,10 +346,7 @@ impl SharedBuildScheduler {
         &self,
         state: &mut SchedulerState,
         first: persistence::SharedBuildQueueEntry,
-    ) -> io::Result<Option<persistence::SharedBuildQueueEntry>> {
-        if state.registrations.is_empty() && state.preparing.is_empty() {
-            return Ok(Some(first));
-        }
+    ) -> io::Result<Option<SelectedNode>> {
         let queued = persistence::read_subject_queued_shared_builds(
             &self.database,
             &first.quota_subject,
@@ -365,10 +411,10 @@ impl SharedBuildScheduler {
             .collect::<BTreeSet<_>>();
         // Per-run slot sharing and longest-chain priority follow Mic92's
         // nix-grpc-store farm design (MIT); subject fairness remains the outer gate.
-        let selected = queued
+        let mut ranked = queued
             .into_iter()
             .filter(|entry| !blocked.contains(&entry.derivation_path))
-            .min_by_key(|entry| {
+            .map(|entry| {
                 let priority = priorities
                     .get(entry.derivation_path.as_str())
                     .copied()
@@ -392,15 +438,59 @@ impl SharedBuildScheduler {
                             .min()
                     })
                     .unwrap_or((0, entry.queue_position, u64::MAX));
-                (
-                    request_rank.0,
-                    request_rank.1,
-                    request_rank.2,
-                    Reverse(priority),
-                    entry.derivation_path.clone(),
-                )
+                (entry, request_rank, priority)
+            })
+            .collect::<Vec<_>>();
+        let Some(tier_rank) = ranked.iter().map(|(_, rank, _)| *rank).min() else {
+            return Ok(None);
+        };
+        // Unregistered work is a single FIFO tier; it may look ahead just once.
+        let unregistered = tier_rank.2 == u64::MAX;
+        if unregistered {
+            let next_request = ranked
+                .iter()
+                .filter(|(_, rank, _)| rank.2 != u64::MAX)
+                .map(|(_, rank, _)| *rank)
+                .min();
+            ranked.retain(|(_, rank, _)| {
+                rank.2 == u64::MAX && next_request.is_none_or(|next| *rank < next)
             });
-        Ok(selected)
+        } else {
+            ranked.retain(|(_, rank, _)| *rank == tier_rank);
+            ranked.sort_by(|a, b| a.0.derivation_path.cmp(&b.0.derivation_path));
+        }
+        let mut requests = request_order
+            .iter()
+            .filter(|(_, id)| **id == tier_rank.2)
+            .map(|(request, _)| (*request).to_owned())
+            .collect::<Vec<_>>();
+        requests.sort();
+        requests.dedup();
+        let tier = (first.quota_subject.clone(), requests);
+        let bypasses = state.locality_bypasses.get(&tier).copied().unwrap_or(0);
+        let candidates = ranked
+            .iter()
+            .map(|(entry, _, priority)| {
+                (
+                    *priority,
+                    state
+                        .affinities
+                        .values()
+                        .any(|(path, available)| path == &entry.derivation_path && available()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let (mut index, boosted) = choose_locality_node(&candidates, !unregistered, bypasses);
+        if bypasses >= 3 {
+            index = (0..ranked.len())
+                .min_by_key(|index| ranked[*index].0.queue_position)
+                .unwrap();
+        }
+        Ok(Some(SelectedNode {
+            entry: ranked.swap_remove(index).0,
+            tier,
+            boosted,
+        }))
     }
 
     fn admit_eligible_builds(&self, state: &mut SchedulerState) -> io::Result<()> {
@@ -454,11 +544,12 @@ impl SharedBuildScheduler {
             examined_subjects += 1;
             let limits = (self.limits_for_subject)(&entry.quota_subject);
             let subject = entry.quota_subject.clone();
-            let Some(entry) = self.select_subject_node(state, entry)? else {
+            let Some(selection) = self.select_subject_node(state, entry)? else {
                 decisions[0] += 1;
                 saturated_subjects.insert(subject);
                 continue;
             };
+            let entry = selection.entry;
             let admission = if persistence::shared_build_waits_for_placement(
                 &self.database,
                 &entry.derivation_path,
@@ -487,6 +578,8 @@ impl SharedBuildScheduler {
             };
             match admission {
                 Ok(_) => {
+                    let bypasses = state.locality_bypasses.entry(selection.tier).or_default();
+                    *bypasses = if selection.boosted { *bypasses + 1 } else { 0 };
                     persistence::record_shared_build_scheduler_subject(
                         &self.database,
                         &entry.quota_subject,
@@ -539,4 +632,73 @@ fn shared_build_error(error: persistence::SharedBuildError) -> io::Error {
         io::ErrorKind::Other
     };
     io::Error::new(kind, "shared build scheduling failed")
+}
+
+#[cfg(test)]
+mod locality_tests {
+    use super::*;
+
+    #[test]
+    fn locality_advances_only_one_fifo_position_and_forces_oldest_after_three_bypasses() {
+        let candidates = [(0, false), (0, true), (0, true)];
+        assert_eq!(choose_locality_node(&candidates, false, 0), (1, true));
+        assert_eq!(
+            choose_locality_node(&[(0, false), (0, false), (0, true)], false, 0),
+            (0, false)
+        );
+        for bypasses in 0..3 {
+            assert_eq!(
+                choose_locality_node(&candidates, false, bypasses),
+                (1, true)
+            );
+        }
+        assert_eq!(choose_locality_node(&candidates, false, 3), (0, false));
+    }
+
+    #[test]
+    fn locality_is_one_saturating_chain_point_not_an_affinity_first_sort() {
+        assert_eq!(
+            choose_locality_node(&[(1, false), (1, true)], true, 0),
+            (1, true)
+        );
+        assert_eq!(
+            choose_locality_node(&[(3, false), (1, true)], true, 0),
+            (0, false)
+        );
+        assert_eq!(
+            choose_locality_node(&[(usize::MAX, false), (usize::MAX, true)], true, 0),
+            (0, false)
+        );
+        assert_eq!(
+            choose_locality_node(&[(1, false), (8, true)], true, 3),
+            (0, false)
+        );
+    }
+}
+
+fn choose_locality_node(
+    candidates: &[(usize, bool)],
+    registered: bool,
+    bypasses: u8,
+) -> (usize, bool) {
+    if bypasses >= 3 {
+        return (0, false);
+    }
+    if !registered {
+        let boost = !candidates[0].1 && candidates.get(1).is_some_and(|candidate| candidate.1);
+        return (usize::from(boost), boost);
+    }
+    let baseline = (0..candidates.len())
+        .min_by_key(|index| Reverse(candidates[*index].0))
+        .unwrap();
+    let selected = (0..candidates.len())
+        .min_by_key(|index| {
+            Reverse(
+                candidates[*index]
+                    .0
+                    .saturating_add(usize::from(candidates[*index].1)),
+            )
+        })
+        .unwrap();
+    (selected, selected != baseline)
 }

@@ -101,6 +101,7 @@ fn execution_locality_weights_nodes_by_nar_bytes_and_bounds_overflow() {
         .unwrap();
         assert_eq!(job["Job"]["Affinities"][0]["RTarget"], expected);
         assert_eq!(job["Job"]["Affinities"][0]["Weight"], 50);
+        assert_eq!(job["Job"]["Priority"], 55);
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -800,4 +801,97 @@ command = "/opt/telchar/bin/worker"
     assert_ne!(retry_claims["nonce"], claims["nonce"]);
 
     fs::remove_dir_all(root).expect("fixture removes");
+}
+
+#[test]
+fn producer_priority_is_once_capped_by_selected_profile_and_can_be_disabled() {
+    for (setting, priority_table, expected) in [
+        ("", "", 55),
+        ("producer_affinity_priority = false\n", "", 50),
+        (
+            "",
+            "[backends.nomad.nomad-test.priority]\nminimum = 40\ndefault = 60\nmaximum = 62\n",
+            62,
+        ),
+        (
+            "",
+            "[backends.nomad.nomad-test.priority]\nminimum = 50\ndefault = 98\nmaximum = 100\n",
+            100,
+        ),
+        (
+            "",
+            "[backends.nomad.nomad-test.priority]\nminimum = 50\ndefault = 50\nmaximum = 50\n",
+            50,
+        ),
+    ] {
+        let root = fixture_root();
+        load_service_config(&root, "http://127.0.0.1:1", None);
+        let path = root.join("client.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{setting}{original}\n{priority_table}")).unwrap();
+        let service = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
+        let config = &service.nomad_backends()[0];
+        let request = admitted_request();
+        let mut execution =
+            BuildExecution::new("priority", &request, Duration::from_secs(60)).unwrap();
+        for hints in [
+            vec![],
+            vec![producer("foreign", "valid", 1)],
+            vec![producer(config.target().name(), "invalid node", 1)],
+        ] {
+            execution.set_producers(hints);
+            let job =
+                telchar::nomad::backend::render_job_for_execution(config, &execution, b"key", 1)
+                    .unwrap();
+            assert_eq!(job["Job"]["Priority"], config.priority().default());
+            assert!(job["Job"]["Affinities"].is_null());
+        }
+        execution.set_producers(vec![producer(config.target().name(), "node", 1); 20]);
+        let job = telchar::nomad::backend::render_job_for_execution(config, &execution, b"key", 1)
+            .unwrap();
+        assert_eq!(job["Job"]["Priority"], expected);
+        assert_eq!(job["Job"]["Affinities"][0]["Weight"], 50);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn producer_queue_hint_is_advisory_and_disableable_without_capacity_reservation() {
+    for enabled in [true, false] {
+        let root = fixture_root();
+        load_service_config(&root, "http://127.0.0.1:1", None);
+        let path = root.join("client.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            format!("producer_affinity_priority = {enabled}\n{original}"),
+        )
+        .unwrap();
+        let service = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
+        let backends = ConfiguredBackends::new(&service, None).unwrap();
+        let executor = backends
+            .executor(
+                telchar::persistence::Database::connect("postgresql://localhost/unused-locality")
+                    .unwrap(),
+                Arc::new(telchar::shared_build::SharedBuildRegistry::new()),
+            )
+            .unwrap();
+        let request = admitted_request();
+        let mut execution =
+            BuildExecution::new("queue", &request, Duration::from_secs(60)).unwrap();
+        for (backend, location, expected) in [
+            ("nomad-test", "valid-node", enabled),
+            ("nomad-test", "invalid node", false),
+            ("deleted-backend", "valid-node", false),
+        ] {
+            execution.set_producers(vec![producer(backend, location, 1)]);
+            let available = executor.producer_affinity_available(&execution);
+            assert_eq!(available(), expected);
+            // A busy preferred backend is still soft affinity, and evaluating it never takes a slot.
+            let permit = executor.reserve_build(&execution, &[]).unwrap().unwrap();
+            assert_eq!(available(), expected);
+            drop(permit);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -595,7 +595,7 @@ args = ["--stdio"]
     assert_eq!(backends[0].resources().disk_mb(), 16384);
     assert_eq!(backends[0].priority().minimum(), 50);
     assert_eq!(backends[0].priority().default(), 50);
-    assert_eq!(backends[0].priority().maximum(), 50);
+    assert_eq!(backends[0].priority().maximum(), 55);
     assert!(backends[0].resource_profiles().is_empty());
     assert_eq!(backends[0].constraints().len(), 2);
     assert_eq!(backends[0].constraints()[0].attribute(), "${attr.cpu.arch}");

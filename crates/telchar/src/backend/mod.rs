@@ -1041,6 +1041,14 @@ impl BuildResult {
 }
 
 pub trait BuildBackend: Send {
+    /// Advisory queue locality only: never reserve capacity or probe the network.
+    fn producer_affinity_available(
+        &self,
+        _execution: &BuildExecution<'_>,
+    ) -> Box<dyn Fn() -> bool + Send + Sync> {
+        Box::new(|| false)
+    }
+
     fn execution_id(
         &self,
         _target: &BackendTarget,

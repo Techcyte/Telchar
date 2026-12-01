@@ -90,7 +90,7 @@ and `failed_prerequisite` when available; paths belong in events, not labels.
 | `telchar.shared_build.live_log.truncations` | counter | `{truncation}` | Attached-session log queues that dropped one or more oldest chunks while accepting a callback chunk. |
 | `telchar.shared_build.live_log.dropped_bytes` | counter | `By` | Log bytes dropped from or rejected by bounded attached-session queues. |
 
-Use queue depth/wait for subject-admission pressure and `in_flight`/`waiting_followers` for process-local coalescing. Subject round-robin is retained; within a subject, requests with fewer running builds are favored (FIFO ties), then their highest-priority ready node. The graph cap (`direct_store_max_concurrent_nodes`, default `8`) bounds in-flight node threads per operation; queue admission and backend permits can further reduce actual execution concurrency. Durable `active`/`running` counts alone do not prove simultaneous executor builds. Corroborate with backend execution spans or builder-side gates in tests.
+Use queue depth/wait for subject-admission pressure and `in_flight`/`waiting_followers` for process-local coalescing. Subject round-robin is retained; within a subject, requests with fewer running builds are favored (FIFO ties), then their highest-priority ready node (including the default-enabled bounded producer-locality bonus). After three locality bypasses the oldest eligible work in that tier runs next; unregistered FIFO lookahead is one place. No new labels or placement guarantee are introduced. The graph cap (`direct_store_max_concurrent_nodes`, default `8`) bounds in-flight node threads per operation; queue admission and backend permits can further reduce actual execution concurrency. Durable `active`/`running` counts alone do not prove simultaneous executor builds. Corroborate with backend execution spans or builder-side gates in tests.
 
 Truncation counters show slow readers without client/build labels. Concurrent direct-store logs use `STDERR_NEXT` with `[<derivation name>]` prefixes, not derivation metric labels; single-node response bytes remain unchanged. Shared-build metrics carry no requester, quota subject, derivation, path, request, or trace attributes.
 
@@ -234,7 +234,7 @@ Transfer labels are bounded `direction`, `purpose`, `transport`, and optional `f
 
 Recovery labels are bounded `operation`, `outcome`, and optional `failure_class`. Startup counts durable builds reconciled as succeeded, failed, or monitoring. Monitor demand balances terminal completion, monitor failure, and shutdown.
 
-Nomad submission attributes are `backend.name`, `resource.profile`, bounded integer `nomad.priority`, and `outcome`. Pending and placement instruments carry `backend.name`; execution instruments carry `backend.name` and `outcome`.
+Nomad submission attributes are `backend.name`, `resource.profile`, bounded integer `nomad.priority` (the submitted value, including any capped producer bonus), and `outcome`. Pending and placement instruments carry `backend.name`; execution instruments carry `backend.name` and `outcome`.
 
 External autoscalers can use pending demand, placement duration, permit utilization, and permit wait. Telchar supplies signals, not scaling policy.
 

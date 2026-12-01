@@ -111,6 +111,7 @@
         gateway.succeed("test \"$(cat " + shlex.quote(consumer_output) + ")\" = nomad")
         consumer_job = gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select backend_execution_id from shared_builds where derivation_path = '" + consumer_drv + "'\"").strip()
         consumer_spec = json.loads(nomad_server.succeed("nomad job inspect -namespace telchar -json " + shlex.quote(consumer_job)))
+        assert consumer_spec["Priority"] == 55, consumer_spec
         assert consumer_spec["Affinities"] == [{"LTarget": "$" + "{node.unique.id}", "Operand": "=", "RTarget": producer_node, "Weight": 50}], consumer_spec
         assert not any(item.get("LTarget") == "$" + "{node.unique.id}" for item in (consumer_spec.get("Constraints") or [])), consumer_spec
         # A sole request and four joined stock clients must see the actual Nix
