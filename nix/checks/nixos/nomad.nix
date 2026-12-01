@@ -153,8 +153,7 @@
             stock_client.succeed("test $(cat /tmp/" + label + ".status) = 0 || { cat /tmp/" + label + ".log >&2; exit 1; }")
 
         # Ordinary inputs have no producer metadata, unlike the validated output.
-        ordinary_input = stock_client.succeed("nix-instantiate --eval --strict --json --expr 'builtins.toFile \"locality-ordinary\" \"ordinary\"'").strip()
-        ordinary_input = json.loads(ordinary_input)
+        ordinary_input = stock_client.succeed("printf ordinary > /tmp/locality-ordinary; nix-store --add /tmp/locality-ordinary").strip()
         exported = stock_client.succeed("nix-store --export " + shlex.quote(ordinary_input) + " | base64 -w0").strip()
         gateway.succeed("printf '%s' " + shlex.quote(exported) + " | base64 -d | nix-store --import >/dev/null")
         direct_prefix = direct_build[:direct_build.index(shlex.quote(direct_drv + "^*"))]

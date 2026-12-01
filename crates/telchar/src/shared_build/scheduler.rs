@@ -353,10 +353,12 @@ impl SharedBuildScheduler {
         &self,
         state: &mut SchedulerState,
         first: persistence::SharedBuildQueueEntry,
+        excluded: &BTreeSet<String>,
     ) -> io::Result<Option<SelectedNode>> {
         if state.registrations.is_empty()
             && state.preparing.is_empty()
             && state.affinities.is_empty()
+            && excluded.is_empty()
         {
             return Ok(Some(SelectedNode {
                 tier: (first.quota_subject.clone(), None),
@@ -431,7 +433,10 @@ impl SharedBuildScheduler {
         // nix-grpc-store farm design (MIT); subject fairness remains the outer gate.
         let mut ranked = queued
             .into_iter()
-            .filter(|entry| !blocked.contains(&entry.derivation_path))
+            .filter(|entry| {
+                !blocked.contains(&entry.derivation_path)
+                    && !excluded.contains(&entry.derivation_path)
+            })
             .map(|entry| {
                 let priority = priorities
                     .get(entry.derivation_path.as_str())
@@ -597,38 +602,50 @@ impl SharedBuildScheduler {
             examined_subjects += 1;
             let limits = (self.limits_for_subject)(&entry.quota_subject);
             let subject = entry.quota_subject.clone();
-            let Some(selection) = self.select_subject_node(state, entry)? else {
-                decisions[0] += 1;
+            let mut excluded = BTreeSet::new();
+            let candidate = loop {
+                let Some(selection) = self.select_subject_node(state, entry.clone(), &excluded)?
+                else {
+                    decisions[0] += 1;
+                    break None;
+                };
+                let entry = &selection.entry;
+                let admission = if persistence::shared_build_waits_for_placement(
+                    &self.database,
+                    &entry.derivation_path,
+                )
+                .map_err(shared_build_error)?
+                {
+                    if !persistence::resume_shared_build_placement(
+                        &self.database,
+                        &entry.derivation_path,
+                        limits.maximum_active_builds(),
+                    )
+                    .map_err(shared_build_error)?
+                    {
+                        // Placement resume has a durable FIFO fence in addition to
+                        // subject quota. Try the other eligible work, not this hint
+                        // again, without spending a locality bypass on a refusal.
+                        decisions[1] += 1;
+                        excluded.insert(entry.derivation_path.clone());
+                        continue;
+                    }
+                    Ok(())
+                } else {
+                    persistence::start_queued_shared_build(
+                        &self.database,
+                        &entry.derivation_path,
+                        limits.maximum_active_builds(),
+                    )
+                    .map(|_| ())
+                };
+                break Some((selection, admission));
+            };
+            let Some((selection, admission)) = candidate else {
                 saturated_subjects.insert(subject);
                 continue;
             };
             let entry = selection.entry;
-            let admission = if persistence::shared_build_waits_for_placement(
-                &self.database,
-                &entry.derivation_path,
-            )
-            .map_err(shared_build_error)?
-            {
-                if !persistence::resume_shared_build_placement(
-                    &self.database,
-                    &entry.derivation_path,
-                    limits.maximum_active_builds(),
-                )
-                .map_err(shared_build_error)?
-                {
-                    decisions[1] += 1;
-                    saturated_subjects.insert(entry.quota_subject);
-                    continue;
-                }
-                Ok(())
-            } else {
-                persistence::start_queued_shared_build(
-                    &self.database,
-                    &entry.derivation_path,
-                    limits.maximum_active_builds(),
-                )
-                .map(|_| ())
-            };
             match admission {
                 Ok(_) => {
                     if selection.boosted {

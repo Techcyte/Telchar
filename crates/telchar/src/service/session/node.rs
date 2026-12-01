@@ -1259,6 +1259,12 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                     (node_io.cancelled)()
                                 },
                             )?;
+                            execution.set_producers(crate::persistence::read_output_producers(
+                                database,
+                                execution.input_closure().ok_or_else(|| {
+                                    io::Error::other("retained input closure is unavailable")
+                                })?,
+                            )?);
                             execution.clear_store_local_inputs();
                             speculative = None;
                             continue;

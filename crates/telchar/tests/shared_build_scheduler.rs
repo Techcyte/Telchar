@@ -1146,3 +1146,69 @@ fn dropping_one_queue_hint_preserves_another_but_last_drop_restores_fifo() {
         telchar::persistence::SharedBuildState::Running
     );
 }
+
+#[test]
+fn affinity_dormant_placement_yields_to_durable_fifo_fence_then_resumes() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let child = "/nix/store/cccccccccccccccccccccccccccccccc-placement.drv";
+    let older = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-older.drv";
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(16, 1).unwrap(),
+    )
+    .unwrap();
+    for (index, path) in [child, older].iter().enumerate() {
+        telchar::persistence::claim_shared_build(
+            fixture.url(),
+            path,
+            &[index as u8 + 1; 32],
+            "nomad",
+            BackendKind::Nomad,
+            BackendKind::Nomad.capabilities(),
+            Some(path),
+            &["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-output"],
+        )
+        .unwrap();
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 16).unwrap();
+    }
+    telchar::persistence::start_queued_shared_build(fixture.url(), child, 1).unwrap();
+    let attempt = telchar::persistence::read_shared_build_attempt(fixture.url(), child)
+        .unwrap()
+        .unwrap();
+    telchar::persistence::record_speculative_deadline(
+        fixture.url(),
+        attempt.attempt_id,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    telchar::persistence::retry_shared_build(
+        fixture.url(),
+        child,
+        child,
+        "placement-next",
+        "speculative-placement-withdrawn",
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    let _old = scheduler
+        .register_request_node("request", older, 1)
+        .unwrap();
+    let _child = scheduler
+        .register_request_node("request", child, 1)
+        .unwrap();
+    let _affinity = scheduler.register_producer_affinity(child, Box::new(|| true));
+    examine_queue(&scheduler, older);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), older)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert!(telchar::persistence::shared_build_waits_for_placement(fixture.url(), child).unwrap());
+    finish_queued_fixture(&fixture, older);
+    scheduler.capacity_changed();
+    scheduler.wait_for_admission(child).unwrap();
+    assert!(!telchar::persistence::shared_build_waits_for_placement(fixture.url(), child).unwrap());
+}
