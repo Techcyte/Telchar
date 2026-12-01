@@ -153,6 +153,7 @@ fn equivalent_build_requests_keep_distinct_request_ids_and_reuse_durable_success
 fn spawn_cached_output_query_daemon(socket: &std::path::Path) -> thread::JoinHandle<()> {
     let listener = UnixListener::bind(socket).expect("store daemon socket binds");
     thread::spawn(move || {
+        handle_output_validity_miss(&listener);
         let (mut stream, _) = listener.accept().expect("store daemon accepts");
         assert_eq!(read_integer(&mut stream), CLIENT_WORKER_MAGIC);
         assert_eq!(read_integer(&mut stream), LATEST_WORKER_VERSION.to_wire());

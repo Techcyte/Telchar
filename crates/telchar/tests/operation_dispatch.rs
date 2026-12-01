@@ -277,7 +277,12 @@ impl FrontendFixture {
             fs::set_permissions(gc_roots, fs::Permissions::from_mode(0o700))
                 .expect("GC root directory permissions set");
         }
-        let configured_store_uri = store_uri.map(str::to_owned);
+        let configured_store_uri = store_uri.map(|uri| {
+            if uri == "unix:///fixed-gateway.sock" {
+                assert!(std::env::var_os("TELCHAR_STORE_ROOT").is_some(), "synthetic build helpers require tests/canonical-store.sh for real validity queries");
+                format!("unix://{}",std::env::var("NIX_DAEMON_SOCKET_PATH").expect("isolated canonical daemon socket"))
+            } else { uri.to_owned() }
+        });
         let config_path = root.join("telchar.toml");
         fs::write(
             &config_path,
@@ -566,9 +571,38 @@ fn spawn_closure_daemon(
         handle_root_registration(&listener); // input root
 
         if expect_output_registration {
+            handle_output_validity_miss(&listener);
             handle_root_registration(&listener); // verified output root
         }
     })
+}
+
+fn handle_output_validity_miss(listener: &UnixListener) {
+    let (mut stream, _) = listener.accept().expect("validity query accepts");
+    assert_eq!(read_integer(&mut stream), CLIENT_WORKER_MAGIC);
+    assert_eq!(read_integer(&mut stream), LATEST_WORKER_VERSION.to_wire());
+    write_integer(&mut stream, SERVER_WORKER_MAGIC);
+    write_integer(&mut stream, LATEST_WORKER_VERSION.to_wire());
+    stream.flush().unwrap();
+    assert_eq!(read_integer(&mut stream), 0);
+    write_integer(&mut stream, 0);
+    stream.flush().unwrap();
+    assert_eq!(read_integer(&mut stream), 0);
+    assert_eq!(read_integer(&mut stream), 0);
+    write_string(&mut stream, b"2.34.8");
+    write_integer(&mut stream, 1);
+    write_integer(&mut stream, STDERR_LAST);
+    stream.flush().unwrap();
+    assert_eq!(read_integer(&mut stream), 31);
+    assert_eq!(read_integer(&mut stream), 1);
+    assert_eq!(
+        read_string(&mut stream),
+        "/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract"
+    );
+    assert_eq!(read_integer(&mut stream), 0, "validity check cannot fetch");
+    write_integer(&mut stream, STDERR_LAST);
+    write_integer(&mut stream, 0);
+    stream.flush().unwrap();
 }
 
 fn handle_path_info_query(listener: &UnixListener, expected_path: &str, nar_size: u64) {
