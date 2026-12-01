@@ -1117,17 +1117,30 @@ fn stored_dependency_build(fail: bool, collect: bool) {
 
 #[test]
 fn conflicting_cached_request_returns_protocol_error() {
-    conflicting_cached_request(false);
+    conflicting_cached_request(false, false);
 }
 
 #[test]
 fn conflicting_cached_request_reports_secret_safe_identity_differences() {
-    conflicting_cached_request(true);
+    conflicting_cached_request(true, false);
 }
 
-fn conflicting_cached_request(private_fields: bool) {
+#[test]
+fn historical_structured_feature_omission_remains_a_cache_identity_conflict() {
+    conflicting_cached_request(false, true);
+}
+
+fn conflicting_cached_request(private_fields: bool, omitted_structured_features: bool) {
+    let expression = r#"let dependency = derivation { name = "telchar-cross-operation-input"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf input > $out" ]; }; in derivation { name = "telchar-cross-operation-cache"; system = builtins.currentSystem; builder = "/bin/sh"; inherit dependency; args = [ "-c" "printf cached > $out" ]; }"#.replace("telchar-cross-operation-", if private_fields { "telchar-private-field-conflict-" } else { "telchar-cross-operation-" });
+    let expression = if omitted_structured_features {
+        expression.replace("telchar-cross-operation-", "telchar-historical-features-")
+            .replace("inherit dependency;", r#"inherit dependency; __structuredAttrs = true; requiredSystemFeatures = [ "big-parallel" ];"#)
+            .replace("printf cached > $out", r#". \"$NIX_ATTRS_SH_FILE\"; printf cached > \"\${outputs[out]}\""#)
+    } else {
+        expression
+    };
     let instantiated = Command::new("nix-instantiate")
-        .args(["--store", "local", "--expr", &r#"let dependency = derivation { name = "telchar-cross-operation-input"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf input > $out" ]; }; in derivation { name = "telchar-cross-operation-cache"; system = builtins.currentSystem; builder = "/bin/sh"; inherit dependency; args = [ "-c" "printf cached > $out" ]; }"#.replace("telchar-cross-operation-", if private_fields { "telchar-private-field-conflict-" } else { "telchar-cross-operation-" })])
+        .args(["--store", "local", "--expr", &expression])
         .output()
         .unwrap();
     assert!(instantiated.status.success(), "{instantiated:?}");
@@ -1159,7 +1172,11 @@ fn conflicting_cached_request(private_fields: bool) {
         "local",
         telchar::backend::BackendKind::Local,
         "x86_64-linux",
-        [] as [&str; 0],
+        if omitted_structured_features {
+            vec!["big-parallel"]
+        } else {
+            vec![]
+        },
     )
     .unwrap();
     let request = telchar::build::BuildRequest::load_stored(
@@ -1168,12 +1185,18 @@ fn conflicting_cached_request(private_fields: bool) {
         &[target],
     )
     .unwrap();
+    let config_root = tempfile::tempdir().unwrap();
+    let config = config_root.path().join("features.toml");
+    fs::write(&config, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nsupported_features = [\"big-parallel\"]\nmaximum_concurrent_builds = 1\n").unwrap();
+    if omitted_structured_features {
+        assert_eq!(request.required_system_features(), ["big-parallel"]);
+    }
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
         [
             (
                 "RUST_LOG",
-                if private_fields {
+                if private_fields || omitted_structured_features {
                     "info,telchar=debug"
                 } else {
                     "info"
@@ -1181,6 +1204,7 @@ fn conflicting_cached_request(private_fields: bool) {
                 .to_owned(),
             ),
             ("OTEL_SDK_DISABLED", "true".to_owned()),
+            ("TELCHAR_CONFIG", config.display().to_string()),
         ],
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
@@ -1191,12 +1215,15 @@ fn conflicting_cached_request(private_fields: bool) {
     let mut persisted = serde_json::to_value(&request).unwrap();
     for path in dependency_paths
         .lines()
-        .filter(|path| path.ends_with(".drv"))
+        .filter(|path| !omitted_structured_features && path.ends_with(".drv"))
     {
         persisted["input_sources"]
             .as_array_mut()
             .unwrap()
             .push(serde_json::to_value(path.as_bytes()).unwrap());
+    }
+    if omitted_structured_features {
+        persisted["required_system_features"] = serde_json::json!([]);
     }
     if private_fields {
         persisted["arguments"] =
@@ -1287,8 +1314,43 @@ fn conflicting_cached_request(private_fields: bool) {
         handle.join().unwrap();
         (session, digest)
     });
+    if omitted_structured_features {
+        let retained = telchar::persistence::read_shared_build(fixture.database.url(), &drv)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.build_request.as_ref(), Some(&persisted));
+        assert_eq!(retained.request_digest, persisted.shared_build_digest());
+        assert_eq!(
+            retained.state,
+            telchar::persistence::SharedBuildState::Succeeded
+        );
+    }
     let diagnostic = fixture.finish();
     assert!(status.success(), "{status}: {diagnostic}");
+    if omitted_structured_features {
+        let mismatch = diagnostic
+            .lines()
+            .find(|line| line.contains("event=\"worker.build.cache_identity_mismatch\""))
+            .expect("historical omission rejected");
+        assert!(
+            mismatch.contains("differing_fields=[\"required_system_features\"]"),
+            "{mismatch}"
+        );
+        assert!(
+            mismatch.contains("incoming_only_input_count=Some(0)"),
+            "{mismatch}"
+        );
+        assert!(
+            mismatch.contains("persisted_only_input_count=Some(0)"),
+            "{mismatch}"
+        );
+        assert!(
+            mismatch.contains("digest_matches=false request_matches=false"),
+            "{mismatch}"
+        );
+        return;
+    }
+
     if let Some((peer_session, peer_digest)) = concurrent {
         let mismatch_lines = diagnostic
             .lines()
