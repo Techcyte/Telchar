@@ -86,6 +86,14 @@ impl GatewayStoreConnection {
         endpoint: &GatewayStoreEndpoint,
         timeout: Duration,
     ) -> io::Result<Self> {
+        Self::connect_with_shutdown(endpoint, timeout, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn connect_with_shutdown(
+        endpoint: &GatewayStoreEndpoint,
+        timeout: Duration,
+        connected: &mut dyn FnMut(UnixStream) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if timeout.is_zero() {
             return Err(connection_error());
         }
@@ -105,6 +113,11 @@ impl GatewayStoreConnection {
             .set_write_timeout(Some(timeout))
             .map_err(|_| connection_error())?;
         let shutdown_stream = stream.try_clone().map_err(|_| connection_error())?;
+        connected(
+            shutdown_stream
+                .try_clone()
+                .map_err(|_| connection_error())?,
+        )?;
         let handshaking = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
         let client = super::telemetry::run("handshake", || WorkerClient::connect(stream));
         tracing::trace!(

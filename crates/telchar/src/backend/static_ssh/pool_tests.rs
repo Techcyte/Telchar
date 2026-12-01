@@ -10,6 +10,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_maximum_connections(2)
+    }
+
+    fn with_maximum_connections(maximum: usize) -> Self {
         let nix = crate::fixture::nix::NixFixture::create().unwrap();
         let root = tempfile::tempdir().unwrap();
         let identity = root.path().join("identity");
@@ -29,7 +33,7 @@ impl Fixture {
         std::fs::write(&ssh, script).unwrap();
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = root.path().join("service.toml");
-        std::fs::write(&path, format!("route_trivial_local = false\n[[backends.ssh]]\nidentity_file = {:?}\nknown_hosts_file = {:?}\nssh_program = {:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"host\"\n", identity, hosts, ssh)).unwrap();
+        std::fs::write(&path, format!("route_trivial_local = false\n[[backends.ssh]]\nmaximum_connections = {maximum}\nidentity_file = {:?}\nknown_hosts_file = {:?}\nssh_program = {:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"host\"\n", identity, hosts, ssh)).unwrap();
         let config = crate::service::config::ServiceConfig::load_with_environment(&path, |_| None)
             .unwrap()
             .static_ssh_backends()[0]
@@ -38,7 +42,7 @@ impl Fixture {
             _root: root,
             _nix: nix,
             config,
-            pool: ConnectionPool::new(2),
+            pool: ConnectionPool::new(maximum),
         }
     }
 
@@ -259,8 +263,8 @@ mod build_request_support {
 }
 
 #[test]
-fn pooled_workers_prepare_inputs_but_each_build_has_fresh_options_connection() {
-    let fixture = Fixture::new();
+fn rooted_preparation_and_build_share_one_bounded_worker_connection() {
+    let fixture = Fixture::with_maximum_connections(1);
     let daemon = fixture
         ._nix
         .start_daemon(crate::fixture::nix::TrustMode::Trusted)
@@ -274,6 +278,16 @@ fn pooled_workers_prepare_inputs_but_each_build_has_fresh_options_connection() {
     let peer = fixture._root.path().join("worker.py");
     std::fs::write(&peer, include_str!("../../../tests/fixtures/ssh_worker.py")).unwrap();
     std::fs::write(fixture.config.ssh_program(), format!("#!/bin/sh\nexport SSH_TEST_RECEIPTS={receipts:?}\nexport SSH_TEST_DROP={drop_marker:?}\nexec python3 {peer:?}\n")).unwrap();
+    let live_workers = fixture._root.path().join("live-workers");
+    let script = std::fs::read_to_string(fixture.config.ssh_program()).unwrap();
+    std::fs::write(
+        fixture.config.ssh_program(),
+        script.replace(
+            "exec python3",
+            &format!("export SSH_TEST_LIVE_WORKERS={live_workers:?}\nexec python3"),
+        ),
+    )
+    .unwrap();
     let mut previous_build = None;
     for _ in 0..2 {
         let mut backend = StaticSshBackend::with_connections(
@@ -292,16 +306,28 @@ fn pooled_workers_prepare_inputs_but_each_build_has_fresh_options_connection() {
         let state = fixture.pool.inner.lock().unwrap();
         assert_eq!(state.idle.len(), 1);
         let child = state.idle[0].control.child.lock().unwrap().id();
+        assert!(
+            std::fs::read_to_string(live_workers.with_extension("counts"))
+                .unwrap()
+                .lines()
+                .all(|count| count == "1"),
+            "maximum_connections=1 must bound simultaneous live workers"
+        );
         if let Some(previous) = previous_build.replace(child) {
-            assert_ne!(
+            assert_eq!(
                 previous, child,
-                "build options must not leak from preparation connection"
+                "rooted connection is reused after resetting preparation options"
             );
         }
     }
     assert_eq!(
         std::fs::read_to_string(&receipts).unwrap(),
-        "connect\nconnect\nbuild\nconnect\nbuild\n"
+        "connect\nbuild\nbuild\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live_workers.with_extension("counts")).unwrap(),
+        "1\n1\n",
+        "maximum_connections=1 bounds actual live workers, not only pool slots"
     );
     std::fs::write(&drop_marker, "drop after receiving BuildDerivation").unwrap();
     let mut backend = StaticSshBackend::with_connections(
@@ -317,7 +343,7 @@ fn pooled_workers_prepare_inputs_but_each_build_has_fresh_options_connection() {
     );
     assert_eq!(
         std::fs::read_to_string(&receipts).unwrap(),
-        "connect\nconnect\nbuild\nconnect\nbuild\nconnect\nbuild\n",
+        "connect\nbuild\nbuild\nbuild\n",
         "active drop must not reconnect or resend BuildDerivation"
     );
     assert_eq!(fixture.pool.inner.lock().unwrap().occupied, 0);

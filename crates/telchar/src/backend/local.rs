@@ -58,6 +58,12 @@ pub struct GatewayStoreExecutor {
     endpoint: GatewayStoreEndpoint,
 }
 
+#[derive(Default)]
+struct LocalBuildConnection {
+    stopped: bool,
+    stream: Option<std::os::unix::net::UnixStream>,
+}
+
 impl GatewayStoreExecutor {
     pub fn new(endpoint: GatewayStoreEndpoint) -> Self {
         Self { endpoint }
@@ -76,20 +82,8 @@ impl GatewayStoreExecutor {
             output_count = request.build().expected_outputs().len(),
             "gateway Nix daemon operation started"
         );
-        let mut prepared =
-            GatewayStoreConnection::connect_with_timeout(&self.endpoint, request.timeout())?;
-        for path in request.build().input_sources() {
-            prepared.add_temporary_root(path)?;
-        }
-        let valid = prepared.query_valid_paths(request.build().input_sources(), false)?;
-        for path in request.build().input_sources() {
-            if !valid.contains(path) {
-                prepared.ensure_path(path)?;
-            }
-        }
-        let mut connection =
-            GatewayStoreConnection::connect_with_timeout(&self.endpoint, request.timeout())?;
-        let shutdown = connection.shutdown_handle()?;
+        let deadline = started + request.timeout();
+        let shutdown = std::sync::Mutex::new(LocalBuildConnection::default());
         let outputs = request
             .build()
             .output_authorities()
@@ -118,33 +112,59 @@ impl GatewayStoreExecutor {
         let (log_sender, log_receiver) =
             std::sync::mpsc::sync_channel(MAXIMUM_QUEUED_BUILD_LOG_CHUNKS);
         let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
-        let deadline = Instant::now() + request.timeout();
         let result = std::thread::scope(|scope| {
+            let shutdown = &shutdown;
+            let endpoint = &self.endpoint;
             let worker = scope.spawn(move || {
-                let result = connection.build_derivation_with_policy(
-                    &daemon_request,
-                    request.output_substitution(),
-                    &mut |message| {
-                        for chunk in message.chunks(MAXIMUM_BUILD_LOG_CHUNK_BYTES) {
-                            log_sender.send(chunk.to_vec()).map_err(|_| {
-                                io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "build log receiver closed",
-                                )
-                            })?;
+                let result = (|| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let mut connection = GatewayStoreConnection::connect_with_shutdown(
+                        endpoint,
+                        remaining,
+                        &mut |stream| {
+                            let mut control = shutdown.lock().unwrap_or_else(|p| p.into_inner());
+                            if control.stopped {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "build stopped before connection became ready",
+                                ));
+                            }
+                            control.stream = Some(stream);
+                            Ok(())
+                        },
+                    )?;
+                    for path in request.build().input_sources() {
+                        connection.add_temporary_root(path)?;
+                    }
+                    let valid =
+                        connection.query_valid_paths(request.build().input_sources(), false)?;
+                    for path in request.build().input_sources() {
+                        if !valid.contains(path) {
+                            connection.ensure_path(path)?;
                         }
-                        Ok(())
-                    },
-                );
+                    }
+                    connection.build_derivation_with_policy(
+                        &daemon_request,
+                        request.output_substitution(),
+                        &mut |message| {
+                            for chunk in message.chunks(MAXIMUM_BUILD_LOG_CHUNK_BYTES) {
+                                log_sender.send(chunk.to_vec()).map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "build log receiver closed",
+                                    )
+                                })?;
+                            }
+                            Ok(())
+                        },
+                    )
+                })();
                 let _ = result_sender.send(result);
             });
             let result = (|| {
                 loop {
                     let logs_pending = forward_logs(&log_receiver, logs)?;
-                    if let Ok(result) = result_receiver.try_recv() {
-                        forward_logs(&log_receiver, logs)?;
-                        return result;
-                    }
                     if cancelled()? {
                         return Err(io::Error::new(
                             io::ErrorKind::ConnectionAborted,
@@ -154,12 +174,21 @@ impl GatewayStoreExecutor {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "build timed out"));
                     }
+                    if let Ok(result) = result_receiver.try_recv() {
+                        forward_logs(&log_receiver, logs)?;
+                        return result;
+                    }
                     if !logs_pending {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
             })();
-            let _ = shutdown.shutdown(std::net::Shutdown::Both);
+            let mut control = shutdown.lock().unwrap_or_else(|p| p.into_inner());
+            control.stopped = true;
+            if let Some(stream) = &control.stream {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            drop(control);
             drop(log_receiver);
             worker
                 .join()

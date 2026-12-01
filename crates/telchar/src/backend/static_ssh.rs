@@ -588,16 +588,8 @@ fn execute_remote_build(
         output_count = outputs.len(),
         "static SSH worker protocol operation started"
     );
-    // Keep preparation roots live while using a distinct connection for build options.
-    let _prepared_inputs = lease.connection.take().expect("prepared inputs");
-    pool::Connection::prepare(lease, config, active)?;
-    let remote = lease
-        .connection
-        .as_mut()
-        .expect("build connection")
-        .remote
-        .as_mut()
-        .expect("connected worker");
+    // Preparation roots stay live on this pool-accounted connection. Build options
+    // apply only after the input phase has finished; the next lease resets them.
     for path in &closure_paths {
         remote.add_temporary_root(path)?;
     }

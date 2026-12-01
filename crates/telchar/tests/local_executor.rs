@@ -668,3 +668,110 @@ fn gateway_executor_preserves_exit_three_and_live_logs() {
     assert!(String::from_utf8_lossy(&logs).contains("telchar-exit-three"));
     assert!(result.outputs().is_empty());
 }
+
+#[test]
+fn local_preparation_obeys_cancellation_and_one_execution_budget() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Instant;
+    fn word(stream: &mut UnixStream) -> u64 {
+        let mut bytes = [0; 8];
+        stream.read_exact(&mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    }
+    fn send(stream: &mut UnixStream, value: u64) {
+        stream.write_all(&value.to_le_bytes()).unwrap();
+    }
+    fn text(stream: &mut UnixStream, bytes: &[u8]) {
+        send(stream, bytes.len() as u64);
+        stream.write_all(bytes).unwrap();
+        stream
+            .write_all(&[0; 7][..(8 - bytes.len() % 8) % 8])
+            .unwrap();
+    }
+    for cancel in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let seen = stalled.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            assert_eq!(word(&mut stream), nix_worker_protocol::CLIENT_WORKER_MAGIC);
+            word(&mut stream);
+            send(&mut stream, nix_worker_protocol::SERVER_WORKER_MAGIC);
+            send(
+                &mut stream,
+                nix_worker_protocol::LATEST_WORKER_VERSION.to_wire(),
+            );
+            assert_eq!(word(&mut stream), 0);
+            send(&mut stream, 0);
+            assert_eq!(word(&mut stream), 0);
+            assert_eq!(word(&mut stream), 0);
+            text(&mut stream, b"2.34.8");
+            send(&mut stream, 1);
+            send(&mut stream, nix_worker_protocol::STDERR_LAST);
+            assert_eq!(word(&mut stream), 11);
+            let len = word(&mut stream) as usize;
+            let mut path = vec![0; len + (8 - len % 8) % 8];
+            stream.read_exact(&mut path).unwrap();
+            send(&mut stream, nix_worker_protocol::STDERR_LAST);
+            send(&mut stream, 1);
+            // Spend part of the single budget before the cold input fetch stalls.
+            assert_eq!(word(&mut stream), 31);
+            assert_eq!(word(&mut stream), 1);
+            let len = word(&mut stream) as usize;
+            let mut path = vec![0; len + (8 - len % 8) % 8];
+            stream.read_exact(&mut path).unwrap();
+            assert_eq!(word(&mut stream), 0);
+            std::thread::sleep(Duration::from_millis(350));
+            send(&mut stream, nix_worker_protocol::STDERR_LAST);
+            send(&mut stream, 0);
+            assert_eq!(word(&mut stream), 10);
+            let len = word(&mut stream) as usize;
+            let mut path = vec![0; len + (8 - len % 8) % 8];
+            stream.read_exact(&mut path).unwrap();
+            seen.store(true, Ordering::SeqCst);
+            // EnsurePath never answers; cancellation/deadline must shutdown the socket.
+            let mut bytes = [0; 4096];
+            while stream.read(&mut bytes).unwrap_or(0) > 0 {}
+        });
+        let mut value = serde_json::to_value(admitted_request()).unwrap();
+        value["input_sources"] =
+            serde_json::json!([b"/nix/store/22222222222222222222222222222222-cold-input".to_vec()]);
+        let build: BuildRequest = serde_json::from_value(value).unwrap();
+        let execution =
+            BuildExecution::new("stalled-preparation", &build, Duration::from_millis(600)).unwrap();
+        let mut executor = GatewayStoreExecutor::new(
+            GatewayStoreEndpoint::parse(&format!("unix://{}", socket.display())).unwrap(),
+        );
+        let start = Instant::now();
+        let error = executor
+            .execute_with_logs(&execution, &mut |_| Ok(()), &mut || {
+                Ok(cancel && stalled.load(Ordering::SeqCst))
+            })
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        server.join().unwrap();
+        if cancel {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+            assert!(
+                elapsed < Duration::from_millis(650),
+                "cancel ignored: {elapsed:?}"
+            );
+        } else {
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                elapsed < Duration::from_millis(850),
+                "budget restarted: {elapsed:?}"
+            );
+        }
+    }
+}

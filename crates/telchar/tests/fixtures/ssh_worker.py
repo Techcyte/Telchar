@@ -48,6 +48,9 @@ try:
         receipts.write("connect\n")
 except (KeyError, OSError) as error:
     raise SystemExit(f"cannot record test connection: {error}") from error
+if live_workers := os.environ.get("SSH_TEST_LIVE_WORKERS"):
+    with open(live_workers, "a") as workers:
+        workers.write(f"{os.getpid()}\n")
 assert integer() == 0x6E697863
 integer()
 write(0x6478696F, (1 << 8) | 35)
@@ -86,6 +89,17 @@ try:
             assert integer() == 0
             with open(os.environ["SSH_TEST_RECEIPTS"], "a") as receipts:
                 receipts.write("build\n")
+            if live_workers:
+                live = 0
+                with open(live_workers) as workers:
+                    for pid in workers:
+                        try:
+                            os.kill(int(pid), 0)
+                            live += 1
+                        except ProcessLookupError:
+                            pass
+                with open(live_workers + ".counts", "a") as counts:
+                    counts.write(f"{live}\n")
             if os.path.exists(os.environ["SSH_TEST_DROP"]):
                 break
             write(last, 3, b"fixture build failed", 0, 0, 0, 0, 0)
