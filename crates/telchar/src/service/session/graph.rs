@@ -53,6 +53,39 @@ impl BuildGraph {
         &self.priorities
     }
 
+    /// Aggregate only: no per-edge dump or work when DEBUG is disabled.
+    pub(super) fn debug_readiness(&self, request_id: &str, capacity: usize, stopped: bool) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let ready = self
+            .pending
+            .keys()
+            .filter(|path| self.dependencies[*path].is_subset(&self.completed))
+            .count();
+        tracing::debug!(
+            event = "worker.graph.readiness",
+            request_id,
+            pending_count = self.pending.len(),
+            ready_count = ready,
+            blocked_count = self.pending.len() - ready,
+            running_count = self.running.len(),
+            completed_count = self.completed.len(),
+            capacity,
+            reason = if self.pending.is_empty() && self.running.is_empty() {
+                "complete"
+            } else if stopped {
+                "stopped"
+            } else if self.running.len() >= capacity {
+                "session-capacity"
+            } else if ready > 0 {
+                "dependencies-complete"
+            } else {
+                "dependencies-pending"
+            }
+        );
+    }
+
     pub(super) fn next_ready(&mut self) -> Option<BuildRequest> {
         let path = self
             .pending
@@ -64,6 +97,7 @@ impl BuildGraph {
                     .then_with(|| left.cmp(right))
             })?
             .clone();
+        tracing::debug!(event = "worker.graph.node_ready", derivation_path = %String::from_utf8_lossy(&path), priority = self.priorities[&path], reason = "dependencies-complete");
         self.running.insert(path.clone());
         self.pending.remove(&path)
     }
@@ -90,6 +124,7 @@ impl BuildGraph {
 
     pub(super) fn start_speculative(&mut self, path: &[u8]) -> Option<BuildRequest> {
         let build = self.pending.remove(path)?;
+        tracing::debug!(event = "worker.graph.node_ready", derivation_path = %String::from_utf8_lossy(path), reason = "speculative-placement-ready");
         self.running.insert(path.to_vec());
         Some(build)
     }

@@ -93,6 +93,7 @@ pub(super) enum NodeSessionFatal {
 
 impl NodeSessionFatal {
     fn reject(rejection: &'static str, message: &str) -> Self {
+        tracing::debug!(event = "worker.build.rejection", rejection);
         Self::Reject {
             rejection,
             message: message.to_owned(),
@@ -122,6 +123,14 @@ pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
     admitted: &mut BuildRequest,
     node_io: NodeIo<'_>,
 ) -> NodeOutcome {
+    let _node = tracing::debug_span!(
+        "build.node", session_id = context.session_id,
+        derivation_path = %String::from_utf8_lossy(admitted.derivation_path()),
+        request_id = tracing::field::Empty
+    )
+    .entered();
+    tracing::debug!(event = "worker.build.node_started", session_id = context.session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), input_count = admitted.input_sources().len(), output_count = admitted.expected_outputs().len(), speculative = context.speculative.is_some());
+    let session_id = context.session_id;
     let policy = context.publication_policy;
     let database = context.database;
     let outcome = execute_node(
@@ -134,7 +143,19 @@ pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
         },
     )
     .unwrap_or_else(NodeOutcome::SessionFatal);
+    if let NodeOutcome::SessionFatal(NodeSessionFatal::Io(error)) = &outcome {
+        tracing::debug!(event = "worker.build.node_error", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), error_kind = ?error.kind());
+    }
+    let outcome_name = match &outcome {
+        NodeOutcome::Succeeded { .. } => "succeeded",
+        NodeOutcome::Failed(_) => "build-failed",
+        NodeOutcome::SessionFatal(NodeSessionFatal::Reject { .. }) => "rejected",
+        NodeOutcome::SessionFatal(NodeSessionFatal::Io(_)) => "io-failed",
+        NodeOutcome::SessionFatal(NodeSessionFatal::Detached) => "detached",
+    };
+    tracing::debug!(event = "worker.build.node_outcome", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), outcome = outcome_name, publication_wait = policy.wait);
     if !policy.wait || !matches!(outcome, NodeOutcome::Succeeded { .. }) {
+        tracing::debug!(event = "worker.build.publication_decision", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), reason = if policy.wait { "node-not-successful" } else { "wait-disabled" });
         return outcome;
     }
     let result = crate::service::hook_delivery::wait_for_publication(
@@ -149,6 +170,7 @@ pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
             NodeOutcome::SessionFatal(NodeSessionFatal::Detached)
         }
         Err(error) => {
+            tracing::debug!(event = "worker.build.publication_decision", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), reason = "wait-failed", policy = ?policy.on_failure, error_kind = ?error.kind());
             crate::service::metrics::publication_wait_failed(policy.on_failure);
             match policy.on_failure {
                 crate::service::hook_delivery::PublicationFailure::Warn => {
@@ -214,6 +236,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         build.state == crate::persistence::SharedBuildState::Succeeded
             && build.request_digest != admitted.shared_build_digest()
     }) {
+        tracing::debug!(event = "worker.build.input_normalization", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), phase = "cache-lookup", reason = "persisted-digest-differs", digest = ?admitted.shared_build_digest(), input_count = admitted.input_sources().len());
         let mut roots = store_export.temporary_roots()?;
         for path in admitted.input_sources() {
             roots.retain(path)?;
@@ -225,6 +248,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 .map(|path| path.store_path.as_bytes().to_vec())
                 .collect(),
         );
+        tracing::debug!(event = "worker.build.input_normalization", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), phase = "cache-lookup", reason = "closure-resolved", digest = ?admitted.shared_build_digest(), input_count = admitted.input_sources().len());
         cached_input_closure = Some(closure);
         cached_input_roots = Some(roots);
     }
@@ -277,6 +301,13 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     };
     database.wait_for_ownership()?;
     let request_id = build_request_id();
+    tracing::Span::current().record("request_id", request_id.as_str());
+    tracing::debug!(
+        event = "worker.build.request_linked",
+        session_id,
+        request_id,
+        derivation_path
+    );
     if let Err(error) = crate::persistence::create_build_request(
         database,
         &request_id,
@@ -461,12 +492,14 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             ));
         }
     };
+    tracing::debug!(event = "worker.build.input_normalization", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), phase = "admission", reason = "closure-resolved", root_count = admitted.input_sources().len(), closure_count = closure.len(), speculative = speculative.is_some());
     admitted.set_input_closure(
         closure
             .iter()
             .map(|path| path.store_path.as_bytes().to_vec())
             .collect(),
     );
+    tracing::debug!(event = "worker.build.normalized_identity", session_id, request_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), digest = ?admitted.shared_build_digest(), input_count = admitted.input_sources().len());
     let input_leases = closure
         .iter()
         .filter(|path| !local_paths.contains(path.store_path.as_bytes()))
@@ -639,7 +672,12 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid output path"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    tracing::debug!(event = "server.build.paths", derivation_path, outputs = ?expected_outputs);
+    tracing::debug!(
+        event = "server.build.paths",
+        derivation_path,
+        request_id,
+        output_count = expected_outputs.len()
+    );
     let required_features = admitted
         .required_system_features()
         .iter()
@@ -969,6 +1007,14 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                         )
                                         .map_err(io::Error::other)?;
                                     }
+                                    tracing::debug!(
+                                        event = "shared_build.dispatch.decision",
+                                        derivation_path,
+                                        request_id,
+                                        backend_name = selected_target.name(),
+                                        reason = "permit-assigned",
+                                        speculative = speculative.is_some()
+                                    );
                                     tracing::info!(
                                         event = "shared_build.backend.assigned",
                                         backend_name = selected_target.name(),
@@ -983,7 +1029,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                     permit,
                                     &mut |chunk| {
                                         if selected_target.kind() != crate::backend::BackendKind::Nomad {
-                                            tracing::debug!(event = "server.build.output", output = %String::from_utf8_lossy(chunk));
+                                            tracing::debug!(event = "server.build.output", derivation_path, request_id, chunk_bytes = chunk.len());
                                         }
                                         (node_io.log)(NodeLog::Chunk(chunk))
                                     },
@@ -1202,6 +1248,14 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             if let Ok(Some(attempt)) =
                 crate::persistence::read_shared_build_attempt(database, derivation_path)
             {
+                tracing::debug!(
+                    event = "shared_build.follower.linked",
+                    derivation_path,
+                    request_id,
+                    session_id,
+                    attempt_id = attempt.attempt_id,
+                    reason = "shared-execution-in-progress"
+                );
                 attempt.trace_context.add_link(&tracing::Span::current());
             }
             let live_log_queue_bytes = build_executor
@@ -1321,6 +1375,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     } else {
         None
     };
+    tracing::debug!(event = "worker.build.finalization", derivation_path, request_id, session_id, attempt_id = ?finalizing_attempt, reason = if finalizing_attempt.is_some() { "owned-execution" } else { "shared-result" });
     let finalization_lock = finalizing_attempt
         .map(|_| crate::shared_build::completion::finalization_lock(derivation_path));
     let mut finalization_guard = None;

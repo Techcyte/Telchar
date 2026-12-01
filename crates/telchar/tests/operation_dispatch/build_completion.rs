@@ -57,6 +57,10 @@ fn attachment_completion(wait: bool) {
         [
             ("TELCHAR_TEST_BUILD_HELPER", helper.display().to_string()),
             ("TELCHAR_CONFIG", config.display().to_string()),
+            (
+                "RUST_LOG",
+                if wait { "info,telchar=debug" } else { "info" }.to_owned(),
+            ),
         ],
     );
     let child = &mut fixture.frontend;
@@ -317,8 +321,27 @@ fn attachment_completion(wait: bool) {
         "successful cleanup retained derivation or input leases"
     );
     let stderr = fixture.finish();
-    assert!(!stderr.contains(&session_id), "{stderr}");
-    assert!(!stderr.contains(request_id), "{stderr}");
+    if wait {
+        for event in [
+            "publication.wait.started",
+            "publication.wait.completed",
+            "publication.delivery.started",
+            "publication.delivery.completed",
+            "worker.build.request_linked",
+            "shared_build.follower.linked",
+            "worker.response.boundary",
+        ] {
+            assert!(stderr.contains(event), "{event}: {stderr}");
+        }
+        assert!(stderr.contains("reason=\"delivery-pending\""), "{stderr}");
+        assert!(stderr.contains("reason=\"acknowledged\""), "{stderr}");
+        assert!(stderr.contains(&session_id), "{stderr}");
+        assert!(stderr.contains(request_id), "{stderr}");
+    } else {
+        assert!(!stderr.contains("publication.wait.started"), "{stderr}");
+        assert!(!stderr.contains(&session_id), "{stderr}");
+        assert!(!stderr.contains(request_id), "{stderr}");
+    }
     fs::remove_dir_all(root).expect("fixture cleans");
 }
 
@@ -363,6 +386,7 @@ fn publication_failure_warns_or_fails_and_timeout_is_bounded() {
                 ("TELCHAR_TEST_BUILD_HELPER", helper.display().to_string()),
                 ("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint()),
                 ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc".to_owned()),
+                ("RUST_LOG", "info,telchar=debug".to_owned()),
             ],
         );
         let mut input = fixture.frontend.stdin.take().unwrap();
@@ -418,6 +442,24 @@ fn publication_failure_warns_or_fails_and_timeout_is_bounded() {
             collector.assert_counter("telchar.post_build_hook.wait_failures", policy, 1);
         }
         let diagnostics = fixture.finish();
+        if wait {
+            assert!(
+                diagnostics.contains("publication.wait.completed"),
+                "{diagnostics}"
+            );
+            assert!(
+                diagnostics.contains("reason=\"wait-failed\""),
+                "{diagnostics}"
+            );
+            assert!(
+                diagnostics.contains(if timeout {
+                    "TimedOut"
+                } else {
+                    "reason=\"delivery-failed\""
+                }),
+                "{diagnostics}"
+            );
+        }
         if wait && !timeout {
             assert!(
                 diagnostics.contains("post_build_hooks.attempt_failed"),

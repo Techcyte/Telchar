@@ -205,6 +205,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     remaining_bytes: u64,
     limits: StoredBuildLimits,
     peak_depth: usize,
+    dependency_decisions: [usize; 2],
     derivations: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
@@ -220,6 +221,12 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         })?;
             tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
         }
+        tracing::debug!(
+            event = "gateway.stored_graph.dependencies",
+            selected_outputs_pending_count = self.dependency_decisions[0],
+            selected_outputs_present_count = self.dependency_decisions[1],
+            reason = "selected-output-validity-or-provisional-status"
+        );
         Ok(std::mem::take(&mut self.builds))
     }
 
@@ -372,6 +379,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     Err(error) => return Err(error),
                 }
             }
+            self.dependency_decisions[usize::from(!missing)] += 1;
             if missing {
                 self.visit(input_path)?;
             }
@@ -508,6 +516,7 @@ impl BuildRequest {
             visiting: BTreeSet::new(),
             completed: BTreeSet::new(),
             builds: Vec::new(),
+            dependency_decisions: [0; 2],
             provisional_output: &mut |_| Ok(false),
         }
         .load(derivation_paths)
@@ -532,6 +541,7 @@ impl BuildRequest {
             visiting: BTreeSet::new(),
             completed: BTreeSet::new(),
             builds: Vec::new(),
+            dependency_decisions: [0; 2],
             provisional_output,
         };
         let builds = loader.load(derivation_paths)?;
@@ -627,6 +637,7 @@ impl BuildRequest {
         request
             .validate_for_execution()
             .map_err(|_| stored_load_error(StoredLoadFailurePhase::FinalValidation))?;
+        tracing::debug!(event = "worker.build.admission", source = "stored-resolved", derivation_path = %derivation_path.display(), input_count = request.input_sources.len(), dependency_count = stored.input_derivations.len(), output_count = request.expected_outputs.len());
         Ok((request, stored.input_derivations))
     }
 
@@ -802,6 +813,7 @@ impl BuildRequest {
             environment: environment.to_vec(),
         };
         admitted.validate_for_execution()?;
+        tracing::debug!(event = "worker.build.admission", source = "worker", derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), input_count = admitted.input_sources.len(), output_count = admitted.expected_outputs.len(), required_feature_count = admitted.required_system_features.len());
         Ok(admitted)
     }
 

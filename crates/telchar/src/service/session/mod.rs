@@ -68,6 +68,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
         direct_store_max_concurrent_nodes,
         node_resources,
     } = context;
+    let _session = tracing::debug_span!("worker.session", session_id).entered();
     let mut output = output::SessionOutput::new(output);
     let store_directory = crate::service::disk_reserve::gateway_store_directory()?;
     let mut inbound_budget = crate::service::transfer_limits::TransferBudget::new(
@@ -167,31 +168,42 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         build_audit.completed(audit_status, admitted.expected_outputs().iter()
                             .map(|(_, path)| String::from_utf8_lossy(path).into_owned()).collect());
                     }
+                    tracing::debug!(event = "worker.response.boundary", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), channel = "build-result", phase = "start", outcome = "succeeded", cached, detached = requester_detached.load(Ordering::Relaxed));
                     if !requester_detached.load(Ordering::Relaxed) {
-                        crate::service::activity::run("respond", || $write_success(&mut output, negotiated.version, cached, &admitted))?;
+                        let response = crate::service::activity::run("respond", || $write_success(&mut output, negotiated.version, cached, &admitted));
+                        tracing::debug!(event = "worker.response.boundary", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), channel = "build-result", phase = "complete", success = response.is_ok(), error_kind = ?response.as_ref().err().map(io::Error::kind));
+                        response?;
                     }
                     if !$collect { crate::service::metrics::build_request_finished(request_started.elapsed(), "succeeded", None); }
                     Ok(())
                 }
                 node::NodeOutcome::Failed(failure) => {
+                    tracing::debug!(event = "worker.response.boundary", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), channel = "build-result", phase = "start", outcome = "build-failed", status = failure.status, detached = requester_detached.load(Ordering::Relaxed));
                     if let Some(build_audit) = build_audit.as_ref() { build_audit.completed("failed", Vec::new()); }
                     if !$collect && !requester_detached.load(Ordering::Relaxed) {
-                        if $structured_failure {
+                        let response = if $structured_failure {
                             nix_worker_protocol::write_build_failure_response(
                                 &mut output, negotiated.version, $failure_target, failure.status, &failure.message,
-                            )?;
+                            )
                         } else {
-                            nix_worker_protocol::write_worker_error(&mut output, &failure.message)?;
-                            output.flush()?;
-                        }
+                            nix_worker_protocol::write_worker_error(&mut output, &failure.message).and_then(|()| output.flush())
+                        };
+                        tracing::debug!(event = "worker.response.boundary", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), channel = "build-result", phase = "complete", success = response.is_ok(), error_kind = ?response.as_ref().err().map(io::Error::kind));
+                        response?;
                     }
                     if !$collect { crate::service::metrics::build_request_finished(request_started.elapsed(), "failed", Some("nix-build")); }
                     Err(failure)
                 }
                 node::NodeOutcome::SessionFatal(error) => match error {
                     node::NodeSessionFatal::Reject { rejection, message } => return reject(&mut output, rejection, &message),
-                    node::NodeSessionFatal::Io(error) => return Err(error),
-                    node::NodeSessionFatal::Detached => return Ok(()),
+                    node::NodeSessionFatal::Io(error) => {
+                        tracing::debug!(event = "worker.response.boundary", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), channel = "gateway-error", outcome = "io-failed", error_kind = ?error.kind());
+                        return Err(error);
+                    },
+                    node::NodeSessionFatal::Detached => {
+                        tracing::debug!(event = "worker.response.boundary", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), channel = "build-result", outcome = "detached");
+                        return Ok(());
+                    },
                 },
             }
         }};
@@ -203,6 +215,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
         tracing::trace!(event = "worker.operation.received", operation = ?operation.as_ref().ok(), elapsed_us = receiving.map(|start| start.elapsed().as_micros() as u64), success = operation.is_ok());
         let _operation =
             tracing::info_span!("worker.operation", operation = ?operation.as_ref().ok()).entered();
+        tracing::debug!(event = "worker.operation.boundary", phase = "received", operation = ?operation.as_ref().ok(), error_kind = ?operation.as_ref().err().map(io::Error::kind));
         match operation {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 tracing::info!(
@@ -697,18 +710,29 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     return Ok(());
                 }
                 if !multiple && let Some(failure) = result.first_failure {
-                    if with_results {
+                    tracing::debug!(
+                        event = "worker.response.boundary",
+                        session_id,
+                        request_id = direct_store_request_id,
+                        channel = "direct-build-result",
+                        phase = "start",
+                        outcome = "build-failed",
+                        status = failure.status
+                    );
+                    let response = if with_results {
                         nix_worker_protocol::write_build_failure_response(
                             &mut output,
                             negotiated.version,
                             Some(&request.targets()[0]),
                             failure.status,
                             &failure.message,
-                        )?;
+                        )
                     } else {
-                        nix_worker_protocol::write_worker_error(&mut output, &failure.message)?;
-                        output.flush()?;
-                    }
+                        nix_worker_protocol::write_worker_error(&mut output, &failure.message)
+                            .and_then(|()| output.flush())
+                    };
+                    tracing::debug!(event = "worker.response.boundary", session_id, request_id = direct_store_request_id, channel = "direct-build-result", phase = "complete", success = response.is_ok(), error_kind = ?response.as_ref().err().map(io::Error::kind));
+                    response?;
                 } else {
                     write_direct_store_response(
                         &mut output,
@@ -913,6 +937,12 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 );
             }
             Ok(WorkerOperation::NarFromPath) => {
+                tracing::debug!(
+                    event = "worker.transfer.boundary",
+                    session_id,
+                    channel = "download",
+                    phase = "start"
+                );
                 let request = match reader.complete_store_path_request() {
                     Ok(request) => request,
                     Err(_) => {
@@ -962,6 +992,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         ) {
                             Ok(verified) => verified,
                             Err(error) => {
+                                tracing::debug!(event = "worker.transfer.boundary", session_id, channel = "download", phase = "complete", success = false, error_kind = ?error.kind());
                                 tracing::error!(
                                     event = "worker.nar_from_path.failed",
                                     reason = execution_error_reason(&error),
@@ -978,7 +1009,9 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     )
                 };
                 let flushing = std::time::Instant::now();
-                output.flush()?;
+                let flushed = output.flush();
+                tracing::debug!(event = "worker.transfer.boundary", session_id, channel = "download", phase = "complete", success = flushed.is_ok(), error_kind = ?flushed.as_ref().err().map(io::Error::kind), nar_bytes = verified.nar_size);
+                flushed?;
                 tracing::debug!(
                     event = "worker.nar_from_path.transport.completed",
                     path = %path.display(),
@@ -1402,6 +1435,7 @@ fn run_cached_output_phase<T>(
         outcome = tracing::field::Empty
     );
     let _entered = span.enter();
+    tracing::debug!(event = "cached_output.phase.started", phase);
     let result = operation();
     let elapsed = started.elapsed();
     let outcome = if result.is_ok() { "success" } else { "failure" };
@@ -1448,9 +1482,16 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
             .map_err(|_| io::Error::other("cached build lookup failed"))
     })?
     else {
+        tracing::debug!(
+            event = "worker.build.cache_decision",
+            derivation_path,
+            decision = "miss",
+            reason = "no-record"
+        );
         return Ok(false);
     };
     if build.state != crate::persistence::SharedBuildState::Succeeded {
+        tracing::debug!(event = "worker.build.cache_decision", derivation_path, decision = "miss", reason = "not-succeeded", state = ?build.state);
         return Ok(false);
     }
     let incoming_digest = request.shared_build_digest();
@@ -1479,6 +1520,12 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         };
+        tracing::debug!(
+            event = "worker.build.cache_decision",
+            derivation_path,
+            decision = "reject",
+            reason = "identity-mismatch"
+        );
         tracing::warn!(
             event = "worker.build.cache_identity_mismatch",
             derivation_path,
@@ -1497,6 +1544,12 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
     }
     let result = durable_shared_build_result(&build)?;
     if result.outputs() != request.expected_outputs() {
+        tracing::debug!(
+            event = "worker.build.cache_decision",
+            derivation_path,
+            decision = "reject",
+            reason = "output-identity-mismatch"
+        );
         return Err(io::Error::other("cached build output identity mismatch"));
     }
     let output_leases = result
@@ -1525,6 +1578,14 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
             .iter()
             .any(|path| !valid_paths.contains(path))
     {
+        tracing::debug!(
+            event = "worker.build.cache_decision",
+            derivation_path,
+            decision = "miss",
+            reason = "outputs-not-valid",
+            expected_count = expected_paths.len(),
+            valid_count = valid_paths.len()
+        );
         return Ok(false);
     }
     // Roots protect the output closure while it is validated and retained for retrieval.
@@ -1557,9 +1618,17 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
         Ok::<(), io::Error>(())
     })();
     if let Err(error) = persisted {
+        tracing::debug!(event = "worker.build.cache_decision", derivation_path, decision = "reject", reason = "validation-or-retention-failed", error_kind = ?error.kind());
         store_retention.rollback(&retained)?;
         return Err(error);
     }
+    tracing::debug!(
+        event = "worker.build.cache_decision",
+        derivation_path,
+        decision = "hit",
+        reason = "identity-and-outputs-validated",
+        output_count = expected_paths.len()
+    );
     Ok(true)
 }
 
@@ -1599,61 +1668,73 @@ fn write_direct_store_response(
     outcomes: &std::collections::BTreeMap<Vec<u8>, (u64, String)>,
     realizations: &std::collections::BTreeMap<Vec<u8>, Vec<nix_worker_protocol::BuildOutput>>,
 ) -> io::Result<()> {
-    if with_results {
-        let selected = targets
-            .iter()
-            .map(|target| {
-                let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
-                match realizations.get(path) {
-                    Some(outputs) => select_direct_store_outputs(target, outputs),
-                    None => Ok(Vec::new()),
-                }
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let results = targets
-            .iter()
-            .zip(&selected)
-            .filter_map(|(target, outputs)| {
-                let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
-                outcomes
-                    .get(path)
-                    .map(|(status, message)| nix_worker_protocol::BuildPathResult {
-                        target,
-                        status: *status,
-                        message,
-                        outputs,
+    tracing::debug!(
+        event = "worker.response.boundary",
+        channel = "direct-build-result",
+        phase = "start",
+        target_count = targets.len(),
+        outcome_count = outcomes.len(),
+        with_results
+    );
+    let response = (|| {
+        if with_results {
+            let selected = targets
+                .iter()
+                .map(|target| {
+                    let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                    match realizations.get(path) {
+                        Some(outputs) => select_direct_store_outputs(target, outputs),
+                        None => Ok(Vec::new()),
+                    }
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let results = targets
+                .iter()
+                .zip(&selected)
+                .filter_map(|(target, outputs)| {
+                    let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                    outcomes.get(path).map(|(status, message)| {
+                        nix_worker_protocol::BuildPathResult {
+                            target,
+                            status: *status,
+                            message,
+                            outputs,
+                        }
                     })
-            });
-        nix_worker_protocol::write_build_paths_with_results_response(output, version, results)
-    } else {
-        let failed_paths = targets
-            .iter()
-            .filter_map(|target| {
-                let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
-                match outcomes.get(path) {
-                    Some((status, _)) if *status < 3 => None,
-                    _ => Some(String::from_utf8_lossy(path).into_owned()),
-                }
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        if failed_paths.is_empty() {
-            output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
-            output.write_all(&1_u64.to_le_bytes())?;
+                });
+            nix_worker_protocol::write_build_paths_with_results_response(output, version, results)
         } else {
-            nix_worker_protocol::write_worker_error(
-                output,
-                &format!(
-                    "build of \u{1b}[35;1m{}\u{1b}[0m failed",
-                    failed_paths
-                        .iter()
-                        .map(|path| format!("'{path}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            )?;
+            let failed_paths = targets
+                .iter()
+                .filter_map(|target| {
+                    let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
+                    match outcomes.get(path) {
+                        Some((status, _)) if *status < 3 => None,
+                        _ => Some(String::from_utf8_lossy(path).into_owned()),
+                    }
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if failed_paths.is_empty() {
+                output.write_all(&nix_worker_protocol::STDERR_LAST.to_le_bytes())?;
+                output.write_all(&1_u64.to_le_bytes())?;
+            } else {
+                nix_worker_protocol::write_worker_error(
+                    output,
+                    &format!(
+                        "build of \u{1b}[35;1m{}\u{1b}[0m failed",
+                        failed_paths
+                            .iter()
+                            .map(|path| format!("'{path}'"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )?;
+            }
+            output.flush()
         }
-        output.flush()
-    }
+    })();
+    tracing::debug!(event = "worker.response.boundary", channel = "direct-build-result", phase = "complete", success = response.is_ok(), error_kind = ?response.as_ref().err().map(io::Error::kind));
+    response
 }
 
 fn dependency_failure_message(build: &BuildRequest) -> String {
@@ -1903,6 +1984,7 @@ fn validate_build_outputs(
     request: &crate::build::BuildRequest,
     store_export: &mut dyn crate::store::export::StoreExportBackend,
 ) -> io::Result<Vec<String>> {
+    tracing::debug!(event = "worker.build.output_validation", derivation_path = %String::from_utf8_lossy(request.derivation_path()), phase = "start", expected_count = request.expected_outputs().len(), actual_count = result.outputs().len());
     let paths = result
         .outputs()
         .iter()
@@ -1925,6 +2007,7 @@ fn validate_build_outputs(
             store_export,
         )?;
     }
+    tracing::debug!(event = "worker.build.output_validation", derivation_path = %String::from_utf8_lossy(request.derivation_path()), phase = "complete", output_count = paths.len());
     Ok(paths)
 }
 
@@ -2038,14 +2121,23 @@ fn execution_timeout_phase(error: &io::Error) -> Option<&'static str> {
 }
 
 fn reject(output: &mut impl Write, rejection: &str, message: &str) -> io::Result<()> {
+    tracing::debug!(
+        event = "worker.response.boundary",
+        channel = "gateway-error",
+        phase = "start",
+        outcome = "rejected",
+        rejection
+    );
     tracing::error!(
         event = "worker.operation.rejected",
         rejection,
         reason = message,
         "worker operation rejected"
     );
-    nix_worker_protocol::write_worker_error(output, message)?;
-    output.flush()
+    let response =
+        nix_worker_protocol::write_worker_error(output, message).and_then(|()| output.flush());
+    tracing::debug!(event = "worker.response.boundary", channel = "gateway-error", phase = "complete", success = response.is_ok(), error_kind = ?response.as_ref().err().map(io::Error::kind));
+    response
 }
 
 #[cfg(test)]

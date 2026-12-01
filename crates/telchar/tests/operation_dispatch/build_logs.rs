@@ -195,11 +195,11 @@ fn check_build_logs(level: &str, export_available: bool) {
         level != "info",
         "{stderr}"
     );
-    assert_eq!(
-        stderr.contains("build-log-line"),
-        level != "info",
-        "{stderr}"
+    assert!(
+        !stderr.contains("build-log-line"),
+        "build text leaked into diagnostics: {stderr}"
     );
+    assert_eq!(stderr.contains("chunk_bytes="), level != "info", "{stderr}");
     if export_available {
         for phase in [
             "decode-build",

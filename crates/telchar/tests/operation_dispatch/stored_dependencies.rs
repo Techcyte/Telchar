@@ -992,7 +992,7 @@ fn worker_and_stored_requests_share_transitive_input_identity() {
         let worker: telchar::build::BuildRequest = serde_json::from_value(worker).unwrap();
         let mut fixture = FrontendFixture::spawn_multi_with_store(
             "unix:///nix/var/nix/daemon-socket/socket",
-            [] as [(&str, String); 0],
+            [("RUST_LOG", "info,telchar=debug".to_owned())],
         );
         let mut input = fixture.frontend.stdin.take().unwrap();
         let mut output = fixture.frontend.stdout.take().unwrap();
@@ -1014,6 +1014,16 @@ fn worker_and_stored_requests_share_transitive_input_identity() {
         drop(input);
         drop(output);
         assert!(fixture.frontend.wait().unwrap().success());
+        let diagnostic = fs::read_to_string(fixture.root.join("daemon.stderr")).unwrap();
+        for marker in [
+            "worker.build.cache_decision",
+            "decision=\"hit\"",
+            "decision=\"miss\"",
+            "worker.response.boundary",
+            "worker.build.node_outcome",
+        ] {
+            assert!(diagnostic.contains(marker), "{marker}: {diagnostic}");
+        }
         let mut restart = Command::new(env!("CARGO_BIN_EXE_telchar"));
         restart
             .args([
@@ -1160,7 +1170,15 @@ fn conflicting_cached_request(private_fields: bool) {
     .unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
-        [] as [(&str, String); 0],
+        [(
+            "RUST_LOG",
+            if private_fields {
+                "info,telchar=debug"
+            } else {
+                "info"
+            }
+            .to_owned(),
+        )],
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
@@ -1213,6 +1231,28 @@ fn conflicting_cached_request(private_fields: bool) {
     let status = fixture.frontend.wait().unwrap();
     let diagnostic = fixture.finish();
     assert!(status.success(), "{status}: {diagnostic}");
+    for event in [
+        "worker.build.cache_decision",
+        "worker.build.node_outcome",
+        "worker.response.boundary",
+        "worker.build.input_normalization",
+    ] {
+        assert_eq!(
+            diagnostic.contains(event),
+            private_fields,
+            "{event}: {diagnostic}"
+        );
+    }
+    if private_fields {
+        for reason in [
+            "reason=\"no-record\"",
+            "reason=\"identity-mismatch\"",
+            "outcome=\"succeeded\"",
+            "outcome=\"rejected\"",
+        ] {
+            assert!(diagnostic.contains(reason), "{reason}: {diagnostic}");
+        }
+    }
     let mismatch = diagnostic
         .lines()
         .find(|line| line.contains("event=\"worker.build.cache_identity_mismatch\""))
@@ -1360,7 +1400,10 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
     fs::write(&config, "route_trivial_local = false\ndirect_store_max_concurrent_nodes = 1\n[scheduling.default]\nmaximum_queued_builds = 16\nmaximum_active_builds = 1\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
-        [("TELCHAR_CONFIG", config.display().to_string())],
+        [
+            ("TELCHAR_CONFIG", config.display().to_string()),
+            ("RUST_LOG", "info,telchar=debug".to_owned()),
+        ],
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
@@ -1459,6 +1502,14 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
         assert_eq!(read_string(&mut output), "out");
         let path = read_string(&mut output);
         assert_eq!(fs::read(&path).unwrap(), b"dependency-root");
+        write_integer(&mut input, 38);
+        write_string(&mut input, path.as_bytes());
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        let expected_nar = regular_nar(b"dependency-root");
+        let mut actual_nar = vec![0; expected_nar.len()];
+        output.read_exact(&mut actual_nar).unwrap();
+        assert_eq!(actual_nar, expected_nar);
         write_integer(&mut input, 10);
         write_string(&mut input, path.as_bytes());
         input.flush().unwrap();
@@ -1509,4 +1560,30 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
     drop(output);
     let stderr = fixture.finish();
     assert!(!stderr.contains("gateway.stored_build.failed"), "{stderr}");
+    if !fail {
+        assert!(stderr.contains("worker.transfer.boundary"), "{stderr}");
+        assert!(stderr.contains("channel=\"download\""), "{stderr}");
+        assert!(
+            stderr.contains("channel=\"direct-build-result\""),
+            "{stderr}"
+        );
+    }
+    for event in [
+        "worker.graph.started",
+        "worker.graph.readiness",
+        "worker.graph.node_ready",
+        "worker.graph.node_completed",
+        "worker.graph.completed",
+        "worker.response.boundary",
+    ] {
+        assert!(stderr.contains(event), "{event}: {stderr}");
+    }
+    assert!(
+        stderr.contains(if fail {
+            "outcome=\"build-failed\""
+        } else {
+            "outcome=\"succeeded\""
+        }),
+        "{stderr}"
+    );
 }

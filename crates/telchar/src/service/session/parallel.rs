@@ -110,6 +110,15 @@ pub(super) fn execute_graph(
     cancellation_input: &mut std::os::unix::net::UnixStream,
     mut result: GraphResult,
 ) -> Result<GraphResult, NodeSessionFatal> {
+    tracing::debug!(
+        event = "worker.graph.started",
+        request_id = context.request_id,
+        session_id = context.session_id,
+        node_count = builds.len(),
+        target_count = context.targets.len(),
+        capacity = context.maximum_nodes,
+        speculative = context.speculative_dependents
+    );
     let mut graph = BuildGraph::new(builds, valid);
     let registrations = graph
         .priorities()
@@ -131,6 +140,8 @@ pub(super) fn execute_graph(
     let (sender, receiver) = mpsc::sync_channel::<Completion>(context.maximum_nodes);
     let mut stopped = false;
     let mut fatal = None;
+    let mut last_speculation = None;
+    graph.debug_readiness(context.request_id, context.maximum_nodes, stopped);
     std::thread::scope(|scope| {
         loop {
             for build in graph.dependency_failures(&mut failed_outputs) {
@@ -154,12 +165,14 @@ pub(super) fn execute_graph(
                 ready.push(build);
             }
             let mut speculative_inputs = BTreeMap::new();
+            let mut speculation_reasons = BTreeMap::<&'static str, usize>::new();
             if context.speculative_dependents && !stopped && graph.running() < context.maximum_nodes
             {
                 for (candidate, dependencies) in graph.speculative_candidates() {
                     if graph.running() >= context.maximum_nodes {
                         break;
                     }
+                    let mut deferred_reason = "ready";
                     let prepared = (|| -> io::Result<Option<super::node::SpeculativeInputs>> {
                         let mut backend = None;
                         let mut required_node = None;
@@ -172,6 +185,7 @@ pub(super) fn execute_graph(
                             )
                             .map_err(io::Error::other)?
                             else {
+                                deferred_reason = "missing-prerequisite-record";
                                 return Ok(None);
                             };
                             if build.state == crate::persistence::SharedBuildState::Succeeded {
@@ -186,12 +200,14 @@ pub(super) fn execute_graph(
                                 crate::backend::BackendKind::StaticSsh
                                     | crate::backend::BackendKind::Nomad
                             ) {
+                                deferred_reason = "prerequisite-not-collecting-on-remote";
                                 return Ok(None);
                             }
                             if backend
                                 .as_ref()
                                 .is_some_and(|name| *name != build.backend_name)
                             {
+                                deferred_reason = "different-backends";
                                 return Ok(None);
                             }
                             backend = Some(build.backend_name);
@@ -201,6 +217,7 @@ pub(super) fn execute_graph(
                             )
                             .map_err(io::Error::other)?
                             else {
+                                deferred_reason = "missing-prerequisite-attempt";
                                 return Ok(None);
                             };
                             if build.backend_kind == crate::backend::BackendKind::Nomad {
@@ -210,17 +227,20 @@ pub(super) fn execute_graph(
                                         attempt.attempt_id,
                                     )?
                                 else {
+                                    deferred_reason = "producer-node-unknown";
                                     return Ok(None);
                                 };
                                 if required_node
                                     .as_ref()
                                     .is_some_and(|selected| selected != &node)
                                 {
+                                    deferred_reason = "different-producer-nodes";
                                     return Ok(None);
                                 }
                                 required_node = Some(node);
                             }
                             let Some(request) = build.build_request else {
+                                deferred_reason = "missing-prerequisite-specification";
                                 return Ok(None);
                             };
                             let Some(outputs) = context
@@ -228,6 +248,7 @@ pub(super) fn execute_graph(
                                 .shared_builds
                                 .worker_outputs(&request.shared_build_key(), attempt.attempt_id)
                             else {
+                                deferred_reason = "worker-output-metadata-unavailable";
                                 return Ok(None);
                             };
                             for path in outputs.iter() {
@@ -236,6 +257,7 @@ pub(super) fn execute_graph(
                             prerequisites.push(attempt.attempt_id);
                         }
                         let Some(backend) = backend else {
+                            deferred_reason = "no-remote-prerequisite";
                             return Ok(None);
                         };
                         let Some(permit) = (if required_node.is_some() {
@@ -249,6 +271,7 @@ pub(super) fn execute_graph(
                                 .backends
                                 .reserve_collecting_host(&backend, &candidate)?
                         }) else {
+                            deferred_reason = "placement-capacity-unavailable";
                             return Ok(None);
                         };
                         Ok(Some(super::node::SpeculativeInputs {
@@ -258,6 +281,9 @@ pub(super) fn execute_graph(
                             paths: paths.into_values().collect(),
                         }))
                     })();
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        *speculation_reasons.entry(deferred_reason).or_default() += 1;
+                    }
                     match prepared {
                         Ok(Some(inputs)) => {
                             let path = candidate.derivation_path().to_vec();
@@ -274,6 +300,14 @@ pub(super) fn execute_graph(
                         }
                     }
                 }
+            }
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && last_speculation.as_ref() != Some(&speculation_reasons)
+            {
+                if !speculation_reasons.is_empty() {
+                    tracing::debug!(event = "worker.graph.speculation", request_id = context.request_id, session_id = context.session_id, reasons = ?speculation_reasons);
+                }
+                last_speculation = Some(speculation_reasons);
             }
             let paths = ready
                 .iter()
@@ -458,6 +492,7 @@ pub(super) fn execute_graph(
                 fatal.get_or_insert(NodeSessionFatal::Io(error));
             }
             graph.complete(path.clone());
+            tracing::debug!(event = "worker.graph.node_completed", request_id = context.request_id, session_id = context.session_id, derivation_path = %String::from_utf8_lossy(&path), outcome = match &completion.outcome { NodeOutcome::Succeeded { .. } => "succeeded", NodeOutcome::Failed(_) => "build-failed", NodeOutcome::SessionFatal(_) => "gateway-error" });
             let audit = audits.remove(&path);
             let output_paths = completion
                 .build
@@ -531,6 +566,16 @@ pub(super) fn execute_graph(
                     }
                     if !context.keep_going && !result.answered_early {
                         if !detached.load(Ordering::Acquire) {
+                            tracing::debug!(
+                                event = "worker.response.boundary",
+                                request_id = context.request_id,
+                                session_id = context.session_id,
+                                channel = "direct-build-result",
+                                phase = "start",
+                                outcome = "build-failed",
+                                reason = "early-failure",
+                                status = failure.status
+                            );
                             let response = if context.targets.len() == 1 {
                                 if context.with_results {
                                     nix_worker_protocol::write_build_failure_response(
@@ -557,6 +602,7 @@ pub(super) fn execute_graph(
                                 )
                             }
                             .and_then(|_| output.close());
+                            tracing::debug!(event = "worker.response.boundary", request_id = context.request_id, session_id = context.session_id, channel = "direct-build-result", phase = "complete", reason = "early-failure", success = response.is_ok(), error_kind = ?response.as_ref().err().map(io::Error::kind));
                             if let Err(error) = response
                                 && !matches!(
                                     error.kind(),
@@ -605,10 +651,23 @@ pub(super) fn execute_graph(
                     }
                 }
             }
+            graph.debug_readiness(context.request_id, context.maximum_nodes, stopped);
         }
     });
     drop(registrations);
     result.detached = detached.load(Ordering::Acquire);
+    tracing::debug!(
+        event = "worker.graph.completed",
+        request_id = context.request_id,
+        session_id = context.session_id,
+        outcome_count = result.outcomes.len(),
+        detached = result.detached,
+        answered_early = result.answered_early,
+        gateway_error = fatal.is_some()
+    );
+    if let Some(NodeSessionFatal::Io(error)) = &fatal {
+        tracing::debug!(event = "worker.graph.error", request_id = context.request_id, session_id = context.session_id, error_kind = ?error.kind());
+    }
     match fatal {
         Some(error) if !result.answered_early => Err(error),
         Some(_) | None => Ok(result),

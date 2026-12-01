@@ -385,8 +385,9 @@ example `["/nix/store/…-out"]`. The script must parse JSON and pass paths as
 separate arguments to its tools, not interpolate them into shell code. This
 uses the same bounded command runner as the post-build hook: positive timeout
 and input limit, at most 64 arguments of at most 4096 bytes each, and at most
-4096 diagnostic bytes per stream retained at DEBUG (`post_build_hook.output`,
-`hook = "output_hook"`). Never print credentials or key material. Commands run
+4096 diagnostic bytes per stream captured internally. DEBUG reports only captured
+byte counts and truncation (`post_build_hook.output`, `hook = "output_hook"`),
+not command output. Never print credentials or key material. Commands run
 in a dedicated process group, which is killed on exit/error/timeout so ordinary
 child processes cannot outlive the command. Scripts must not daemonize or escape
 that group. Commands run with daemon permissions; signing credentials and
@@ -442,7 +443,7 @@ wait_timeout_seconds = 300
 on_failure = "warn"
 ```
 
-Telchar directly invokes the absolute executable, without a shell, and writes a JSON array of validated output paths to stdin. Arguments, input, and runtime are bounded. Completion/timeout logs up to 4096 bytes per output stream at DEBUG as `post_build_hook.output`, with `stream`/`truncated` fields. Enable `telchar::service::post_build_hook=debug` to inspect it. Output may be sensitive: never print credentials. With default `wait = false`, asynchronous best-effort delivery cannot change a successful `BuildResult`. Operators, not clients, configure credentials and cache trust.
+Telchar directly invokes the absolute executable, without a shell, and writes a JSON array of validated output paths to stdin. Arguments, input, and runtime are bounded. Completion/timeout reports captured byte counts (at most 4096 per stream) and `stream`/`truncated` fields at DEBUG as `post_build_hook.output`; captured output contents are withheld. Never print credentials. With default `wait = false`, asynchronous best-effort delivery cannot change a successful `BuildResult`. Operators, not clients, configure credentials and cache trust.
 
 With `wait = true`, each successful node waits for its existing outbox acknowledgement before responding, including coalesced followers and requests reusing gateway outputs. The hook is not invoked separately for a follower. `wait_timeout_seconds` (1–86400, default 300) bounds this wait. A failed delivery attempt, abandoned delivery, unavailable status, or timeout applies `on_failure`: `warn` (default) sends a `STDERR_NEXT` warning and success; `fail` returns a failed build result. Both increment `telchar.post_build_hook.wait_failures`. Validated gateway outputs and durable execution success remain intact, and pending delivery retries continue. Cached outputs without a delivery obligation require no wait. These settings require daemon restart.
 
@@ -581,11 +582,54 @@ stopping before completion/failure. These show liveness, not measured progress.
 Nomad `execute` includes placement, execution, and callback output collection;
 it does not imply the builder has started.
 
-`RUST_LOG=info,telchar=debug` adds `server.build.paths` and `server.build.output`.
-Output is copied at Nomad callback receipt or the local/SSH execution callback,
-not per client. DEBUG may contain secrets printed by builds. Client forwarding is
-independent. Instrumentation adds no NAR payloads, capability tokens, argv, or
-environment dumps.
+### Connected DEBUG diagnostics
+
+Enable `RUST_LOG=info,telchar=debug` on the gateway process for a connected lifecycle
+view. Keep the global level at INFO: dependency HTTP/database DEBUG is not needed.
+For a narrower capture, use
+`RUST_LOG=info,telchar::service::session=debug,telchar::shared_build=debug,telchar::backend=debug,telchar::service::hook_delivery=debug,telchar::store=debug`.
+Filtering uses existing process startup configuration; this is not a live reload
+or a new Telchar option. Configure worker/frontend processes separately when their
+side of a transport is relevant.
+
+| Boundary | Events and interpretation |
+| --- | --- |
+| --- | --- |
+| Admission / input identity | `worker.build.admission`, `worker.build.input_normalization`: worker vs resolved stored representation, root/closure counts, cache normalization reason; `gateway.stored_graph.dependencies` summarizes selected-output reuse vs pending edges without dumping edges; no environment names/values or arguments |
+| Cached results | `worker.build.cache_decision`: miss (`no-record`, `not-succeeded`, `outputs-not-valid`), rejection, or hit only after exact identity, output validation and retention; existing WARN mismatch retains safe schema differences/digests |
+| Graph readiness | `worker.graph.started/readiness/node_ready/node_completed/completed`: aggregate pending/ready/blocked/running counts, session capacity, dependency completion and terminal outcomes; `worker.graph.speculation` gives bounded reason-count summaries only when they change, not per-edge dumps; existing stall WARNs remain |
+| Queue / placement | `shared_build.scheduler.wait.started/wait.state/admitted`, `shared_build.scheduler.decision`, `backend.permit.wait.*`, `backend.routing.candidates/selected/unavailable`: state transitions, change-only aggregate subject quota/cohort blockers, compatible/unready candidate counts, capacity acquisition/timeout |
+| Dispatch / shared execution | `worker.build.request_linked`, `shared_build.dispatch.decision`, `shared_build.follower.linked`, `backend.execution.*`, `worker.build.finalization`: session/request/derivation links, selected backend, attempt link and finalization ownership |
+| Recovery / ownership | `shared_build.recovery.examine/decision/completed`, `database.ownership.admission`: output-first validation, exact attempt/backend checks, adoption/monitoring decisions, connection-uncertainty wait/resume or fencing rejection; existing ownership WARN/ERROR remain |
+| Upload / validation / retention | `store.import.*`, `store.promotion.*`, `store.operation.*`, `store.retention.*`, `worker.build.output_validation`: upload vs stage/hash/reference/import/register checks, safe failure kind, retention/rollback/release; existing daemon operation events provide I/O timing |
+| Output hook / publication | `output_hook.*`, `publication.delivery.*`, `publication.wait.*`, `worker.build.publication_decision`: synchronous gate vs asynchronous delivery attempt, pending/acknowledged/failed obligation, timeout and warn/fail policy; no hook payload, command or output contents |
+| Client boundary | `worker.operation.boundary`, `worker.response.boundary`, `worker.transfer.boundary`: received opcode; build-result/direct-build-result vs gateway-error; response write completion vs NAR download. Build success is not proof that a later copy/download succeeded |
+
+Correlate by `derivation_path`, then `worker.build.request_linked` session/request IDs
+and `attempt_id` where available. Parallel graph events also carry their graph
+request ID. Cache hits avoid normal admission and have no newly attached execution;
+background delivery has an attempt ID rather than a client session. A derivation
+can have multiple requests/attempts, so it alone is not a unique execution key.
+`trace_id` supplements these links but can be `none`; the local formatter does not
+print span fields. Not every existing low-level event carries all IDs. Use nearby
+explicit linkage records and durable read-only inspection, not a claim of complete
+cross-thread/distributed tracing.
+
+New diagnostics contain schema names, bounded enum reasons, counts, IDs, digests
+and timings, not raw requests, NARs, environment names/values, argv, secret-bearing
+URLs, credentials or command stdout/stderr. `server.build.paths` reports output
+count; `server.build.output` reports chunk byte count at callback receipt, not build
+text. Live client logs and configured attempt-log archives are independent and may
+contain sensitive build output. Protect diagnostic logs too: IDs and store paths
+remain operational metadata. Per-object events scale with admitted work; DEBUG can
+be verbose. Graph/scheduler summaries avoid repeated unchanged poll/edge dumps, publication pending is logged
+once per wait, and costly candidate/readiness summaries are gated before collection.
+
+A missing completion after a start narrows the active stage but can also mean a
+process/connection ended. Existing INFO phase heartbeats show long-running work;
+DEBUG adds decisions, not automatic retries, changed trust, or guaranteed progress.
+No request replay payload is retained: an identity mismatch still needs a separately
+authorized, protected reproducer if schema/count diagnostics are insufficient.
 
 ### Upload latency traces
 
