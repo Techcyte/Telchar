@@ -17,6 +17,99 @@ pub(super) fn read_result_tail(output: &mut impl Read, expected_outputs: usize) 
 }
 
 #[test]
+fn valid_local_outputs_without_shared_record_do_not_dispatch_backend() {
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", r#"derivation { name = "telchar-local-without-record"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf retained > $out" ]; }"#])
+        .output().unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let drv = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let built = Command::new("nix-store")
+        .args(["--realise", &drv, "--builders", ""])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let output_path = String::from_utf8(built.stdout).unwrap().trim().to_owned();
+    let endpoint =
+        telchar::store::GatewayStoreEndpoint::parse("unix:///nix/var/nix/daemon-socket/socket")
+            .unwrap();
+    let mut export = telchar::store::export::GatewayStoreExportBackend::new(endpoint);
+    let target = telchar::backend::BackendTarget::new(
+        "local",
+        telchar::backend::BackendKind::Local,
+        "x86_64-linux",
+        [] as [&str; 0],
+    )
+    .unwrap();
+    let request = telchar::build::BuildRequest::load_stored(
+        std::path::Path::new(&drv),
+        &mut export,
+        &[target],
+    )
+    .unwrap();
+    for direct_store in [false, true] {
+        let mut fixture = FrontendFixture::spawn_configured_with_mode(
+            None,
+            Some("unix:///nix/var/nix/daemon-socket/socket"),
+            [
+                ("RUST_LOG", "info,telchar=debug".to_owned()),
+                ("OTEL_SDK_DISABLED", "true".to_owned()),
+            ],
+            None,
+            false,
+        );
+        assert!(
+            telchar::persistence::read_shared_build(fixture.database.url(), &drv)
+                .unwrap()
+                .is_none()
+        );
+        let mut input = fixture.frontend.stdin.take().unwrap();
+        let mut output = fixture.frontend.stdout.take().unwrap();
+        complete_handshake(&mut input, &mut output);
+        if direct_store {
+            write_integer(&mut input, 9);
+            write_integer(&mut input, 1);
+            write_string(&mut input, format!("{drv}!out").as_bytes());
+            write_integer(&mut input, 0);
+            input.flush().unwrap();
+            assert_eq!(read_integer(&mut output), STDERR_LAST);
+            assert_eq!(read_integer(&mut output), 1);
+        } else {
+            super::build_failure::send_failure_build(&mut input, &request, "", false);
+            if let Err(error) = read_build_status(&mut output, 2) {
+                drop(input);
+                drop(output);
+                panic!("{error}: {}", fixture.finish());
+            }
+        }
+        let build = telchar::persistence::read_shared_build(fixture.database.url(), &drv)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            build.state,
+            telchar::persistence::SharedBuildState::Succeeded
+        );
+        assert_eq!(build.build_request.as_ref(), Some(&request));
+        assert_eq!(fs::read(&output_path).unwrap(), b"retained");
+        drop(input);
+        drop(output);
+        assert!(fixture.frontend.wait().unwrap().success());
+        let diagnostic = fixture.finish();
+        assert!(diagnostic.contains("reason=\"no-record\""), "{diagnostic}");
+        assert!(
+            diagnostic.contains("worker.build_derivation.substituted"),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("backend.execution.started"),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn direct_store_results_select_requested_outputs() {
     let expression = r#"derivation { name = "selected-store-outputs"; system = builtins.currentSystem; builder = "/bin/sh"; outputs = [ "out" "dev" ]; args = [ "-c" "printf out > $out; printf dev > $dev" ]; }"#;
     let instantiated = Command::new("nix-instantiate")
