@@ -12,15 +12,15 @@ pub(super) struct BuildGraph {
 
 impl BuildGraph {
     pub(super) fn new(builds: Vec<BuildRequest>, valid: &BTreeSet<Vec<u8>>) -> Self {
-        let producers = builds
-            .iter()
-            .flat_map(|build| {
-                build
-                    .expected_outputs()
-                    .iter()
-                    .map(|(_, output)| (output.clone(), build.derivation_path().to_vec()))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let mut producers = BTreeMap::new();
+        // Builds arrive dependency-first; shared outputs retain their earliest producer.
+        for build in &builds {
+            for (_, output) in build.expected_outputs() {
+                producers
+                    .entry(output.clone())
+                    .or_insert_with(|| build.derivation_path().to_vec());
+            }
+        }
         let dependencies = builds
             .iter()
             .map(|build| {
@@ -188,6 +188,50 @@ fn chain_priorities(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_fixed_output_preserves_bootstrap_dependency_order() {
+        use crate::backend::{BackendKind, BackendTarget};
+        let backends = [BackendTarget::new(
+            "fixture",
+            BackendKind::Local,
+            "x86_64-linux",
+            [] as [&str; 0],
+        )
+        .unwrap()];
+        let shared = "/nix/store/11111111111111111111111111111111-config-sub";
+        let bootstrap = "/nix/store/22222222222222222222222222222222-bootstrap";
+        let make = |name: &str, output: &str, inputs: &[&str]| {
+            let path = format!("/nix/store/33333333333333333333333333333333-{name}.drv");
+            let inputs = inputs
+                .iter()
+                .map(|path| format!("\"{path}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            let contents = format!(
+                "Derive([(\"out\",\"{output}\",\"\",\"\")],[],[{inputs}],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])"
+            );
+            BuildRequest::from_stored_derivation(path.as_bytes(), contents.as_bytes(), &backends)
+                .unwrap()
+        };
+        let seed = make("seed", shared, &[]);
+        let consumer = make("consumer", bootstrap, &[shared]);
+        let fetch = make("fetch", shared, &[bootstrap]);
+        let expected = [
+            seed.derivation_path().to_vec(),
+            consumer.derivation_path().to_vec(),
+            fetch.derivation_path().to_vec(),
+        ];
+        let mut graph = BuildGraph::new(vec![seed, consumer, fetch], &BTreeSet::new());
+        for path in expected {
+            let ready = graph
+                .next_ready()
+                .expect("bootstrap graph must have a ready node");
+            assert_eq!(ready.derivation_path(), path);
+            graph.complete(path);
+        }
+        assert!(graph.is_empty());
+    }
 
     #[test]
     fn shared_dependencies_take_longest_unbuilt_chain() {
