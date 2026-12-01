@@ -153,7 +153,7 @@ pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
         NodeOutcome::SessionFatal(NodeSessionFatal::Io(_)) => "io-failed",
         NodeOutcome::SessionFatal(NodeSessionFatal::Detached) => "detached",
     };
-    tracing::debug!(event = "worker.build.node_outcome", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), outcome = outcome_name, publication_wait = policy.wait);
+    tracing::debug!(event = "worker.build.execution_outcome", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), outcome = outcome_name, publication_wait = policy.wait);
     if !policy.wait || !matches!(outcome, NodeOutcome::Succeeded { .. }) {
         tracing::debug!(event = "worker.build.publication_decision", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), reason = if policy.wait { "node-not-successful" } else { "wait-disabled" });
         return outcome;
@@ -254,6 +254,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     }
     let cached = return_cached_outputs(
         admitted,
+        session_id,
         database,
         store_query,
         store_export,
@@ -265,7 +266,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     let cached = match cached {
         Ok(cached) => cached,
         Err(error) => {
-            tracing::warn!(event = "worker.build.cache_rejected", derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), diagnostic = %error, "cached build request rejected");
+            tracing::warn!(event = "worker.build.cache_rejected", session_id, derivation_path = %String::from_utf8_lossy(admitted.derivation_path()), diagnostic = %error, "cached build request rejected");
             return Err(NodeSessionFatal::reject(
                 "cached-build-rejected",
                 "cached build metadata could not be validated",

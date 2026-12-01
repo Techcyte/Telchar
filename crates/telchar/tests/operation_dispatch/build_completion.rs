@@ -443,6 +443,30 @@ fn publication_failure_warns_or_fails_and_timeout_is_bounded() {
         }
         let diagnostics = fixture.finish();
         if wait {
+            let execution = diagnostics
+                .lines()
+                .find(|line| line.contains("event=\"worker.build.execution_outcome\""))
+                .expect("pre-publication execution outcome");
+            assert!(execution.contains("outcome=\"succeeded\""), "{execution}");
+            assert!(
+                !diagnostics.contains("worker.build.node_outcome"),
+                "ambiguous pre-publication outcome: {diagnostics}"
+            );
+            let response = diagnostics
+                .lines()
+                .find(|line| {
+                    line.contains("event=\"worker.response.boundary\"")
+                        && line.contains("phase=\"start\"")
+                })
+                .expect("client response outcome");
+            assert!(
+                response.contains(if policy == "fail" {
+                    "outcome=\"build-failed\""
+                } else {
+                    "outcome=\"succeeded\""
+                }),
+                "{response}"
+            );
             assert!(
                 diagnostics.contains("publication.wait.completed"),
                 "{diagnostics}"

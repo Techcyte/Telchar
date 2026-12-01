@@ -1020,7 +1020,7 @@ fn worker_and_stored_requests_share_transitive_input_identity() {
             "decision=\"hit\"",
             "decision=\"miss\"",
             "worker.response.boundary",
-            "worker.build.node_outcome",
+            "worker.build.execution_outcome",
         ] {
             assert!(diagnostic.contains(marker), "{marker}: {diagnostic}");
         }
@@ -1170,15 +1170,18 @@ fn conflicting_cached_request(private_fields: bool) {
     .unwrap();
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         "unix:///nix/var/nix/daemon-socket/socket",
-        [(
-            "RUST_LOG",
-            if private_fields {
-                "info,telchar=debug"
-            } else {
-                "info"
-            }
-            .to_owned(),
-        )],
+        [
+            (
+                "RUST_LOG",
+                if private_fields {
+                    "info,telchar=debug"
+                } else {
+                    "info"
+                }
+                .to_owned(),
+            ),
+            ("OTEL_SDK_DISABLED", "true".to_owned()),
+        ],
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
@@ -1205,6 +1208,57 @@ fn conflicting_cached_request(private_fields: bool) {
     let persisted: telchar::build::BuildRequest = serde_json::from_value(persisted).unwrap();
     let mut database = fixture.database.connect();
     database.execute("UPDATE shared_builds SET build_request=$1::text::jsonb, request_digest=$2 WHERE derivation_path=$3", &[&serde_json::to_string(&persisted).unwrap(), &&persisted.shared_build_digest()[..], &drv]).unwrap();
+    let primary_session: String = database
+        .query_one(
+            "SELECT session_id FROM protocol_sessions WHERE state='open'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let concurrent = private_fields.then(|| {
+        let mut peer = fixture.spawn_frontend();
+        let mut peer_input = peer.stdin.take().unwrap();
+        let mut peer_output = peer.stdout.take().unwrap();
+        complete_handshake(&mut peer_input, &mut peer_output);
+        let peer_session: String = database
+            .query_one(
+                "SELECT session_id FROM protocol_sessions WHERE state='open' AND session_id != $1",
+                &[&primary_session],
+            )
+            .unwrap()
+            .get(0);
+        let mut peer_request = serde_json::to_value(&request).unwrap();
+        peer_request["arguments"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(b"other-request-argument").unwrap());
+        let peer_request: telchar::build::BuildRequest =
+            serde_json::from_value(peer_request).unwrap();
+        let digest = peer_request.shared_build_digest();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let peer_barrier = barrier.clone();
+        let handle = thread::spawn(move || {
+            peer_barrier.wait();
+            super::build_failure::send_failure_build(&mut peer_input, &peer_request, "", false);
+            assert_eq!(read_integer(&mut peer_output), STDERR_ERROR);
+            assert_eq!(read_string(&mut peer_output), "Error");
+            assert_eq!(read_integer(&mut peer_output), 0);
+            assert_eq!(read_string(&mut peer_output), "Error");
+            assert_eq!(
+                read_string(&mut peer_output),
+                "cached build metadata could not be validated"
+            );
+            assert_eq!(read_integer(&mut peer_output), 0);
+            assert_eq!(read_integer(&mut peer_output), 0);
+            drop(peer_input);
+            drop(peer_output);
+            assert!(peer.wait().unwrap().success());
+        });
+        (peer_session, digest, barrier, handle)
+    });
+    if let Some((_, _, barrier, _)) = &concurrent {
+        barrier.wait();
+    }
     super::build_failure::send_failure_build(&mut input, &request, &format!("{drv}!out"), true);
     let mut frame = [0; 8];
     let response = output.read_exact(&mut frame);
@@ -1229,11 +1283,47 @@ fn conflicting_cached_request(private_fields: bool) {
     drop(input);
     drop(output);
     let status = fixture.frontend.wait().unwrap();
+    let concurrent = concurrent.map(|(session, digest, _, handle)| {
+        handle.join().unwrap();
+        (session, digest)
+    });
     let diagnostic = fixture.finish();
     assert!(status.success(), "{status}: {diagnostic}");
+    if let Some((peer_session, peer_digest)) = concurrent {
+        let mismatch_lines = diagnostic
+            .lines()
+            .filter(|line| line.contains("event=\"worker.build.cache_identity_mismatch\""))
+            .collect::<Vec<_>>();
+        assert_eq!(mismatch_lines.len(), 2, "{diagnostic}");
+        for (session, digest) in [
+            (&primary_session, request.shared_build_digest()),
+            (&peer_session, peer_digest),
+        ] {
+            let line = mismatch_lines
+                .iter()
+                .find(|line| line.contains(&format!("session_id=\"{session}\"")))
+                .expect("mismatch must identify its own session");
+            let hex = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert!(line.contains(&format!("incoming_digest={hex}")), "{line}");
+            assert!(line.contains("trace_id=none"), "{line}");
+        }
+        for line in diagnostic
+            .lines()
+            .filter(|line| line.contains("event=\"worker.build.cache_decision\""))
+        {
+            assert!(
+                line.contains(&format!("session_id=\"{primary_session}\""))
+                    || line.contains(&format!("session_id=\"{peer_session}\"")),
+                "{line}"
+            );
+        }
+    }
     for event in [
         "worker.build.cache_decision",
-        "worker.build.node_outcome",
+        "worker.build.execution_outcome",
         "worker.response.boundary",
         "worker.build.input_normalization",
     ] {
@@ -1255,7 +1345,10 @@ fn conflicting_cached_request(private_fields: bool) {
     }
     let mismatch = diagnostic
         .lines()
-        .find(|line| line.contains("event=\"worker.build.cache_identity_mismatch\""))
+        .find(|line| {
+            line.contains("event=\"worker.build.cache_identity_mismatch\"")
+                && line.contains(&format!("session_id=\"{primary_session}\""))
+        })
         .expect("identity mismatch diagnostic");
     let fields = if private_fields {
         "differing_fields=[\"input_sources\", \"arguments\", \"environment\"]"

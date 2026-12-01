@@ -1467,6 +1467,7 @@ fn run_cached_output_phase<T>(
 #[allow(clippy::too_many_arguments)]
 fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
     request: &BuildRequest,
+    session_id: &str,
     database: &crate::persistence::Database,
     store_query: &mut Q,
     store_export: &mut dyn crate::store::export::StoreExportBackend,
@@ -1484,6 +1485,7 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
     else {
         tracing::debug!(
             event = "worker.build.cache_decision",
+            session_id,
             derivation_path,
             decision = "miss",
             reason = "no-record"
@@ -1491,7 +1493,7 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
         return Ok(false);
     };
     if build.state != crate::persistence::SharedBuildState::Succeeded {
-        tracing::debug!(event = "worker.build.cache_decision", derivation_path, decision = "miss", reason = "not-succeeded", state = ?build.state);
+        tracing::debug!(event = "worker.build.cache_decision", session_id, derivation_path, decision = "miss", reason = "not-succeeded", state = ?build.state);
         return Ok(false);
     }
     let incoming_digest = request.shared_build_digest();
@@ -1522,12 +1524,13 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
         };
         tracing::debug!(
             event = "worker.build.cache_decision",
+            session_id,
             derivation_path,
             decision = "reject",
             reason = "identity-mismatch"
         );
         tracing::warn!(
-            event = "worker.build.cache_identity_mismatch",
+            event = "worker.build.cache_identity_mismatch", session_id,
             derivation_path,
             digest_matches = build.request_digest == incoming_digest,
             request_matches = persisted == Some(request),
@@ -1546,6 +1549,7 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
     if result.outputs() != request.expected_outputs() {
         tracing::debug!(
             event = "worker.build.cache_decision",
+            session_id,
             derivation_path,
             decision = "reject",
             reason = "output-identity-mismatch"
@@ -1580,6 +1584,7 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
     {
         tracing::debug!(
             event = "worker.build.cache_decision",
+            session_id,
             derivation_path,
             decision = "miss",
             reason = "outputs-not-valid",
@@ -1618,12 +1623,13 @@ fn return_cached_outputs<Q: QueryValidPathsStore + ?Sized>(
         Ok::<(), io::Error>(())
     })();
     if let Err(error) = persisted {
-        tracing::debug!(event = "worker.build.cache_decision", derivation_path, decision = "reject", reason = "validation-or-retention-failed", error_kind = ?error.kind());
+        tracing::debug!(event = "worker.build.cache_decision", session_id, derivation_path, decision = "reject", reason = "validation-or-retention-failed", error_kind = ?error.kind());
         store_retention.rollback(&retained)?;
         return Err(error);
     }
     tracing::debug!(
         event = "worker.build.cache_decision",
+        session_id,
         derivation_path,
         decision = "hit",
         reason = "identity-and-outputs-validated",

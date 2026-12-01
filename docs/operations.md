@@ -594,15 +594,15 @@ side of a transport is relevant.
 
 | Boundary | Events and interpretation |
 | --- | --- |
-| --- | --- |
 | Admission / input identity | `worker.build.admission`, `worker.build.input_normalization`: worker vs resolved stored representation, root/closure counts, cache normalization reason; `gateway.stored_graph.dependencies` summarizes selected-output reuse vs pending edges without dumping edges; no environment names/values or arguments |
-| Cached results | `worker.build.cache_decision`: miss (`no-record`, `not-succeeded`, `outputs-not-valid`), rejection, or hit only after exact identity, output validation and retention; existing WARN mismatch retains safe schema differences/digests |
+| Cached results | `worker.build.cache_decision`: miss (`no-record`, `not-succeeded`, `outputs-not-valid`), rejection, or hit only after exact identity, output validation and retention; cache decisions and existing WARN mismatch explicitly carry `session_id`, including safe schema differences/digests before request linkage |
 | Graph readiness | `worker.graph.started/readiness/node_ready/node_completed/completed`: aggregate pending/ready/blocked/running counts, session capacity, dependency completion and terminal outcomes; `worker.graph.speculation` gives bounded reason-count summaries only when they change, not per-edge dumps; existing stall WARNs remain |
 | Queue / placement | `shared_build.scheduler.wait.started/wait.state/admitted`, `shared_build.scheduler.decision`, `backend.permit.wait.*`, `backend.routing.candidates/selected/unavailable`: state transitions, change-only aggregate subject quota/cohort blockers, compatible/unready candidate counts, capacity acquisition/timeout |
 | Dispatch / shared execution | `worker.build.request_linked`, `shared_build.dispatch.decision`, `shared_build.follower.linked`, `backend.execution.*`, `worker.build.finalization`: session/request/derivation links, selected backend, attempt link and finalization ownership |
 | Recovery / ownership | `shared_build.recovery.examine/decision/completed`, `database.ownership.admission`: output-first validation, exact attempt/backend checks, adoption/monitoring decisions, connection-uncertainty wait/resume or fencing rejection; existing ownership WARN/ERROR remain |
 | Upload / validation / retention | `store.import.*`, `store.promotion.*`, `store.operation.*`, `store.retention.*`, `worker.build.output_validation`: upload vs stage/hash/reference/import/register checks, safe failure kind, retention/rollback/release; existing daemon operation events provide I/O timing |
 | Output hook / publication | `output_hook.*`, `publication.delivery.*`, `publication.wait.*`, `worker.build.publication_decision`: synchronous gate vs asynchronous delivery attempt, pending/acknowledged/failed obligation, timeout and warn/fail policy; no hook payload, command or output contents |
+| Execution vs client outcome | `worker.build.execution_outcome` precedes publication policy and describes execution only; a successful execution can still produce a failed or detached response after publication waiting. Use `worker.build.publication_decision` and `worker.response.boundary` for that later boundary |
 | Client boundary | `worker.operation.boundary`, `worker.response.boundary`, `worker.transfer.boundary`: received opcode; build-result/direct-build-result vs gateway-error; response write completion vs NAR download. Build success is not proof that a later copy/download succeeded |
 
 Correlate by `derivation_path`, then `worker.build.request_linked` session/request IDs
