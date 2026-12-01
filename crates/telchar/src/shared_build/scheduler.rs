@@ -13,6 +13,7 @@ const MAXIMUM_SCHEDULING_SUBJECTS: usize = 256;
 const RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 type LimitsForSubject = dyn Fn(&str) -> SchedulingLimits + Send + Sync;
+type ProducerAvailability = Box<dyn Fn() -> bool + Send + Sync>;
 
 pub struct SharedBuildScheduler {
     database: Database,
@@ -31,8 +32,8 @@ struct SchedulerState {
     next_preparation: u64,
     preparing: BTreeMap<u64, ReadyCohort>,
     reported_decisions: Option<[usize; 4]>,
-    affinities: BTreeMap<u64, (String, Box<dyn Fn() -> bool + Send + Sync>)>,
-    locality_bypasses: BTreeMap<(String, Vec<String>), u8>,
+    affinities: BTreeMap<u64, (String, ProducerAvailability)>,
+    locality_bypasses: BTreeMap<(String, Option<String>), u8>,
 }
 
 struct ReadyCohort {
@@ -98,7 +99,7 @@ impl Drop for RequestNodeRegistration<'_> {
             state.request_fifo.remove(&node.request_id);
             state
                 .locality_bypasses
-                .retain(|(_, requests), _| !requests.contains(&node.request_id));
+                .retain(|(_, requests), _| requests.as_deref() != Some(node.request_id.as_str()));
         }
         state.next_examination = Instant::now();
         self.scheduler.changed.notify_all();
@@ -125,7 +126,7 @@ impl Drop for QueueProducerAffinity<'_> {
 
 struct SelectedNode {
     entry: persistence::SharedBuildQueueEntry,
-    tier: (String, Vec<String>),
+    tier: (String, Option<String>),
     boosted: bool,
 }
 
@@ -159,7 +160,7 @@ impl SharedBuildScheduler {
     pub fn register_producer_affinity(
         &self,
         derivation_path: &str,
-        available: Box<dyn Fn() -> bool + Send + Sync>,
+        available: ProducerAvailability,
     ) -> QueueProducerAffinity<'_> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let id = state.next_registration;
@@ -347,6 +348,11 @@ impl SharedBuildScheduler {
         state: &mut SchedulerState,
         first: persistence::SharedBuildQueueEntry,
     ) -> io::Result<Option<SelectedNode>> {
+        if state.registrations.is_empty() && state.preparing.is_empty() && state.affinities.is_empty() {
+            return Ok(Some(SelectedNode {
+                tier: (first.quota_subject.clone(), None), entry: first, boosted: false,
+            }));
+        }
         let queued = persistence::read_subject_queued_shared_builds(
             &self.database,
             &first.quota_subject,
@@ -442,6 +448,9 @@ impl SharedBuildScheduler {
             })
             .collect::<Vec<_>>();
         let Some(tier_rank) = ranked.iter().map(|(_, rank, _)| *rank).min() else {
+            state
+                .locality_bypasses
+                .retain(|(subject, _), _| subject != &first.quota_subject);
             return Ok(None);
         };
         // Unregistered work is a single FIFO tier; it may look ahead just once.
@@ -459,14 +468,11 @@ impl SharedBuildScheduler {
             ranked.retain(|(_, rank, _)| *rank == tier_rank);
             ranked.sort_by(|a, b| a.0.derivation_path.cmp(&b.0.derivation_path));
         }
-        let mut requests = request_order
+        let request = request_order
             .iter()
-            .filter(|(_, id)| **id == tier_rank.2)
-            .map(|(request, _)| (*request).to_owned())
-            .collect::<Vec<_>>();
-        requests.sort();
-        requests.dedup();
-        let tier = (first.quota_subject.clone(), requests);
+            .find(|(_, id)| **id == tier_rank.2)
+            .map(|(request, _)| (*request).to_owned());
+        let tier = (first.quota_subject.clone(), request);
         let bypasses = state.locality_bypasses.get(&tier).copied().unwrap_or(0);
         let candidates = ranked
             .iter()
@@ -578,8 +584,11 @@ impl SharedBuildScheduler {
             };
             match admission {
                 Ok(_) => {
-                    let bypasses = state.locality_bypasses.entry(selection.tier).or_default();
-                    *bypasses = if selection.boosted { *bypasses + 1 } else { 0 };
+                    if selection.boosted {
+                        *state.locality_bypasses.entry(selection.tier).or_default() += 1;
+                    } else {
+                        state.locality_bypasses.remove(&selection.tier);
+                    }
                     persistence::record_shared_build_scheduler_subject(
                         &self.database,
                         &entry.quota_subject,

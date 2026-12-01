@@ -123,7 +123,7 @@ struct ConfiguredBackendsInner {
     nomad_obligations:
         Arc<std::sync::Mutex<std::collections::BTreeMap<i64, crate::backend::BackendPermit>>>,
     nomad_cleanup_cursor: Arc<std::sync::Mutex<Option<i64>>>,
-    producer_affinity_priority: bool,
+    producer_eligibility: Arc<RwLock<ProducerEligibility>>,
     permit_wait: std::time::Duration,
     gateway_store: Option<GatewayStoreEndpoint>,
     local_build_helper: Option<PathBuf>,
@@ -133,6 +133,58 @@ struct ConfiguredBackendsInner {
     static_ssh_health: crate::backend::static_ssh::StaticSshHealth,
     schedulable_static_ssh: Arc<RwLock<BTreeSet<String>>>,
     nomad: Vec<NomadBackendConfig>,
+}
+
+#[derive(Clone)]
+struct ProducerEligibility {
+    enabled: bool,
+    targets: Vec<crate::backend::BackendTarget>,
+    trivial_target: Option<crate::backend::BackendTarget>,
+    trivial_only: Option<String>,
+    health: crate::backend::static_ssh::StaticSshHealth,
+    scheduling: Arc<RwLock<BTreeSet<String>>>,
+}
+
+impl ProducerEligibility {
+    fn available(
+        &self,
+        system: &str,
+        features: &[String],
+        trivial: bool,
+        producers: &[crate::persistence::OutputProducer],
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let features = features.iter().map(String::as_str).collect::<Vec<_>>();
+        let trivial_target = self
+            .trivial_target
+            .as_ref()
+            .filter(|target| trivial && target.supports(system, &features));
+        self.targets.iter().any(|target| {
+            target.supports(system, &features)
+                && trivial_target.map_or_else(
+                    || self.trivial_only.as_deref() != Some(target.name()),
+                    |trivial| trivial == target,
+                )
+                && (target.kind() != BackendKind::StaticSsh
+                    || (self
+                        .scheduling
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(target.name())
+                        && self.health.is_ready(target.name())))
+                && producers.iter().any(|producer| {
+                    producer.backend_name == target.name()
+                        && producer.backend_kind == target.kind()
+                        && (target.kind() != BackendKind::Nomad
+                            || producer
+                                .location
+                                .as_deref()
+                                .is_some_and(crate::nomad::backend::valid_nomad_identity))
+                })
+        })
+    }
 }
 
 impl ConfiguredBackends {
@@ -259,6 +311,23 @@ impl ConfiguredBackends {
         }
         Ok(Self {
             inner: Arc::new(ConfiguredBackendsInner {
+                producer_eligibility: Arc::new(RwLock::new(ProducerEligibility {
+                    enabled: config.producer_affinity_priority(),
+                    targets: targets.clone(),
+                    trivial_target: targets
+                        .iter()
+                        .find(|target| {
+                            config.route_trivial_local()
+                                && Some(target.name()) == config.local_trivial_backend()
+                        })
+                        .cloned(),
+                    trivial_only: config
+                        .local_backend()
+                        .filter(|local| local.trivial_only())
+                        .map(|local| local.target().name().to_owned()),
+                    health: static_ssh_health.clone(),
+                    scheduling: Arc::clone(&schedulable_static_ssh),
+                })),
                 trivial_pool: if config.route_trivial_local() {
                     let local = targets
                         .iter()
@@ -284,7 +353,7 @@ impl ConfiguredBackends {
                     std::collections::BTreeMap::new(),
                 )),
                 nomad_cleanup_cursor: Arc::new(std::sync::Mutex::new(None)),
-                producer_affinity_priority: config.producer_affinity_priority(),
+
                 permit_wait: config.backend_permit_wait(),
                 gateway_store,
                 local_build_helper,
@@ -337,6 +406,7 @@ impl ConfiguredBackends {
         {
             inner.trivial_pool = Some(desired.retain_capacity(current)?);
         }
+        inner.producer_eligibility = Arc::clone(&current.inner.producer_eligibility);
         inner.object_admission = current.inner.object_admission.clone();
         inner.nomad_obligations = Arc::clone(&current.inner.nomad_obligations);
         inner.nomad_cleanup_cursor = Arc::clone(&current.inner.nomad_cleanup_cursor);
@@ -597,6 +667,17 @@ impl ReloadableBackends {
     }
 
     pub fn replace(&self, backends: ConfiguredBackends) {
+        // Publish current eligibility to queued executions holding an older generation.
+        {
+            let mut eligibility = backends
+                .inner
+                .producer_eligibility
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            eligibility.targets = backends.targets().cloned().collect();
+            eligibility.health = backends.inner.static_ssh_health.clone();
+            eligibility.scheduling = Arc::clone(&backends.inner.schedulable_static_ssh);
+        }
         *self
             .current
             .write()
@@ -780,45 +861,16 @@ impl BuildBackend for BackendExecutor {
         &self,
         execution: &BuildExecution<'_>,
     ) -> Box<dyn Fn() -> bool + Send + Sync> {
-        let backends = self.backends.clone();
+        let eligibility = Arc::clone(&self.backends.inner.producer_eligibility);
         let producers = execution.producers().to_vec();
         let system = execution.build().system().to_owned();
         let features = execution.build().required_system_features().to_vec();
         let trivial = execution.build().trivial_reason().is_some();
         Box::new(move || {
-            if !backends.inner.producer_affinity_priority {
-                return false;
-            }
-            let features = features.iter().map(String::as_str).collect::<Vec<_>>();
-            let trivial_pool = backends.inner.trivial_pool.as_ref().filter(|pool| {
-                trivial
-                    && pool
-                        .targets()
-                        .any(|target| target.supports(&system, &features))
-            });
-            let pool = trivial_pool.unwrap_or(&backends.inner.pool);
-            pool.targets().any(|target| {
-                target.supports(&system, &features)
-                    && (trivial_pool.is_some()
-                        || backends.inner.trivial_only_backend.as_deref() != Some(target.name()))
-                    && (target.kind() != BackendKind::StaticSsh
-                        || (backends
-                            .inner
-                            .schedulable_static_ssh
-                            .read()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .contains(target.name())
-                            && backends.inner.static_ssh_health.is_ready(target.name())))
-                    && producers.iter().any(|producer| {
-                        producer.backend_name == target.name()
-                            && producer.backend_kind == target.kind()
-                            && (target.kind() != BackendKind::Nomad
-                                || producer
-                                    .location
-                                    .as_deref()
-                                    .is_some_and(crate::nomad::backend::valid_nomad_identity))
-                    })
-            })
+            eligibility
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .available(&system, &features, trivial, &producers)
         })
     }
 
@@ -2046,5 +2098,110 @@ mod trivial_local_tests {
                 .unwrap();
             assert_eq!(permit.target().name(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod producer_eligibility_tests {
+    use super::*;
+    use crate::backend::static_ssh::{StaticSshHealth, StaticSshHealthState};
+
+    #[test]
+    fn queued_hint_observes_health_inventory_and_published_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("service.toml");
+        use std::os::unix::fs::PermissionsExt;
+        let identity = root.path().join("identity");
+        let hosts = root.path().join("known_hosts");
+        let ssh = root.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nexit 255\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&identity, "fixture-key").unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&hosts, "builder.invalid ssh-ed25519 AAAA\n").unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"route_trivial_local = false
+[[backends.ssh]]
+system = "x86_64-linux"
+maximum_concurrent_builds = 1
+identity_file = {identity:?}
+known_hosts_file = {hosts:?}
+ssh_program = {ssh:?}
+[backends.local]
+name = "local"
+system = "x86_64-linux"
+maximum_concurrent_builds = 1
+[backends.ssh.pool]
+source = "static"
+[backends.ssh.pool.builder]
+address = "builder.invalid"
+"#
+            ),
+        )
+        .unwrap();
+        let config = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
+        let name = config.static_ssh_backends()[0].target().name();
+        let health = StaticSshHealth::from_states(
+            config.static_ssh_backends(),
+            [(name, StaticSshHealthState::Ready)],
+        );
+        let backends =
+            ConfiguredBackends::with_health(&config, None, None, health.clone()).unwrap();
+        let queued = Arc::clone(&backends.inner.producer_eligibility);
+        let producer = crate::persistence::OutputProducer {
+            backend_name: name.to_owned(),
+            backend_kind: BackendKind::StaticSsh,
+            location: None,
+            nar_size: 1,
+        };
+        let available = || {
+            queued.read().unwrap().available(
+                "x86_64-linux",
+                &[],
+                false,
+                std::slice::from_ref(&producer),
+            )
+        };
+        assert!(available());
+        assert!(!queued.read().unwrap().available(
+            "aarch64-linux",
+            &[],
+            false,
+            std::slice::from_ref(&producer)
+        ));
+        assert!(!queued.read().unwrap().available(
+            "x86_64-linux",
+            &["missing".into()],
+            false,
+            std::slice::from_ref(&producer)
+        ));
+        health.check_due_with(
+            &mut |_| StaticSshHealthState::Unavailable,
+            std::time::Instant::now(),
+        );
+        assert!(!available());
+        // Reload swaps health handles; a queued closure must not keep the stopped generation.
+        let ready = StaticSshHealth::from_states(
+            config.static_ssh_backends(),
+            [(name, StaticSshHealthState::Ready)],
+        );
+        let replacement = ConfiguredBackends::with_health(&config, None, None, ready)
+            .unwrap()
+            .retain_runtime_state(&config, &backends)
+            .unwrap();
+        let reloadable = ReloadableBackends::new(backends);
+        reloadable.replace(replacement);
+        assert!(available());
+        reloadable.disable_static_ssh_not_in(&BTreeSet::new());
+        assert!(!available());
+        let replacement =
+            ConfiguredBackends::with_static_ssh_inventory(&config, vec![], None, None)
+                .unwrap()
+                .retain_runtime_state(&config, &reloadable.snapshot())
+                .unwrap();
+        reloadable.replace(replacement);
+        assert!(!available());
     }
 }

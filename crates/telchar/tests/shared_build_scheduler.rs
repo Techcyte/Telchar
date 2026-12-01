@@ -1046,3 +1046,103 @@ fn producer_locality_boosts_ready_chain_but_not_subject_rotation() {
         telchar::persistence::SharedBuildState::Claimed
     );
 }
+
+#[test]
+fn registered_locality_forces_oldest_not_longest_chain_after_three_bypasses() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(16, 1).unwrap(),
+    )
+    .unwrap();
+    let oldest = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-oldest.drv";
+    let baseline = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-chain.drv";
+    let _old = scheduler
+        .register_request_node("request", oldest, 0)
+        .unwrap();
+    let _baseline = scheduler
+        .register_request_node("request", baseline, 1)
+        .unwrap();
+    for (index, path) in [oldest, baseline].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 16).unwrap();
+    }
+    for index in 0..4 {
+        let path = format!("/nix/store/cccccccccccccccccccccccccccccccc-local-{index}.drv");
+        let _node = scheduler
+            .register_request_node("request", &path, 1)
+            .unwrap();
+        let _affinity = scheduler.register_producer_affinity(&path, Box::new(|| true));
+        claim(&fixture, &path, index + 3);
+        telchar::persistence::enqueue_shared_build(fixture.url(), &path, "alice", 16).unwrap();
+        examine_queue(&scheduler, oldest);
+        if index < 3 {
+            assert_eq!(
+                telchar::persistence::read_shared_build(fixture.url(), &path)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                telchar::persistence::SharedBuildState::Running
+            );
+            finish_queued_fixture(&fixture, &path);
+        } else {
+            assert_eq!(
+                telchar::persistence::read_shared_build(fixture.url(), oldest)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                telchar::persistence::SharedBuildState::Running
+            );
+        }
+        assert_eq!(
+            telchar::persistence::read_shared_build(fixture.url(), baseline)
+                .unwrap()
+                .unwrap()
+                .state,
+            telchar::persistence::SharedBuildState::Claimed
+        );
+    }
+}
+
+#[test]
+fn dropping_one_queue_hint_preserves_another_but_last_drop_restores_fifo() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(16, 1).unwrap(),
+    )
+    .unwrap();
+    let paths = [
+        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first.drv",
+        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-second.drv",
+    ];
+    let one = scheduler.register_producer_affinity(paths[1], Box::new(|| true));
+    let two = scheduler.register_producer_affinity(paths[1], Box::new(|| true));
+    drop(one);
+    for (index, path) in paths.iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 16).unwrap();
+    }
+    examine_queue(&scheduler, paths[1]);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), paths[1])
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    drop(two);
+    finish_queued_fixture(&fixture, paths[1]);
+    let last = scheduler.register_producer_affinity(paths[0], Box::new(|| true));
+    drop(last);
+    examine_queue(&scheduler, paths[0]);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), paths[0])
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+}
