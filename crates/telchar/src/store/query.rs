@@ -55,8 +55,12 @@ impl QueryValidPathsStore for GatewayStoreQuery {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
+        let paths = paths
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
         let mut connection = GatewayStoreConnection::connect(self.endpoint()?)?;
-        connection.query_valid_paths(paths, substitute)
+        connection.query_valid_paths(&paths.into_iter().collect::<Vec<_>>(), substitute)
     }
 
     fn query_missing(&mut self, targets: &[Vec<u8>]) -> io::Result<MissingPaths> {

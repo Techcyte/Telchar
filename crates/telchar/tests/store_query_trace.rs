@@ -60,6 +60,20 @@ fn real_query_trace_reports_daemon_phases_without_paths() {
 }
 
 #[test]
+fn repeated_absent_outputs_are_queried_as_a_set() {
+    let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
+    let endpoint = GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();
+    let mut query = GatewayStoreQuery::new(endpoint);
+    let path = b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-absent-output".to_vec();
+    assert!(
+        query
+            .query_valid_paths(&[path.clone(), path], false)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn connection_failure_trace_is_bounded() {
     let mut query = GatewayStoreQuery::new(
         GatewayStoreEndpoint::parse("unix:///nonexistent/sensitive-socket-marker").unwrap(),
