@@ -98,6 +98,7 @@ const PACKAGED_SSH_PROGRAM: Option<&str> = option_env!("TELCHAR_DEFAULT_SSH_PROG
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryRetention {
+    pub maximum_snapshot_bytes: usize,
     pub retention: Duration,
     pub maximum_builds: usize,
     pub destination: Option<PathBuf>,
@@ -126,6 +127,7 @@ pub struct LogRetention {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceConfig {
+    retain_original_derivations: bool,
     output_substitution: OutputSubstitution,
     route_trivial_local: bool,
     local_trivial_backend: Option<String>,
@@ -188,6 +190,10 @@ impl ServiceConfig {
             Some(path) => Self::load_path(Path::new(&path), true, &environment),
             None => Self::load_path(default_path, false, &environment),
         }
+    }
+
+    pub fn retain_original_derivations(&self) -> bool {
+        self.retain_original_derivations
     }
 
     pub fn output_substitution(&self) -> OutputSubstitution {
@@ -352,7 +358,8 @@ impl ServiceConfig {
         &self,
         replacement: &Self,
     ) -> io::Result<StaticSshReloadChanges> {
-        if self.output_substitution != replacement.output_substitution
+        if self.retain_original_derivations != replacement.retain_original_derivations
+            || self.output_substitution != replacement.output_substitution
             || self.route_trivial_local != replacement.route_trivial_local
             || self.local_trivial_backend != replacement.local_trivial_backend
             || self.local_trivial_slots != replacement.local_trivial_slots
@@ -557,6 +564,17 @@ impl ServiceConfig {
         let history_retention = raw
             .history_retention
             .map(|section| {
+                let maximum_snapshot_bytes =
+                    usize::try_from(section.maximum_snapshot_bytes.unwrap_or(
+                        crate::persistence::DEFAULT_MAXIMUM_HISTORY_SNAPSHOT_BYTES as u64,
+                    ))
+                    .map_err(|_| invalid("history snapshot byte limit is invalid"))?;
+                if maximum_snapshot_bytes == 0
+                    || i64::try_from(maximum_snapshot_bytes).is_err()
+                    || maximum_snapshot_bytes > isize::MAX as usize
+                {
+                    return Err(invalid("history snapshot byte limit is invalid"));
+                }
                 let maximum_builds = section.maximum_builds.unwrap_or(16);
                 if !(1..=3650).contains(&section.retention_days)
                     || !(1..=256).contains(&maximum_builds)
@@ -600,6 +618,7 @@ impl ServiceConfig {
                     })
                     .transpose()?;
                 Ok(HistoryRetention {
+                    maximum_snapshot_bytes,
                     s3,
                     retention: Duration::from_secs(section.retention_days * 86400),
                     maximum_builds,
@@ -811,6 +830,7 @@ impl ServiceConfig {
             &nomad_backends,
         )?;
         Ok(Self {
+            retain_original_derivations: raw.retain_original_derivations.unwrap_or(true),
             output_substitution: raw.output_substitution.unwrap_or_default(),
             direct_store_speculative_dependents: raw
                 .direct_store_speculative_dependents

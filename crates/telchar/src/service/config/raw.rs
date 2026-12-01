@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawServiceConfig {
+    pub(super) retain_original_derivations: Option<bool>,
     pub(super) output_substitution: Option<OutputSubstitution>,
     pub(super) route_trivial_local: Option<bool>,
     pub(super) local_trivial_backend: Option<String>,
@@ -53,6 +54,7 @@ pub(super) struct AuditSection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HistoryRetentionSection {
+    pub(super) maximum_snapshot_bytes: Option<u64>,
     pub(super) retention_days: u64,
     pub(super) maximum_builds: Option<usize>,
     pub(super) destination: Option<PathBuf>,

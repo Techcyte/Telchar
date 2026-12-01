@@ -102,6 +102,16 @@ fn valid_local_outputs_without_shared_record_do_not_dispatch_backend() {
         );
         assert_eq!(build.build_request.as_ref(), Some(&request));
         assert_eq!(fs::read(&output_path).unwrap(), b"retained");
+        let original: Option<Vec<u8>> = fixture
+            .database
+            .connect()
+            .query_one(
+                "SELECT original_derivation FROM shared_builds WHERE derivation_path=$1",
+                &[&drv],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(original, Some(fs::read(&drv).unwrap()));
         drop(input);
         drop(output);
         assert!(fixture.frontend.wait().unwrap().success());
@@ -212,9 +222,7 @@ fn output_substitution_policy_controls_real_cache_fetch_before_backend_dispatch(
         let mut output = fixture.frontend.stdout.take().unwrap();
         complete_handshake(&mut input, &mut output);
         super::build_failure::send_failure_build(&mut input, &request, "", false);
-        if let Err(error) =
-            read_build_status(&mut output, if fetch || (cached && allow) { 2 } else { 0 })
-        {
+        if let Err(error) = read_build_status(&mut output, if fetch { 2 } else { 0 }) {
             drop(input);
             drop(output);
             panic!("{error}: {}", fixture.finish());

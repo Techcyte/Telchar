@@ -147,3 +147,77 @@ fn stored_graph_realizations_match_pinned_daemon() {
         );
     }
 }
+
+#[test]
+fn stored_graph_original_capture_is_byte_exact_optional_and_outside_identity() {
+    let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
+    for fixed in [false, true] {
+        let authority = if fixed {
+            "outputHashAlgo = \"sha256\"; outputHashMode = \"flat\"; outputHash = \"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881\";"
+        } else {
+            ""
+        };
+        let expression = format!(
+            r#"let
+          leaf = derivation {{ name = "identity-leaf-{fixed}"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf x > $out" ]; {authority} }};
+          middle = derivation {{ name = "identity-middle-{fixed}"; system = builtins.currentSystem; builder = "/bin/sh"; inherit leaf; args = [ "-c" "printf middle > $out" ]; }};
+        in derivation {{ name = "identity-root-{fixed}"; system = builtins.currentSystem; builder = "/bin/sh"; inherit middle; args = [ "-c" "printf root > $out" ]; }}"#
+        );
+        let instantiated = Command::new("nix-instantiate")
+            .args(["--expr", &expression])
+            .output()
+            .unwrap();
+        assert!(instantiated.status.success(), "{instantiated:?}");
+        let drv = String::from_utf8(instantiated.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let system = Command::new("nix-instantiate")
+            .args(["--eval", "--expr", "builtins.currentSystem"])
+            .output()
+            .unwrap();
+        let system = String::from_utf8(system.stdout).unwrap();
+        let targets = [BackendTarget::new(
+            "local",
+            BackendKind::Local,
+            system.trim().trim_matches('"'),
+            [] as [&str; 0],
+        )
+        .unwrap()];
+        use telchar::store::export::StoreExportBackend;
+        let mut export = telchar::store::export::GatewayStoreExportBackend::new(
+            telchar::store::daemon::GatewayStoreEndpoint::parse(&format!("unix://{socket}"))
+                .unwrap(),
+        );
+        let mut roots = export.temporary_roots().unwrap();
+        let (builds, _, originals) = BuildRequest::load_stored_builds_with_originals(
+            &[std::path::PathBuf::from(&drv)],
+            &mut export,
+            roots.as_mut(),
+            &targets,
+            StoredBuildLimits::default(),
+            &mut |_| Ok(false),
+            true,
+        )
+        .unwrap();
+        assert_eq!(originals.len(), builds.len());
+        for build in &builds {
+            assert_eq!(
+                originals[build.derivation_path()],
+                std::fs::read(std::str::from_utf8(build.derivation_path()).unwrap()).unwrap()
+            );
+        }
+        let (without_capture, _, originals_off) = BuildRequest::load_stored_builds_with_originals(
+            &[std::path::PathBuf::from(&drv)],
+            &mut export,
+            roots.as_mut(),
+            &targets,
+            StoredBuildLimits::default(),
+            &mut |_| Ok(false),
+            false,
+        )
+        .unwrap();
+        assert!(originals_off.is_empty());
+        assert_eq!(builds, without_capture);
+    }
+}

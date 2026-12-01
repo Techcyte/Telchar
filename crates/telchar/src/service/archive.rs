@@ -27,10 +27,11 @@ pub fn maintain_history(
     cursor: &mut crate::persistence::HistoryCursor,
 ) -> io::Result<u64> {
     let Some(policy) = policy else { return Ok(0) };
-    crate::persistence::sweep_terminal_history(
+    crate::persistence::sweep_terminal_history_with_limit(
         database,
         policy.retention,
         policy.maximum_builds,
+        policy.maximum_snapshot_bytes,
         cursor,
         |key, payload| {
             deliver_archive(

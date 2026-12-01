@@ -39,6 +39,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
         running_disconnect_policy,
         output_retention,
         publication_policy,
+        retain_original_derivations,
         output_substitution,
         output_hook,
         maximum_retained_input_bytes,
@@ -107,7 +108,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     speculative: None,
                     store_query, build_executor, store_export, store_closure, store_retention,
                     store_substitution, database, session_id, audit_subject, quota_subject,
-                    output_retention, publication_policy, output_substitution, output_hook, maximum_retained_input_bytes, disk_reserve, disk_probe,
+                    output_retention, publication_policy, retain_original_derivations, original_derivation: None, output_substitution, output_hook, maximum_retained_input_bytes, disk_reserve, disk_probe,
                     store_directory: &store_directory, shared_builds, shared_build_scheduler,
                     request_backend_counts: std::collections::BTreeMap::new(),
                     preparation: None,
@@ -524,9 +525,9 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     target_count = request.targets().len(),
                     "stored derivation build requested"
                 );
-                let (admitted, graph_realizations) =
+                let (admitted, graph_realizations, original_derivations) =
                     match crate::service::activity::run("load-derivation", || {
-                        BuildRequest::load_stored_builds_with_realizations(
+                        BuildRequest::load_stored_builds_with_originals(
                             &derivation_paths,
                             store_export,
                             graph_roots.as_mut(),
@@ -536,6 +537,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                 crate::persistence::provisional_output(database, path)
                                     .map_err(io::Error::other)
                             },
+                            retain_original_derivations,
                         )
                     }) {
                         Ok(admitted) => admitted,
@@ -650,6 +652,8 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                         output_retention,
                         publication_policy,
                         output_substitution,
+                        retain_original_derivations,
+                        original_derivations: &original_derivations,
                         output_hook,
                         maximum_retained_input_bytes,
                         disk_reserve,

@@ -144,6 +144,7 @@ pub(super) fn serve_accepted_connection(
         .retention(output_retention, maximum_retained_input_bytes)
         .output_hook(service_config.output_hook())
         .publication_policy(service_config.publication_policy())
+        .retain_original_derivations(service_config.retain_original_derivations())
         .output_substitution(service_config.output_substitution())
         .stored_build_limits(service_config.stored_build_limits())
         .direct_store_policy(

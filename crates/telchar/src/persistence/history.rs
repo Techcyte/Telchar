@@ -4,6 +4,8 @@ use std::io;
 
 use super::*;
 
+pub const DEFAULT_MAXIMUM_HISTORY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct HistoryCursor {
     after: Option<String>,
@@ -29,8 +31,35 @@ pub fn sweep_terminal_history(
     retention: Duration,
     maximum_rows: usize,
     cursor: &mut HistoryCursor,
+    deliver: impl FnMut(&str, &[u8]) -> io::Result<()>,
+) -> io::Result<u64> {
+    sweep_terminal_history_with_limit(
+        database,
+        retention,
+        maximum_rows,
+        DEFAULT_MAXIMUM_HISTORY_SNAPSHOT_BYTES,
+        cursor,
+        deliver,
+    )
+}
+
+pub fn sweep_terminal_history_with_limit(
+    database: &(impl DatabaseSource + ?Sized),
+    retention: Duration,
+    maximum_rows: usize,
+    maximum_bytes: usize,
+    cursor: &mut HistoryCursor,
     mut deliver: impl FnMut(&str, &[u8]) -> io::Result<()>,
 ) -> io::Result<u64> {
+    if maximum_bytes == 0
+        || i64::try_from(maximum_bytes).is_err()
+        || maximum_bytes > isize::MAX as usize
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid history snapshot byte limit",
+        ));
+    }
     if retention.is_zero()
         || retention.subsec_nanos() != 0
         || retention.as_secs() > 3650 * 86400
@@ -119,7 +148,7 @@ pub fn sweep_terminal_history(
             if pending {
                 break;
             }
-            let payload = history_snapshot(&mut transaction, &path)?;
+            let payload = history_snapshot(&mut transaction, &path, maximum_bytes)?;
             let key = format!(
                 "history/{}.jsonl",
                 Sha256::digest(&payload)
@@ -157,13 +186,16 @@ pub fn sweep_terminal_history(
     Ok(deleted)
 }
 
-fn history_snapshot(transaction: &mut DatabaseTransaction<'_>, path: &str) -> io::Result<Vec<u8>> {
+fn history_snapshot(
+    transaction: &mut DatabaseTransaction<'_>,
+    path: &str,
+    maximum_bytes: usize,
+) -> io::Result<Vec<u8>> {
     const MAXIMUM_RECORDS: i64 = 256;
-    const MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
     let build: Option<String> = transaction
         .query_one(
-            "SELECT CASE WHEN octet_length(row_to_json(record)::text) < 8388608 THEN row_to_json(record)::text ELSE NULL END FROM (SELECT derivation_path, request_digest, state, backend_name, backend_kind, execution_recovery, cancellation, log_recovery, backend_execution_id, expected_outputs, result_metadata, failure_classification, created_at, started_at, collecting_at, completed_at, expires_at, quota_subject, queue_position, queued_at FROM shared_builds WHERE derivation_path = $1) record",
-            &[&path],
+            "SELECT CASE WHEN octet_length(row_to_json(record)::text) < $2::bigint THEN row_to_json(record)::text ELSE NULL END FROM (SELECT derivation_path, request_digest, state, backend_name, backend_kind, execution_recovery, cancellation, log_recovery, backend_execution_id, expected_outputs, result_metadata, failure_classification, created_at, started_at, collecting_at, completed_at, expires_at, quota_subject, queue_position, queued_at, encode(original_derivation, 'hex') AS original_derivation FROM shared_builds WHERE derivation_path = $1) record",
+            &[&path, &(maximum_bytes as i64)],
         )
         .map_err(io::Error::other)?
         .get(0);
@@ -206,7 +238,7 @@ fn history_snapshot(transaction: &mut DatabaseTransaction<'_>, path: &str) -> io
         let bounded_query = format!(
             "SELECT CASE WHEN sum(octet_length(value)) OVER (ROWS UNBOUNDED PRECEDING) <= $3::bigint THEN value ELSE NULL END FROM ({query}) page(value)"
         );
-        let remaining = MAXIMUM_BYTES.saturating_sub(bytes) as i64;
+        let remaining = maximum_bytes.saturating_sub(bytes) as i64;
         let rows = transaction
             .query(&bounded_query, &[&path, &(MAXIMUM_RECORDS + 1), &remaining])
             .map_err(io::Error::other)?;
@@ -219,7 +251,7 @@ fn history_snapshot(transaction: &mut DatabaseTransaction<'_>, path: &str) -> io
             let record =
                 record.ok_or_else(|| io::Error::other("history snapshot byte limit exceeded"))?;
             bytes += record.len();
-            if bytes > MAXIMUM_BYTES {
+            if bytes > maximum_bytes {
                 return Err(io::Error::other("history snapshot byte limit exceeded"));
             }
             records.push(
@@ -229,7 +261,7 @@ fn history_snapshot(transaction: &mut DatabaseTransaction<'_>, path: &str) -> io
         document[name] = serde_json::Value::Array(records);
     }
     let mut payload = serde_json::to_vec(&document).map_err(io::Error::other)?;
-    if payload.len() >= MAXIMUM_BYTES {
+    if payload.len() >= maximum_bytes {
         return Err(io::Error::other("history snapshot byte limit exceeded"));
     }
     payload.push(b'\n');

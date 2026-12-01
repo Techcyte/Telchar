@@ -23,6 +23,8 @@ pub(super) struct GraphContext<'a> {
     pub quota_subject: &'a str,
     pub output_retention: crate::service::deployment::OutputRetention,
     pub output_hook: Option<&'a crate::service::output_hook::OutputHook>,
+    pub original_derivations: &'a crate::build::OriginalDerivations,
+    pub retain_original_derivations: bool,
     pub output_substitution: crate::service::config::OutputSubstitution,
     pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
@@ -371,6 +373,12 @@ pub(super) fn execute_graph(
                                     quota_subject: context.quota_subject,
                                     output_retention: context.output_retention,
                                     output_hook: context.output_hook,
+                                    original_derivation: context
+                                        .original_derivations
+                                        .get(build.derivation_path())
+                                        .map(Vec::as_slice),
+                                    retain_original_derivations: context
+                                        .retain_original_derivations,
                                     output_substitution: context.output_substitution,
                                     publication_policy: context.publication_policy,
                                     maximum_retained_input_bytes: context

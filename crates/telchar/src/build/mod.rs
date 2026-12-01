@@ -453,6 +453,8 @@ impl TrivialBuildReason {
     }
 }
 
+pub type OriginalDerivations = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BuildRequest {
     derivation_path: Vec<u8>,
@@ -530,6 +532,28 @@ impl BuildRequest {
         limits: StoredBuildLimits,
         provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
     ) -> io::Result<(Vec<Self>, StoredRealizations)> {
+        Self::load_stored_builds_with_originals(
+            derivation_paths,
+            backend,
+            roots,
+            backends,
+            limits,
+            provisional_output,
+            false,
+        )
+        .map(|(builds, realizations, _)| (builds, realizations))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_stored_builds_with_originals(
+        derivation_paths: &[std::path::PathBuf],
+        backend: &mut (impl crate::store::export::StoreExportBackend + ?Sized),
+        roots: &mut dyn crate::store::export::TemporaryRoots,
+        backends: &[BackendTarget],
+        limits: StoredBuildLimits,
+        provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+        capture_originals: bool,
+    ) -> io::Result<(Vec<Self>, StoredRealizations, OriginalDerivations)> {
         let mut loader = StoredBuilds {
             backend,
             roots,
@@ -571,7 +595,22 @@ impl BuildRequest {
                 .collect::<io::Result<Vec<_>>>()?;
             realizations.insert(build.derivation_path().to_vec(), outputs);
         }
-        Ok((builds, realizations))
+        let originals = if capture_originals {
+            builds
+                .iter()
+                .filter_map(|build| {
+                    let path =
+                        std::path::Path::new(std::str::from_utf8(build.derivation_path()).ok()?);
+                    loader
+                        .derivations
+                        .remove(path)
+                        .map(|bytes| (build.derivation_path().to_vec(), bytes))
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        Ok((builds, realizations, originals))
     }
 
     fn load_stored_with_inputs(

@@ -349,6 +349,7 @@ Terminal build history retention is separately disabled unless `[history_retenti
 [history_retention]
 retention_days = 90
 maximum_builds = 16
+maximum_snapshot_bytes = 67108864 # 64 MiB per node, positive bytes
 destination = "/var/lib/telchar/history"
 ```
 
@@ -846,3 +847,35 @@ explicitly off: a frontend has no backend policy. This does not disable routing
 on the daemon or relax its required explicit local identity. See the
 [executable qualification and bounded measurements](compatibility.md#trivial-local-routing-qualification)
 for tested modes, capacity limits and evidence boundaries.
+
+### Original derivation diagnostics
+
+`retain_original_derivations = true` is the startup-only default. Set false to
+skip future auxiliary capture; existing retained bytes are not erased. Originals
+are debugging history, not identity or execution authority. They can contain
+sensitive recipe data; restrict database and archive access as for build metadata.
+
+For each admitted node with durable history, Telchar retains genuine already-read
+`.drv` bytes, or makes a bounded (16 MiB) already-local read for worker requests.
+No archival remote fetch or reconstruction from BasicDerivation is performed.
+Unavailable originals and auxiliary capture failures leave NULL and do not fail
+execution. Cache-pruned dependencies without node history are excluded. Capture
+is write-once per path/digest identity; shared references retain the same row.
+PostgreSQL must support LZ4 TOAST compression (PostgreSQL 14+ built with LZ4);
+migration 44 explicitly requests `bytea COMPRESSION lz4`, without fallback.
+Small values need not be compressed by TOAST. Byte-exact archive hex includes NUL
+and non-UTF8 data; originals follow existing archive-before-delete/discard lifecycle.
+
+```toml
+[history_retention]
+retention_days = 7
+destination = "/var/lib/telchar/history"
+maximum_snapshot_bytes = 67108864 # 64 MiB; positive integer bytes, startup-only
+```
+
+The single per-node snapshot limit applies with or without originals. It includes
+metadata and hex encoding (16 MiB raw expands to 32 MiB). Oversized snapshots
+fail before delivery/deletion; rows remain available, including in discard mode.
+The existing 256-record-per-category cap remains. Serialization retains bounded
+JSON copies, so peak memory exceeds the payload limit; raising this limit raises
+maintenance memory exposure. Raw bytes never enter ordinary diagnostic logs.

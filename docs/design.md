@@ -277,3 +277,15 @@ identity. Executors prepare and retain inputs before applying build-connection
 options; force-off never implicitly fetches late missing inputs. Worker input
 sources and cache trust remain unchanged. Normal output validation and completion gates
 apply regardless of the source. See [operations](operations.md#gateway-pre-build-output-substitution).
+
+### Optional original derivation history
+
+Admitted nodes retain genuine original bytes independently of the serialized
+BuildRequest: transient stored-graph capture is passed to the node, not equality
+or identity hashing. Worker requests may use a bounded local read; no ATerm is
+reconstructed. Best-effort write-once metadata is a nullable LZ4 bytea on the
+existing shared-build row, keyed by path and exact request digest. Failed auxiliary
+capture does not weaken primary database ownership or build fences. The existing
+node archive/discard lifecycle owns deletion; no submission/global blob store or
+cache-pruned dependency history is added. Snapshots use the configurable
+`history_retention.maximum_snapshot_bytes` bound (64 MiB default) before deletion.

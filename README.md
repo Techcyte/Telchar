@@ -191,3 +191,8 @@ Gateway and executor output fetching is configurable with `output_substitution`
 remain reusable. Force-off disables output-cache fetching, not input preparation
 or durable reuse; benchmark with cold targets. See the
 [output-substitution policy](docs/operations.md#gateway-pre-build-output-substitution).
+
+Original `.drv` bytes are retained best-effort per admitted node for debugging
+(default `retain_original_derivations = true`). PostgreSQL LZ4 support is required;
+archives share the existing node lifecycle and default to a configurable 64 MiB
+snapshot bound. See [original derivation diagnostics](docs/operations.md#original-derivation-diagnostics).

@@ -628,7 +628,8 @@ fn claim_shared_build_inner(
              )
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb)
              ON CONFLICT (derivation_path) DO UPDATE
-             SET request_digest = EXCLUDED.request_digest,
+             SET original_derivation = CASE WHEN shared_builds.request_digest = EXCLUDED.request_digest THEN shared_builds.original_derivation ELSE NULL END,
+                 request_digest = EXCLUDED.request_digest,
                  state = 'claimed',
                  backend_name = EXCLUDED.backend_name,
                  backend_kind = EXCLUDED.backend_kind,
@@ -2518,4 +2519,24 @@ pub fn read_attempt_output_substitution(
             "attempt output policy is unavailable",
         )),
     }
+}
+
+/// Auxiliary byte-exact history metadata, write-once for the current durable identity.
+pub fn retain_original_derivation(
+    database: &(impl DatabaseSource + ?Sized),
+    derivation_path: &str,
+    request_digest: &[u8],
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if request_digest.len() != 32 || bytes.len() > 16 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "original derivation capture exceeds bound",
+        ));
+    }
+    connect(database).map_err(std::io::Error::other)?.execute(
+        "UPDATE shared_builds SET original_derivation=$3 WHERE derivation_path=$1 AND request_digest=$2 AND original_derivation IS NULL",
+        &[&derivation_path, &request_digest, &bytes],
+    ).map_err(std::io::Error::other)?;
+    Ok(())
 }

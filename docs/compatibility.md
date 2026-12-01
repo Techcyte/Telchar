@@ -258,3 +258,11 @@ preparation. Deploy matching gateway/worker versions together; existing worker
 images do not implement this contract. No worker image is published automatically.
 Migration 43 retains the historical downstream passthrough behavior for existing
 attempts; new attempts bind their configured policy before submission.
+
+### Original derivation storage
+
+Migration 44 requires PostgreSQL 14 or newer compiled with LZ4 support; there is
+no encoding/compression fallback. A local PostgreSQL 17.12 fixture verifies real
+TOAST `pg_column_compression = 'lz4'` and exact binary roundtrip. Retention is
+optional for future captures, but the schema capability is mandatory. No
+production migration or worker-image rollout is performed by this change.

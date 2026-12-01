@@ -53,6 +53,8 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub quota_subject: &'a str,
     pub output_retention: crate::service::deployment::OutputRetention,
     pub output_hook: Option<&'a crate::service::output_hook::OutputHook>,
+    pub original_derivation: Option<&'a [u8]>,
+    pub retain_original_derivations: bool,
     pub output_substitution: crate::service::config::OutputSubstitution,
     pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
@@ -192,6 +194,56 @@ pub(super) fn execute_admitted_node<Q: QueryValidPathsStore + ?Sized>(
     }
 }
 
+fn capture_original_derivation(
+    database: &crate::persistence::Database,
+    admitted: &BuildRequest,
+    enabled: bool,
+    original: Option<&[u8]>,
+) -> io::Result<()> {
+    let derivation_path =
+        std::str::from_utf8(admitted.derivation_path()).map_err(io::Error::other)?;
+    if enabled {
+        let captured = original.map(std::borrow::Cow::Borrowed).or_else(|| {
+            use std::io::Read;
+            let path = std::str::from_utf8(admitted.derivation_path()).ok()?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+                .open(path)
+                .ok()?;
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() <= 16 * 1024 * 1024).then_some(std::borrow::Cow::Owned(bytes))
+        });
+        if let Some(bytes) = captured {
+            if let Err(error) = crate::persistence::retain_original_derivation(
+                database,
+                derivation_path,
+                &admitted.shared_build_digest(),
+                &bytes,
+            ) {
+                tracing::warn!(event="history.original.unavailable", error_kind=?error.kind(), "original derivation capture unavailable");
+                database.wait_for_ownership()?;
+            }
+        } else {
+            tracing::debug!(
+                event = "history.original.unavailable",
+                reason = "not-local-or-bounded",
+                "original derivation unavailable"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn execute_node<Q: QueryValidPathsStore + ?Sized>(
     context: NodeContext<'_, Q>,
     admitted: &mut BuildRequest,
@@ -210,6 +262,8 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         quota_subject,
         output_retention,
         publication_policy: _,
+        retain_original_derivations,
+        original_derivation,
         output_substitution,
         output_hook,
         maximum_retained_input_bytes,
@@ -276,6 +330,12 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         }
     };
     if cached {
+        capture_original_derivation(
+            database,
+            admitted,
+            retain_original_derivations,
+            original_derivation,
+        )?;
         tracing::info!(
             event = "worker.build_derivation.cached",
             output_count = admitted.expected_outputs().len(),
@@ -725,6 +785,12 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                     ));
                 }
             };
+            capture_original_derivation(
+                database,
+                admitted,
+                retain_original_derivations,
+                original_derivation,
+            )?;
             if durable_claim.ownership == crate::persistence::SharedBuildOwnership::Joined {
                 if let Some(inputs) = &mut speculative {
                     drop(inputs.permit.take());
@@ -2062,8 +2128,32 @@ mod tests {
         speculative_child: Option<bool>,
         hook: Option<&crate::service::output_hook::OutputHook>,
     ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
+        run_prepared_node_with_original(
+            available_bytes,
+            unavailable,
+            detached,
+            cancel_at,
+            speculative_child,
+            hook,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prepared_node_with_original(
+        available_bytes: u64,
+        unavailable: bool,
+        detached: bool,
+        cancel_at: usize,
+        speculative_child: Option<bool>,
+        hook: Option<&crate::service::output_hook::OutputHook>,
+        capture: Option<(bool, bool)>,
+    ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
         let fixture = telchar_test_support::postgres::PostgresFixture::start();
         crate::persistence::migrate(fixture.url()).unwrap();
+        if capture.is_some_and(|(_, fail)| fail) {
+            fixture.connect().batch_execute("CREATE FUNCTION reject_original() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.original_derivation IS NOT NULL THEN RAISE EXCEPTION 'auxiliary capture unavailable'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_original BEFORE UPDATE ON shared_builds FOR EACH ROW EXECUTE FUNCTION reject_original()").unwrap();
+        }
         let database = crate::persistence::Database::connect(fixture.url()).unwrap();
         crate::persistence::open_protocol_session(
             &database,
@@ -2201,6 +2291,8 @@ mod tests {
                 quota_subject: "quota",
                 output_retention: crate::service::deployment::OutputRetention::default(),
                 output_hook: hook,
+                original_derivation: capture.map(|_| b"exact original\0\xff".as_slice()),
+                retain_original_derivations: capture.is_none_or(|(enabled, _)| enabled),
                 output_substitution: Default::default(),
                 publication_policy: Default::default(),
                 maximum_retained_input_bytes: u64::MAX,
@@ -2267,7 +2359,35 @@ mod tests {
                 "terminal failure releases requester attachment"
             );
         }
+        if let Some((enabled, fails)) = capture {
+            let original: Option<Vec<u8>> = connection
+                .query_one("SELECT original_derivation FROM shared_builds", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                original.as_deref(),
+                (enabled && !fails).then_some(b"exact original\0\xff".as_slice())
+            );
+        }
         (outcome, backend.calls, logs, requests, attached)
+    }
+
+    #[test]
+    fn original_capture_toggle_and_auxiliary_failure_never_change_execution() {
+        for capture in [(true, false), (false, false), (true, true)] {
+            let (outcome, calls, _, _, attached) = run_prepared_node_with_original(
+                2,
+                false,
+                false,
+                usize::MAX,
+                None,
+                None,
+                Some(capture),
+            );
+            assert!(matches!(outcome, NodeOutcome::Failed(_)));
+            assert_eq!(calls, 1);
+            assert_eq!(attached, 0);
+        }
     }
 
     #[test]

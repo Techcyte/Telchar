@@ -14,6 +14,7 @@ pub struct SessionBuilder<'a> {
     running_disconnect_policy: Option<crate::service::deployment::RunningDisconnectPolicy>,
     output_retention: Option<crate::service::deployment::OutputRetention>,
     output_hook: Option<&'a crate::service::output_hook::OutputHook>,
+    retain_original_derivations: bool,
     output_substitution: crate::service::config::OutputSubstitution,
     publication_policy: crate::service::hook_delivery::PublicationPolicy,
     maximum_retained_input_bytes: Option<u64>,
@@ -53,6 +54,7 @@ pub(super) struct SessionContext<'a> {
     pub running_disconnect_policy: crate::service::deployment::RunningDisconnectPolicy,
     pub output_retention: crate::service::deployment::OutputRetention,
     pub output_hook: Option<&'a crate::service::output_hook::OutputHook>,
+    pub retain_original_derivations: bool,
     pub output_substitution: crate::service::config::OutputSubstitution,
     pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
@@ -98,6 +100,7 @@ impl<'a> SessionBuilder<'a> {
             running_disconnect_policy: None,
             output_retention: None,
             output_hook: None,
+            retain_original_derivations: true,
             output_substitution: Default::default(),
             publication_policy: Default::default(),
             maximum_retained_input_bytes: None,
@@ -151,6 +154,11 @@ impl<'a> SessionBuilder<'a> {
         hook: Option<&'a crate::service::output_hook::OutputHook>,
     ) -> Self {
         self.output_hook = hook;
+        self
+    }
+
+    pub fn retain_original_derivations(mut self, enabled: bool) -> Self {
+        self.retain_original_derivations = enabled;
         self
     }
 
@@ -303,6 +311,7 @@ impl<'a> SessionBuilder<'a> {
             output_retention: self.output_retention.ok_or_else(missing)?,
             output_hook: self.output_hook,
             publication_policy: self.publication_policy.validate()?,
+            retain_original_derivations: self.retain_original_derivations,
             output_substitution: self.output_substitution,
             maximum_retained_input_bytes: self.maximum_retained_input_bytes.ok_or_else(missing)?,
             stored_build_limits: self.stored_build_limits.ok_or_else(missing)?,

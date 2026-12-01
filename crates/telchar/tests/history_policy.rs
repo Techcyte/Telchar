@@ -21,6 +21,7 @@ fn history_policy_is_disabled_until_explicitly_configured() {
     let policy = config.history_retention().unwrap();
     assert_eq!(policy.retention.as_secs(), 7 * 86400);
     assert_eq!(policy.maximum_builds, 8);
+    assert_eq!(policy.maximum_snapshot_bytes, 67108864);
     assert!(policy.destination.is_some());
     assert!(
         load(
@@ -43,6 +44,28 @@ fn history_policy_is_disabled_until_explicitly_configured() {
             ))
             .is_err(),
             "{contents}"
+        );
+    }
+}
+
+#[test]
+fn original_capture_and_snapshot_limit_are_strict_and_startup_bound() {
+    let default = load("route_trivial_local=false").unwrap();
+    assert!(default.retain_original_derivations());
+    let disabled = load("route_trivial_local=false\nretain_original_derivations=false").unwrap();
+    assert!(!disabled.retain_original_derivations());
+    assert!(default.validate_static_ssh_reload(&disabled).is_err());
+    assert!(load("retain_original_derivations='false'").is_err());
+    let prefix = "route_trivial_local=false\n[history_retention]\nretention_days=1\ndiscard=true\n";
+    let custom = load(&format!("{prefix}maximum_snapshot_bytes=12345")).unwrap();
+    assert_eq!(
+        custom.history_retention().unwrap().maximum_snapshot_bytes,
+        12345
+    );
+    for value in ["0", "-1", "18446744073709551615", "'64MiB'", "1.5"] {
+        assert!(
+            load(&format!("{prefix}maximum_snapshot_bytes={value}")).is_err(),
+            "{value}"
         );
     }
 }

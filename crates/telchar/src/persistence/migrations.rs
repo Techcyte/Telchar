@@ -230,6 +230,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "attempt_output_substitution",
         sql: include_str!("../../migrations/0043_attempt_output_substitution.sql"),
     },
+    Migration {
+        version: 44,
+        name: "original_derivation",
+        sql: include_str!("../../migrations/0044_original_derivation.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
