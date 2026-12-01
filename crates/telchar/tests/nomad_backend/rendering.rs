@@ -895,3 +895,44 @@ fn producer_queue_hint_is_advisory_and_disableable_without_capacity_reservation(
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn producer_priority_uses_feature_selected_profile_not_backend_default() {
+    let root = fixture_root();
+    load_service_config(&root, "http://127.0.0.1:1", None);
+    let path = root.join("client.toml");
+    let original = fs::read_to_string(&path).unwrap().replace(
+        "maximum_concurrent_builds = 1",
+        "maximum_concurrent_builds = 1\nsupported_features = [\"telchar-ci\"]",
+    );
+    fs::write(
+        &path,
+        format!(
+            r#"{original}
+[[backends.nomad.nomad-test.resource_profiles]]
+name = "ci"
+required_feature = "telchar-ci"
+cpu_mhz = 1000
+memory_mb = 512
+disk_mb = 1024
+priority_minimum = 60
+priority_default = 70
+priority_maximum = 72
+"#
+        ),
+    )
+    .unwrap();
+    let service = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
+    let config = &service.nomad_backends()[0];
+    let request = telchar::build::BuildRequest::from_stored_derivation(
+        b"/nix/store/22222222222222222222222222222222-profile.drv",
+        br#"Derive([("out","/nix/store/11111111111111111111111111111111-profile","","")],[],[],"x86_64-linux","/bin/sh",[],[("out","/nix/store/11111111111111111111111111111111-profile"),("requiredSystemFeatures","telchar-ci")])"#,
+        std::slice::from_ref(config.target()),
+    ).unwrap();
+    let mut execution = BuildExecution::new("profile", &request, Duration::from_secs(60)).unwrap();
+    execution.set_producers(vec![producer(config.target().name(), "node", 10); 3]);
+    let job =
+        telchar::nomad::backend::render_job_for_execution(config, &execution, b"key", 1).unwrap();
+    assert_eq!(job["Job"]["Priority"], 72);
+    fs::remove_dir_all(root).unwrap();
+}

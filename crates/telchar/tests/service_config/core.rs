@@ -568,3 +568,23 @@ fn invalid_environment_and_mapping_values_fail_closed() {
 
     fs::remove_dir_all(root).expect("fixture removes");
 }
+
+#[test]
+fn producer_affinity_priority_defaults_enabled_and_requires_restart() {
+    let mut environment = Environment::default();
+    let root = fixture_root("producer-affinity-priority");
+    let path = root.join("telchar.toml");
+    environment.set("TELCHAR_CONFIG", &path);
+    fs::write(&path, "route_trivial_local = false\n").unwrap();
+    let default = load(&environment).unwrap();
+    assert!(default.producer_affinity_priority());
+    fs::write(
+        &path,
+        "route_trivial_local = false\nproducer_affinity_priority = false\n",
+    )
+    .unwrap();
+    let disabled = load(&environment).unwrap();
+    assert!(!disabled.producer_affinity_priority());
+    assert!(default.validate_static_ssh_reload(&disabled).is_err());
+    fs::remove_dir_all(root).unwrap();
+}

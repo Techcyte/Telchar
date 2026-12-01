@@ -114,6 +114,18 @@
         assert consumer_spec["Priority"] == 55, consumer_spec
         assert consumer_spec["Affinities"] == [{"LTarget": "$" + "{node.unique.id}", "Operand": "=", "RTarget": producer_node, "Weight": 50}], consumer_spec
         assert not any(item.get("LTarget") == "$" + "{node.unique.id}" for item in (consumer_spec.get("Constraints") or [])), consumer_spec
+        direct_expr = consumer_expr.replace("telchar-locality-consumer", "telchar-locality-direct")
+        stock_client.succeed("printf '%s' " + shlex.quote(direct_expr) + " > /tmp/locality-direct.nix")
+        direct_drv = stock_client.succeed("nix-instantiate /tmp/locality-direct.nix").strip()
+        direct_export = stock_client.succeed("nix-store --export " + shlex.quote(direct_drv) + " | base64 -w0").strip()
+        gateway.succeed("printf '%s' " + shlex.quote(direct_export) + " | base64 -d | nix-store --import >/dev/null")
+        direct_build = "HOME=/root NIX_SSHOPTS='-i /root/.ssh/telchar -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' nix --extra-experimental-features nix-command build --no-link --print-out-paths --store ssh-ng://telchar-ingress@gateway " + shlex.quote(direct_drv + "^*")
+        direct_output = stock_client.succeed(direct_build).strip()
+        gateway.succeed("test \"$(cat " + shlex.quote(direct_output) + ")\" = nomad")
+        direct_job = gateway.succeed("sudo -u postgres psql -d telchar-ingress -Atc \"select backend_execution_id from shared_builds where derivation_path = '" + direct_drv + "'\"").strip()
+        direct_spec = json.loads(nomad_server.succeed("nomad job inspect -namespace telchar -json " + shlex.quote(direct_job)))
+        assert direct_spec["Priority"] == 55, direct_spec
+        assert direct_spec["Affinities"] == consumer_spec["Affinities"], direct_spec
         # A sole request and four joined stock clients must see the actual Nix
         # failure, not a transfer error. A later request executes a new attempt.
         failed_drv = stock_client.succeed("nix-instantiate ${failingDerivation}").strip()
