@@ -133,6 +133,7 @@ impl GatewayStoreExecutor {
                             control.stream = Some(stream);
                             Ok(())
                         },
+                        &mut || shutdown.lock().unwrap_or_else(|p| p.into_inner()).stopped,
                     )?;
                     for path in request.build().input_sources() {
                         connection.add_temporary_root(path)?;

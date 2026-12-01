@@ -86,20 +86,23 @@ impl GatewayStoreConnection {
         endpoint: &GatewayStoreEndpoint,
         timeout: Duration,
     ) -> io::Result<Self> {
-        Self::connect_with_shutdown(endpoint, timeout, &mut |_| Ok(()))
+        Self::connect_with_shutdown(endpoint, timeout, &mut |_| Ok(()), &mut || false)
     }
 
     pub(crate) fn connect_with_shutdown(
         endpoint: &GatewayStoreEndpoint,
         timeout: Duration,
         connected: &mut dyn FnMut(UnixStream) -> io::Result<()>,
+        stopped: &mut dyn FnMut() -> bool,
     ) -> io::Result<Self> {
         if timeout.is_zero() {
             return Err(connection_error());
         }
+        let deadline = std::time::Instant::now() + timeout;
         let connecting = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
-        let stream =
-            super::telemetry::run("connect", || UnixStream::connect(&endpoint.socket_path));
+        let stream = super::telemetry::run("connect", || {
+            connect_socket(endpoint, deadline, connected, stopped)
+        });
         tracing::trace!(
             event = "store.daemon.connected",
             elapsed_us = connecting.map(|start| start.elapsed().as_micros() as u64),
@@ -113,11 +116,6 @@ impl GatewayStoreConnection {
             .set_write_timeout(Some(timeout))
             .map_err(|_| connection_error())?;
         let shutdown_stream = stream.try_clone().map_err(|_| connection_error())?;
-        connected(
-            shutdown_stream
-                .try_clone()
-                .map_err(|_| connection_error())?,
-        )?;
         let handshaking = tracing::enabled!(tracing::Level::TRACE).then(std::time::Instant::now);
         let client = super::telemetry::run("handshake", || WorkerClient::connect(stream));
         tracing::trace!(
@@ -361,6 +359,15 @@ pub(super) fn connect_until(
     endpoint: &GatewayStoreEndpoint,
     deadline: std::time::Instant,
 ) -> io::Result<UnixStream> {
+    connect_socket(endpoint, deadline, &mut |_| Ok(()), &mut || false)
+}
+
+fn connect_socket(
+    endpoint: &GatewayStoreEndpoint,
+    deadline: std::time::Instant,
+    connected: &mut dyn FnMut(UnixStream) -> io::Result<()>,
+    stopped: &mut dyn FnMut() -> bool,
+) -> io::Result<UnixStream> {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
     };
@@ -371,20 +378,36 @@ pub(super) fn connect_until(
         None,
     )?;
     let address = SocketAddrUnix::new(&endpoint.socket_path)?;
+    let stream = UnixStream::from(fd);
+    connected(stream.try_clone()?)?;
     loop {
+        if stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "daemon connection stopped",
+            ));
+        }
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "input substitution connect timed out",
+                "daemon connection timed out",
             ));
         }
-        match connect(&fd, &address) {
+        match connect(&stream, &address) {
             Ok(()) => break,
+            // Linux AF_UNIX has no pending connection when the accept queue is full.
             Err(rustix::io::Errno::AGAIN) => std::thread::sleep(Duration::from_millis(1)),
             Err(error) => return Err(error.into()),
         }
     }
-    let stream = UnixStream::from(fd);
+    // Shutdown of an unconnected socket may not affect a subsequent connect.
+    if stopped() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "daemon connection stopped",
+        ));
+    }
     stream.set_nonblocking(false)?;
     Ok(stream)
 }

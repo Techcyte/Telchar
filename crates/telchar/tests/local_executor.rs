@@ -775,3 +775,86 @@ fn local_preparation_obeys_cancellation_and_one_execution_budget() {
         }
     }
 }
+
+#[test]
+fn saturated_daemon_backlog_obeys_cancellation_and_deadline() {
+    for mode in ["cancel", "deadline"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "saturated_daemon_backlog_child", "--nocapture"])
+            .env("TELCHAR_BACKLOG_TEST_MODE", mode)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let watchdog = std::time::Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= watchdog {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{mode}: executor blocked beyond watchdog on a full socket backlog");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{mode}: backlog child failed: {status}");
+    }
+}
+
+#[test]
+fn saturated_daemon_backlog_child() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let Ok(mode) = std::env::var("TELCHAR_BACKLOG_TEST_MODE") else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("daemon.sock");
+    let address = SocketAddrUnix::new(&path).unwrap();
+    let listener = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .unwrap();
+    rustix::net::bind(&listener, &address).unwrap();
+    rustix::net::listen(&listener, 1).unwrap();
+    let mut queued = Vec::new();
+    loop {
+        let socket = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        match rustix::net::connect(&socket, &address) {
+            Ok(()) => queued.push(socket),
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(error) => panic!("queue fill failed: {error}"),
+        }
+        assert!(queued.len() < 16, "listen backlog was not bounded");
+    }
+    assert!(!queued.is_empty());
+    let build = admitted_request();
+    let execution = BuildExecution::new("backlog", &build, Duration::from_millis(300)).unwrap();
+    let mut executor = GatewayStoreExecutor::new(
+        GatewayStoreEndpoint::parse(&format!("unix://{}", path.display())).unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let error = executor
+        .execute_with_logs(&execution, &mut |_| Ok(()), &mut || {
+            Ok(mode == "cancel" && started.elapsed() >= Duration::from_millis(100))
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        if mode == "cancel" {
+            std::io::ErrorKind::ConnectionAborted
+        } else {
+            std::io::ErrorKind::TimedOut
+        }
+    );
+    assert!(started.elapsed() < Duration::from_millis(700));
+}
