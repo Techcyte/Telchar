@@ -348,9 +348,14 @@ impl SharedBuildScheduler {
         state: &mut SchedulerState,
         first: persistence::SharedBuildQueueEntry,
     ) -> io::Result<Option<SelectedNode>> {
-        if state.registrations.is_empty() && state.preparing.is_empty() && state.affinities.is_empty() {
+        if state.registrations.is_empty()
+            && state.preparing.is_empty()
+            && state.affinities.is_empty()
+        {
             return Ok(Some(SelectedNode {
-                tier: (first.quota_subject.clone(), None), entry: first, boosted: false,
+                tier: (first.quota_subject.clone(), None),
+                entry: first,
+                boosted: false,
             }));
         }
         let queued = persistence::read_subject_queued_shared_builds(
@@ -643,6 +648,33 @@ fn shared_build_error(error: persistence::SharedBuildError) -> io::Error {
     io::Error::new(kind, "shared build scheduling failed")
 }
 
+fn choose_locality_node(
+    candidates: &[(usize, bool)],
+    registered: bool,
+    bypasses: u8,
+) -> (usize, bool) {
+    if bypasses >= 3 {
+        return (0, false);
+    }
+    if !registered {
+        let boost = !candidates[0].1 && candidates.get(1).is_some_and(|candidate| candidate.1);
+        return (usize::from(boost), boost);
+    }
+    let baseline = (0..candidates.len())
+        .min_by_key(|index| Reverse(candidates[*index].0))
+        .unwrap();
+    let selected = (0..candidates.len())
+        .min_by_key(|index| {
+            Reverse(
+                candidates[*index]
+                    .0
+                    .saturating_add(usize::from(candidates[*index].1)),
+            )
+        })
+        .unwrap();
+    (selected, selected != baseline)
+}
+
 #[cfg(test)]
 mod locality_tests {
     use super::*;
@@ -683,31 +715,4 @@ mod locality_tests {
             (0, false)
         );
     }
-}
-
-fn choose_locality_node(
-    candidates: &[(usize, bool)],
-    registered: bool,
-    bypasses: u8,
-) -> (usize, bool) {
-    if bypasses >= 3 {
-        return (0, false);
-    }
-    if !registered {
-        let boost = !candidates[0].1 && candidates.get(1).is_some_and(|candidate| candidate.1);
-        return (usize::from(boost), boost);
-    }
-    let baseline = (0..candidates.len())
-        .min_by_key(|index| Reverse(candidates[*index].0))
-        .unwrap();
-    let selected = (0..candidates.len())
-        .min_by_key(|index| {
-            Reverse(
-                candidates[*index]
-                    .0
-                    .saturating_add(usize::from(candidates[*index].1)),
-            )
-        })
-        .unwrap();
-    (selected, selected != baseline)
 }
