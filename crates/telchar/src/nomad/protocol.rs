@@ -52,6 +52,7 @@ pub struct InputManifest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildSpecification {
+    pub output_substitution: crate::service::config::OutputSubstitution,
     pub derivation_path: Vec<u8>,
     pub outputs: Vec<NamedOutput>,
     pub input_sources: Vec<Vec<u8>>,
@@ -155,6 +156,7 @@ impl InputManifest {
 impl From<&BuildRequest> for BuildSpecification {
     fn from(request: &BuildRequest) -> Self {
         Self {
+            output_substitution: Default::default(),
             derivation_path: request.derivation_path().to_vec(),
             outputs: request
                 .output_authorities()

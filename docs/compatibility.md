@@ -248,3 +248,13 @@ Nomad, cold toolchains, or production latency. Run the local-only contract with:
 ```bash
 nix build -L --no-link --builders '' .#checks.x86_64-linux.nixos-trivial-local
 ```
+
+### Assigned output substitution
+
+`output_substitution` is an execution policy, not a recipe mutation. Local and SSH
+build connections, and Nomad workers consuming the required manifest policy,
+set pinned Nix `substitute` and `always-allow-substitutes` explicitly after input
+preparation. Deploy matching gateway/worker versions together; existing worker
+images do not implement this contract. No worker image is published automatically.
+Migration 43 retains the historical downstream passthrough behavior for existing
+attempts; new attempts bind their configured policy before submission.

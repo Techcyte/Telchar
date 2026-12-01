@@ -189,3 +189,12 @@ The current worker does not reconnect a failed callback. A callback or transfer 
 - `crates/telchar/tests/nomad_transfer_session.rs`
 - `crates/telchar/tests/nomad_input_session.rs`
 - `crates/telchar/tests/nomad_output_session.rs`
+
+### Assigned execution policy
+
+The Nomad manifest's `build.output_substitution` is required and has exactly the
+values `force_on`, `passthru`, and `force_off`. It is copied from the selected
+exact durable attempt, not reconstructed from recipe environment or current
+configuration. Gateway and worker binaries must agree on this contract; there
+is no silent legacy fallback. See [operations](operations.md#gateway-pre-build-output-substitution)
+for phase separation and cold-target benchmark semantics.

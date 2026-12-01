@@ -492,11 +492,12 @@ pub fn serve_connection(
     let offer =
         super::callback::decode_compression_offer(&body, limits.maximum_frame_metadata_bytes())?;
     let compression = backend.transfer_compression().select(offer);
-    let manifest = input_manifest(
+    let mut manifest = input_manifest(
         build_request,
         &mut closure,
         retained.as_deref().map(Vec::as_slice),
     )?;
+    manifest.build.output_substitution = execution.output_substitution();
     tracing::debug!(
         event = "nomad.callback.manifest.prepared",
         backend = authentication.backend,

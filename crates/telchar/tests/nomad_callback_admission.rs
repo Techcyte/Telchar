@@ -227,6 +227,15 @@ fn postgres_resolver_requires_exact_active_nomad_execution() {
     let derivation_path = "/nix/store/00000000000000000000000000000000-callback.drv";
     telchar::persistence::start_shared_build(database.url(), derivation_path)
         .expect("shared build runs");
+    let attempt = telchar::persistence::read_shared_build_attempt(database.url(), derivation_path)
+        .unwrap()
+        .unwrap();
+    telchar::persistence::set_attempt_output_substitution(
+        database.url(),
+        attempt.attempt_id,
+        telchar::service::config::OutputSubstitution::ForceOff,
+    )
+    .unwrap();
     let trace_context = telchar_telemetry::TraceContext::new(
         Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
         Some("vendor=value".into()),
@@ -259,6 +268,32 @@ fn postgres_resolver_requires_exact_active_nomad_execution() {
         .expect("active execution exists");
     assert_eq!(execution.derivation_path(), Some(derivation_path));
     assert_eq!(execution.trace_context(), &trace_context);
+    assert_eq!(
+        execution.output_substitution(),
+        telchar::service::config::OutputSubstitution::ForceOff
+    );
+    // A new resolver has no process-local execution state or current-config dependency.
+    let restarted = PostgresCallbackExecutionResolver::new(
+        telchar::persistence::Database::connect(database.url()).unwrap(),
+        vec![("nomad-primary".into(), "telchar".into())],
+    )
+    .unwrap();
+    assert_eq!(
+        restarted
+            .resolve(&exact)
+            .unwrap()
+            .unwrap()
+            .output_substitution(),
+        telchar::service::config::OutputSubstitution::ForceOff
+    );
+    assert!(
+        telchar::persistence::set_attempt_output_substitution(
+            database.url(),
+            attempt.attempt_id,
+            telchar::service::config::OutputSubstitution::ForceOn
+        )
+        .is_err()
+    );
     let mut foreign = exact.clone();
     foreign.shared_build_digest = "foreign".to_owned();
     assert!(
@@ -277,6 +312,31 @@ fn postgres_resolver_requires_exact_active_nomad_execution() {
         &json!({"reason": "predecessor terminated"}),
     )
     .expect("execution rotates");
+    let successor =
+        telchar::persistence::read_shared_build_attempt(database.url(), derivation_path)
+            .unwrap()
+            .unwrap();
+    telchar::persistence::set_attempt_output_substitution(
+        database.url(),
+        successor.attempt_id,
+        telchar::service::config::OutputSubstitution::ForceOn,
+    )
+    .unwrap();
+    assert_eq!(
+        telchar::persistence::read_attempt_output_substitution(database.url(), admitted_attempt)
+            .unwrap(),
+        telchar::service::config::OutputSubstitution::ForceOff
+    );
+    let mut next = exact.clone();
+    next.job_id = "job-2".into();
+    assert_eq!(
+        restarted
+            .resolve(&next)
+            .unwrap()
+            .unwrap()
+            .output_substitution(),
+        telchar::service::config::OutputSubstitution::ForceOn
+    );
     assert!(
         telchar::persistence::complete_shared_build_execution(
             database.url(),

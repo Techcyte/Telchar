@@ -447,3 +447,9 @@ requirements, unlike capacity. Queue emptiness is never proof workers are idle:
 wait for running/collecting work and drain before destroying clients. Preserve
 exact backend identities for in-flight recovery; autoscaling must not redirect or
 resubmit active work.
+
+Assigned builds carry the attempt-bound `output_substitution` policy in their
+manifest. Inputs are prepared (including configured substituter fallback), rooted,
+and rechecked before build options apply. `force_off` disables output substitution
+only on the build connection; late missing inputs fail without fetching. This
+requires matching worker binaries/images; gateway-only rollout is insufficient.

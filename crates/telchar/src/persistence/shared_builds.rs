@@ -2478,3 +2478,44 @@ fn parse_log_recovery(value: &str) -> Option<LogRecovery> {
         _ => None,
     }
 }
+
+/// Bind execution policy once to an exact running attempt before backend submission.
+pub fn set_attempt_output_substitution(
+    database: &(impl DatabaseSource + ?Sized),
+    attempt_id: i64,
+    policy: crate::service::config::OutputSubstitution,
+) -> std::io::Result<()> {
+    let mut client = connect(database).map_err(std::io::Error::other)?;
+    let changed = client.execute(
+        "UPDATE shared_build_attempts SET output_substitution=COALESCE(output_substitution,$2) WHERE attempt_id=$1 AND state='running' AND (output_substitution IS NULL OR output_substitution=$2) AND attempt_id=(SELECT max(a.attempt_id) FROM shared_build_attempts a WHERE a.derivation_path=shared_build_attempts.derivation_path)",
+        &[&attempt_id, &policy.as_str()],
+    ).map_err(std::io::Error::other)?;
+    if changed != 1 {
+        return Err(std::io::Error::other(
+            "attempt output policy is unavailable or already bound",
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_attempt_output_substitution(
+    database: &(impl DatabaseSource + ?Sized),
+    attempt_id: i64,
+) -> std::io::Result<crate::service::config::OutputSubstitution> {
+    let value: Option<String> = connect(database)
+        .map_err(std::io::Error::other)?
+        .query_one(
+            "SELECT output_substitution FROM shared_build_attempts WHERE attempt_id=$1",
+            &[&attempt_id],
+        )
+        .map_err(std::io::Error::other)?
+        .get(0);
+    match value.as_deref() {
+        Some("force_on") => Ok(crate::service::config::OutputSubstitution::ForceOn),
+        Some("passthru") => Ok(crate::service::config::OutputSubstitution::Passthru),
+        Some("force_off") => Ok(crate::service::config::OutputSubstitution::ForceOff),
+        _ => Err(std::io::Error::other(
+            "attempt output policy is unavailable",
+        )),
+    }
+}

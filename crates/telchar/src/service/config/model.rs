@@ -992,8 +992,8 @@ impl NomadBackendConfig {
     }
 }
 
-/// Controls gateway pre-build output fetching, never worker input sources.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+/// Controls output fetching at gateway and executors, independently of input preparation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputSubstitution {
     #[default]
@@ -1003,6 +1003,32 @@ pub enum OutputSubstitution {
 }
 
 impl OutputSubstitution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForceOn => "force_on",
+            Self::Passthru => "passthru",
+            Self::ForceOff => "force_off",
+        }
+    }
+    pub fn worker_options(self) -> nix_worker_protocol::WorkerOptions {
+        nix_worker_protocol::WorkerOptions {
+            use_substitutes: self != Self::ForceOff,
+            overrides: vec![
+                (b"builders".to_vec(), Vec::new()),
+                (b"post-build-hook".to_vec(), Vec::new()),
+                (
+                    b"always-allow-substitutes".to_vec(),
+                    if self == Self::ForceOn {
+                        b"true".to_vec()
+                    } else {
+                        b"false".to_vec()
+                    },
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
     pub fn allows_fetch(self, request: &crate::build::BuildRequest) -> io::Result<bool> {
         match self {
             Self::ForceOn => Ok(true),

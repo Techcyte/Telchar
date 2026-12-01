@@ -11,6 +11,7 @@ use telchar::nomad::protocol::{
 
 fn build_specification(derivation: &str, input: &str, output: &str) -> BuildSpecification {
     BuildSpecification {
+        output_substitution: Default::default(),
         derivation_path: derivation.as_bytes().to_vec(),
         outputs: vec![NamedOutput {
             name: b"out".to_vec(),

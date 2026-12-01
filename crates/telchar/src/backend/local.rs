@@ -76,6 +76,17 @@ impl GatewayStoreExecutor {
             output_count = request.build().expected_outputs().len(),
             "gateway Nix daemon operation started"
         );
+        let mut prepared =
+            GatewayStoreConnection::connect_with_timeout(&self.endpoint, request.timeout())?;
+        for path in request.build().input_sources() {
+            prepared.add_temporary_root(path)?;
+        }
+        let valid = prepared.query_valid_paths(request.build().input_sources(), false)?;
+        for path in request.build().input_sources() {
+            if !valid.contains(path) {
+                prepared.ensure_path(path)?;
+            }
+        }
         let mut connection =
             GatewayStoreConnection::connect_with_timeout(&self.endpoint, request.timeout())?;
         let shutdown = connection.shutdown_handle()?;
@@ -110,14 +121,21 @@ impl GatewayStoreExecutor {
         let deadline = Instant::now() + request.timeout();
         let result = std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
-                let result = connection.build_derivation(&daemon_request, &mut |message| {
-                    for chunk in message.chunks(MAXIMUM_BUILD_LOG_CHUNK_BYTES) {
-                        log_sender.send(chunk.to_vec()).map_err(|_| {
-                            io::Error::new(io::ErrorKind::BrokenPipe, "build log receiver closed")
-                        })?;
-                    }
-                    Ok(())
-                });
+                let result = connection.build_derivation_with_policy(
+                    &daemon_request,
+                    request.output_substitution(),
+                    &mut |message| {
+                        for chunk in message.chunks(MAXIMUM_BUILD_LOG_CHUNK_BYTES) {
+                            log_sender.send(chunk.to_vec()).map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "build log receiver closed",
+                                )
+                            })?;
+                        }
+                        Ok(())
+                    },
+                );
                 let _ = result_sender.send(result);
             });
             let result = (|| {

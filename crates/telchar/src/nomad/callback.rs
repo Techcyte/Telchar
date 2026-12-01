@@ -26,6 +26,7 @@ pub struct CallbackExecution {
     derivation_path: Option<String>,
     attempt_id: Option<i64>,
     build_request: Option<crate::build::BuildRequest>,
+    output_substitution: crate::service::config::OutputSubstitution,
     trace_context: telchar_telemetry::TraceContext,
 }
 
@@ -54,6 +55,7 @@ impl CallbackExecution {
             derivation_path: None,
             attempt_id: None,
             build_request: None,
+            output_substitution: Default::default(),
             trace_context: telchar_telemetry::TraceContext::default(),
         })
     }
@@ -68,6 +70,10 @@ impl CallbackExecution {
 
     pub fn build_request(&self) -> Option<&crate::build::BuildRequest> {
         self.build_request.as_ref()
+    }
+
+    pub fn output_substitution(&self) -> crate::service::config::OutputSubstitution {
+        self.output_substitution
     }
 
     pub fn trace_context(&self) -> &telchar_telemetry::TraceContext {
@@ -222,6 +228,10 @@ impl CallbackExecutionResolver for PostgresCallbackExecutionResolver {
             );
             return reject("job does not match current attempt");
         }
+        execution.output_substitution = crate::persistence::read_attempt_output_substitution(
+            &self.database,
+            attempt.attempt_id,
+        )?;
         execution.attempt_id = Some(attempt.attempt_id);
         execution.trace_context = attempt.trace_context;
         execution.derivation_path = Some(build.derivation_path);

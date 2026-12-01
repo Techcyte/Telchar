@@ -59,6 +59,7 @@ pub struct WorkerSession {
     input_source: telchar::service::config::InputSource,
     input_substitution_timeout: std::time::Duration,
     input_backend: String,
+    input_roots: Option<GatewayStoreConnection>,
 }
 
 impl WorkerSession {
@@ -91,6 +92,9 @@ impl WorkerSession {
             .iter()
             .map(|entry| entry.path.as_bytes().to_vec())
             .collect::<Vec<_>>();
+        for path in &paths {
+            store.add_temporary_root(path)?;
+        }
         let mut valid = store.query_valid_paths(&paths, false)?;
         telchar::store::input_source::validate_valid_paths(&paths, &valid)?;
         if self.input_source == telchar::service::config::InputSource::Substituters {
@@ -100,7 +104,6 @@ impl WorkerSession {
                 .cloned()
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
-                drop(store);
                 let timeout = self.input_substitution_timeout.min(
                     self.connection_deadline
                         .saturating_duration_since(Instant::now()),
@@ -113,7 +116,6 @@ impl WorkerSession {
                         "worker input substitution failed; falling back to gateway"
                     );
                 }
-                store = GatewayStoreConnection::connect(&endpoint)?;
                 let substituted = store.query_valid_paths(&missing, false)?;
                 telchar::store::input_source::validate_valid_paths(&missing, &substituted)?;
                 for path in &substituted {
@@ -179,6 +181,7 @@ impl WorkerSession {
             valid_count = valid.paths.len(),
             requested_count = requested.paths.len()
         );
+        self.input_roots = Some(store);
         Ok(requested)
     }
 
@@ -215,7 +218,20 @@ impl WorkerSession {
         let socket = &mut self.socket;
         let protocol = &mut self.protocol;
         let mut sequence = 0_u64;
-        let result = store.build_derivation(&request, &mut |message| {
+        for entry in &self.manifest.paths {
+            store.add_temporary_root(entry.path.as_bytes())?;
+        }
+        let prepared = self
+            .manifest
+            .paths
+            .iter()
+            .map(|entry| entry.path.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        let valid = store.query_valid_paths(&prepared, false)?;
+        if prepared.iter().any(|path| !valid.contains(path)) {
+            return Err(invalid("prepared worker input is unavailable"));
+        }
+        let result = store.build_derivation_with_policy(&request, specification.output_substitution, &mut |message| {
             for chunk in message.chunks(MAXIMUM_AUTHENTICATION_METADATA_BYTES) {
                 tracing::debug!(event = "worker.build.output", sequence, output = %String::from_utf8_lossy(chunk));
                 let frame = Frame::new(
@@ -1192,6 +1208,7 @@ fn receive_negotiated_manifest(
         input_source: telchar::service::config::InputSource::Gateway,
         input_substitution_timeout: std::time::Duration::from_secs(60),
         input_backend: String::new(),
+        input_roots: None,
         socket,
         compression,
         manifest,
@@ -1510,6 +1527,7 @@ mod tests {
         InputManifest {
             derivation_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-build.drv".to_owned(),
             build: telchar::nomad::protocol::BuildSpecification {
+                output_substitution: Default::default(),
                 derivation_path: b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-build.drv".to_vec(),
                 outputs: vec![telchar::nomad::protocol::NamedOutput {
                     name: b"out".to_vec(),
@@ -1885,6 +1903,7 @@ mod tests {
         let manifest = InputManifest {
             derivation_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-build.drv".to_owned(),
             build: telchar::nomad::protocol::BuildSpecification {
+                output_substitution: Default::default(),
                 derivation_path: b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-build.drv".to_vec(),
                 outputs: vec![],
                 input_sources: vec![],

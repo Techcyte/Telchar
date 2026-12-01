@@ -77,6 +77,7 @@ fn manifest(count: usize) -> InputManifest {
     InputManifest {
         derivation_path: derivation_path.clone(),
         build: BuildSpecification {
+            output_substitution: Default::default(),
             derivation_path: derivation_path.into_bytes(),
             outputs: vec![NamedOutput {
                 name: b"out".to_vec(),

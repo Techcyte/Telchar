@@ -225,6 +225,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "speculative_placement_waits",
         sql: include_str!("../../migrations/0042_speculative_placement_waits.sql"),
     },
+    Migration {
+        version: 43,
+        name: "attempt_output_substitution",
+        sql: include_str!("../../migrations/0043_attempt_output_substitution.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

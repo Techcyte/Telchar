@@ -259,7 +259,7 @@ mod build_request_support {
 }
 
 #[test]
-fn per_build_backend_objects_share_worker_across_completed_build_derivations() {
+fn pooled_workers_prepare_inputs_but_each_build_has_fresh_options_connection() {
     let fixture = Fixture::new();
     let daemon = fixture
         ._nix
@@ -274,7 +274,7 @@ fn per_build_backend_objects_share_worker_across_completed_build_derivations() {
     let peer = fixture._root.path().join("worker.py");
     std::fs::write(&peer, include_str!("../../../tests/fixtures/ssh_worker.py")).unwrap();
     std::fs::write(fixture.config.ssh_program(), format!("#!/bin/sh\nexport SSH_TEST_RECEIPTS={receipts:?}\nexport SSH_TEST_DROP={drop_marker:?}\nexec python3 {peer:?}\n")).unwrap();
-    let mut original = None;
+    let mut previous_build = None;
     for _ in 0..2 {
         let mut backend = StaticSshBackend::with_connections(
             fixture.config.clone(),
@@ -292,16 +292,16 @@ fn per_build_backend_objects_share_worker_across_completed_build_derivations() {
         let state = fixture.pool.inner.lock().unwrap();
         assert_eq!(state.idle.len(), 1);
         let child = state.idle[0].control.child.lock().unwrap().id();
-        assert_eq!(
-            *original.get_or_insert(child),
-            child,
-            "reconstruction must not lose shared host pool: {}",
-            std::fs::read_to_string(&receipts).unwrap()
-        );
+        if let Some(previous) = previous_build.replace(child) {
+            assert_ne!(
+                previous, child,
+                "build options must not leak from preparation connection"
+            );
+        }
     }
     assert_eq!(
         std::fs::read_to_string(&receipts).unwrap(),
-        "connect\nbuild\nbuild\n"
+        "connect\nconnect\nbuild\nconnect\nbuild\n"
     );
     std::fs::write(&drop_marker, "drop after receiving BuildDerivation").unwrap();
     let mut backend = StaticSshBackend::with_connections(
@@ -317,7 +317,7 @@ fn per_build_backend_objects_share_worker_across_completed_build_derivations() {
     );
     assert_eq!(
         std::fs::read_to_string(&receipts).unwrap(),
-        "connect\nbuild\nbuild\nbuild\n",
+        "connect\nconnect\nbuild\nconnect\nbuild\nconnect\nbuild\n",
         "active drop must not reconnect or resend BuildDerivation"
     );
     assert_eq!(fixture.pool.inner.lock().unwrap().occupied, 0);

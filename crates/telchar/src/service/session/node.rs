@@ -651,6 +651,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                 return Err(error.into());
             }
         };
+    execution.set_output_substitution(output_substitution);
     execution.set_request_backend_counts(request_backend_counts);
     execution.set_input_closure(closure)?;
     execution.set_store_local_inputs(local_paths);
@@ -1007,6 +1008,20 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                             error.failure(),
                                         ))
                                     })?;
+                                    let policy_attempt =
+                                        crate::persistence::read_shared_build_attempt(
+                                            database,
+                                            derivation_path,
+                                        )
+                                        .map_err(io::Error::other)?
+                                        .ok_or_else(
+                                            || io::Error::other("execution attempt unavailable"),
+                                        )?;
+                                    crate::persistence::set_attempt_output_substitution(
+                                        database,
+                                        policy_attempt.attempt_id,
+                                        output_substitution,
+                                    )?;
                                     if let Some(inputs) = &speculative {
                                         let attempt =
                                             crate::persistence::read_shared_build_attempt(

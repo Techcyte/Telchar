@@ -271,7 +271,9 @@ See the [roadmap](roadmap.md) for proposals.
 
 Before dispatching an admitted build, the gateway reuses locally valid outputs.
 For missing outputs, `output_substitution` selects force-on (default), recipe
-`allowSubstitutes` passthrough or force-off for the gateway `EnsurePath` step.
-This does not change identity, cache trust, worker input source policy or backend
-Nix substitution after dispatch. Normal output validation and completion gates
+`allowSubstitutes` passthrough or force-off for gateway and executor output
+substitution. Execution policy is persisted once per exact attempt, outside recipe
+identity. Executors prepare and retain inputs before applying build-connection
+options; force-off never implicitly fetches late missing inputs. Worker input
+sources and cache trust remain unchanged. Normal output validation and completion gates
 apply regardless of the source. See [operations](operations.md#gateway-pre-build-output-substitution).

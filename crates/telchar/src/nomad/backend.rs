@@ -616,8 +616,22 @@ impl NomadClient {
                 )
             })?;
         }
+        crate::persistence::set_attempt_output_substitution(
+            database,
+            attempt.attempt_id,
+            execution.output_substitution(),
+        )?;
         let mut attempt_count = 1_usize;
         let result = loop {
+            let active_attempt =
+                crate::persistence::read_shared_build_attempt(database, derivation_path)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| io::Error::other("Nomad attempt unavailable"))?;
+            crate::persistence::set_attempt_output_substitution(
+                database,
+                active_attempt.attempt_id,
+                execution.output_substitution(),
+            )?;
             if !shared_builds.callback_available() {
                 break Err(io::Error::new(
                     io::ErrorKind::WouldBlock,

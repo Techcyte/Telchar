@@ -124,7 +124,10 @@ fn wire_request(build: &BuildSpecification) -> Vec<u8> {
             string(&mut wire, value);
         }
     }
-    integer(&mut wire, 0);
+    integer(&mut wire, build.input_sources.len() as u64);
+    for path in &build.input_sources {
+        string(&mut wire, path);
+    }
     string(&mut wire, build.system.as_bytes());
     string(&mut wire, &build.builder);
     integer(&mut wire, build.arguments.len() as u64);
@@ -217,9 +220,8 @@ fn worker_build_outcome(
     let info = telchar::store::daemon::GatewayStoreConnection::connect(&endpoint)
         .unwrap()
         .query_path_info(&build.derivation_path)
-        .unwrap()
         .unwrap();
-    let entry = PathManifestEntry {
+    let entry = info.map(|info| PathManifestEntry {
         signatures: Vec::new(),
         path: String::from_utf8(build.derivation_path.clone()).unwrap(),
         nar_hash: info.nar_hash_hex().to_owned(),
@@ -229,7 +231,31 @@ fn worker_build_outcome(
         content_address: info
             .content_address()
             .map(|value| String::from_utf8(value.to_vec()).unwrap()),
-    };
+    });
+    let endpoint_store = GatewayStoreEndpoint::parse(uri).unwrap();
+    for path in &build.input_sources {
+        telchar::store::daemon::GatewayStoreConnection::connect(&endpoint_store)
+            .unwrap()
+            .ensure_path(path)
+            .unwrap();
+    }
+    let mut closure = telchar::store::closure::GatewayStoreClosureBackend::new(endpoint_store);
+    let input_paths = telchar::store::closure::StoreClosureBackend::input_closure(
+        &mut closure,
+        &build.input_sources,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|path| PathManifestEntry {
+        signatures: vec![],
+        path: path.store_path,
+        nar_hash: path.nar_hash,
+        nar_size: path.nar_size,
+        references: path.references,
+        deriver: path.deriver,
+        content_address: path.content_address,
+    })
+    .collect::<Vec<_>>();
     let builtin = build.system == "builtin";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("ws://{}/callback", listener.local_addr().unwrap());
@@ -240,11 +266,12 @@ fn worker_build_outcome(
             .unwrap();
         let mut socket = tungstenite::accept_hdr(stream, select_protocol).unwrap();
         socket.read().unwrap();
-        let paths = if build.system == "builtin" {
-            vec![]
-        } else {
-            vec![entry]
-        };
+        let mut paths = input_paths;
+        if build.system != "builtin"
+            && let Some(entry) = entry
+        {
+            paths.push(entry);
+        }
         let manifest = InputManifest {
             derivation_path: String::from_utf8(build.derivation_path.clone()).unwrap(),
             outputs: vec![String::from_utf8(build.outputs[0].path.clone()).unwrap()],
@@ -319,6 +346,7 @@ fn worker_build_outcome(
         }
     });
     let values = BTreeMap::from([
+        ("TELCHAR_INPUT_SOURCE", "substituters"),
         ("TELCHAR_TRANSFER_ENDPOINT", endpoint.as_str()),
         ("TELCHAR_NIX_STORE_URI", uri),
         ("TELCHAR_TRANSFER_CHUNK_BYTES", "262144"),
@@ -343,7 +371,25 @@ fn worker_build_outcome(
     let config =
         WorkerConfig::from_lookup(|name| values.get(name).map(|value| value.to_string())).unwrap();
     let mut session = receive_manifest(&config).unwrap();
-    session.resolve_inputs(uri).unwrap();
+    if session.manifest().build.output_substitution
+        == telchar::service::config::OutputSubstitution::ForceOff
+    {
+        for path in &session.manifest().build.input_sources {
+            let deleted = Command::new("nix-store")
+                .args([
+                    "--store",
+                    "local",
+                    "--delete",
+                    "--ignore-liveness",
+                    std::str::from_utf8(path).unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(deleted.status.success(), "{deleted:?}");
+            assert!(!Path::new(std::str::from_utf8(path).unwrap()).exists());
+        }
+    }
+    assert!(session.resolve_inputs(uri).unwrap().paths.is_empty());
     let mut expected_signatures = Vec::new();
     match (session.build(uri), failure) {
         (Ok(result), _) if !result.outputs().is_empty() => {
@@ -829,4 +875,273 @@ print('# decline-permanently', file=sys.stderr, flush=True)
         fs::read_to_string(&publication_marker).unwrap(),
         "published\npublished\n"
     );
+}
+
+#[test]
+fn force_off_prepares_cold_cached_inputs_but_executes_cached_outputs() {
+    use telchar::service::config::OutputSubstitution;
+    let Some(root) = std::env::var_os("TELCHAR_EXECUTION_ROOT") else {
+        let output = Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/test-execution-store.sh"
+            ))
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "force_off_prepares_cold_cached_inputs_but_executes_cached_outputs",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        return;
+    };
+    let root = PathBuf::from(root);
+    command(&["nix-store", "--store", "local", "--init"]);
+    let input_file = root.join("cold-input");
+    fs::write(&input_file, b"input-from-cache").unwrap();
+    let input = command(&[
+        "nix-store",
+        "--store",
+        "local",
+        "--add",
+        input_file.to_str().unwrap(),
+    ]);
+    let mut builds = Vec::new();
+    for backend in ["local", "ssh", "worker"] {
+        let name = format!("policy-{backend}");
+        let expression = format!(
+            r#"derivation {{ name = "{name}"; system = builtins.currentSystem; builder = "/bin/sh"; allowSubstitutes = false; input = builtins.storePath "{input}"; args = [ "-c" "printf executed > $out" ]; }}"#
+        );
+        let build = instantiate_expression(&name, &expression);
+        // Seed the exact target in a reachable cache; result status must still be Built.
+        let seeded = Command::new("nix-store")
+            .args([
+                "--store",
+                "local",
+                "--realise",
+                std::str::from_utf8(&build.derivation_path).unwrap(),
+                "--option",
+                "max-jobs",
+                "1",
+                "--option",
+                "builders",
+                "",
+            ])
+            .output()
+            .unwrap();
+        assert!(seeded.status.success(), "{seeded:?}");
+        builds.push(build);
+    }
+    let cache = root.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let cache_uri = format!("file://{}", cache.display());
+    let mut copy = Command::new("nix");
+    copy.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "copy",
+        "--from",
+        "local",
+        "--to",
+        &cache_uri,
+        &input,
+    ]);
+    for build in &builds {
+        copy.arg(std::str::from_utf8(&build.outputs[0].path).unwrap());
+    }
+    let copied = copy.output().unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    // Drop fixture drv roots/registrations before making inputs cold. The executor
+    // receives the admitted BasicDerivation, not a reconstruction or remote drv read.
+    for build in &builds {
+        let name = build
+            .environment
+            .iter()
+            .find(|(name, _)| name == b"name")
+            .unwrap()
+            .1
+            .clone();
+        fs::remove_file(root.join(std::str::from_utf8(&name).unwrap())).unwrap();
+        let deleted = Command::new("nix-store")
+            .args([
+                "--store",
+                "local",
+                "--delete",
+                std::str::from_utf8(&build.derivation_path).unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(deleted.status.success(), "{deleted:?}");
+    }
+    let config = format!(
+        "{}\nmax-jobs = 1\nsubstituters = {cache_uri}\nrequire-sigs = false\n",
+        std::env::var("NIX_CONFIG").unwrap()
+    );
+    let log = root.join("daemon.log");
+    let child = Command::new("nix-daemon")
+        .env("NIX_CONFIG", &config)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child, log);
+    let socket = PathBuf::from(std::env::var_os("NIX_DAEMON_SOCKET_PATH").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let uri = format!("unix://{}", socket.display());
+    let endpoint = GatewayStoreEndpoint::parse(&uri).unwrap();
+    for (backend, mut build) in ["local", "ssh", "worker"].into_iter().zip(builds) {
+        let output = std::str::from_utf8(&build.outputs[0].path)
+            .unwrap()
+            .to_owned();
+        let mut closure_backend =
+            telchar::store::closure::GatewayStoreClosureBackend::new(endpoint.clone());
+        let retained = telchar::store::closure::StoreClosureBackend::input_closure(
+            &mut closure_backend,
+            &build.input_sources,
+        )
+        .unwrap();
+        let deleted = Command::new("nix-store")
+            .args(["--store", "local", "--delete", &output])
+            .output()
+            .unwrap();
+        assert!(deleted.status.success(), "{deleted:?}");
+        // The input is needed by retained drv roots. In this isolated store remove only
+        // its fixture root relationship while deleting the cold input explicitly.
+        let delete = Command::new("nix-store")
+            .args(["--store", "local", "--delete", "--ignore-liveness", &input])
+            .output()
+            .unwrap();
+        assert!(delete.status.success(), "{delete:?}");
+        assert!(!Path::new(&input).exists());
+        assert!(!Path::new(&output).exists());
+        build.output_substitution = OutputSubstitution::ForceOff;
+        // A late missing input on the build-only connection fails even though its
+        // narinfo is reachable: no implicit EnsurePath or substitute re-enable.
+        let outputs = build
+            .outputs
+            .iter()
+            .map(|out| BuildDerivationOutputRequest {
+                name: &out.name,
+                path: &out.path,
+                hash_algorithm: &out.hash_algorithm,
+                hash: &out.hash,
+            })
+            .collect::<Vec<_>>();
+        let wire = BuildDerivationClientRequest {
+            drv_path: &build.derivation_path,
+            outputs: &outputs,
+            input_sources: &build.input_sources,
+            platform: build.system.as_bytes(),
+            builder: &build.builder,
+            arguments: &build.arguments,
+            environment: &build.environment,
+        };
+        let error = telchar::store::daemon::GatewayStoreConnection::connect_for_build(&endpoint)
+            .unwrap()
+            .build_derivation_with_policy(&wire, OutputSubstitution::ForceOff, &mut |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!Path::new(&input).exists());
+        if backend == "worker" {
+            // Input-source=substituters runs on a separate connection, before force_off.
+            worker_build_outcome(build.clone(), &uri, None, BuildOutcome::Built);
+            for (policy, expected) in [
+                (OutputSubstitution::ForceOn, BuildOutcome::AlreadyValid),
+                (OutputSubstitution::Passthru, BuildOutcome::Built),
+            ] {
+                let deleted = Command::new("nix-store")
+                    .args(["--store", "local", "--delete", &output])
+                    .output()
+                    .unwrap();
+                assert!(deleted.status.success(), "{deleted:?}");
+                build.output_substitution = policy;
+                worker_build_outcome(build.clone(), &uri, None, expected);
+            }
+        } else {
+            let kind = if backend == "local" {
+                BackendKind::Local
+            } else {
+                BackendKind::StaticSsh
+            };
+            let request = admit(&build, kind);
+            let mut execution =
+                BuildExecution::new(backend, &request, Duration::from_secs(20)).unwrap();
+            execution.set_output_substitution(OutputSubstitution::ForceOff);
+            execution.set_input_closure(retained).unwrap();
+            let mut executor: Box<dyn BuildBackend> = if backend == "local" {
+                Box::new(GatewayStoreExecutor::new(endpoint.clone()))
+            } else {
+                let identity = root.join("identity");
+                fs::write(&identity, "fixture").unwrap();
+                fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+                let hosts = root.join("known-hosts");
+                fs::write(&hosts, "fixture ssh-ed25519 AAAA\n").unwrap();
+                let transport = root.join("ssh-transport");
+                fs::write(&transport,format!("#!/bin/sh\nexport NIX_REMOTE=local\nexport NIX_CONFIG='{config}'\nexec nix-daemon --stdio\n")).unwrap();
+                fs::set_permissions(&transport, fs::Permissions::from_mode(0o700)).unwrap();
+                let path = root.join("policy.toml");
+                fs::write(&path,format!("route_trivial_local = false\n[[backends.ssh]]\nssh_user='builder'\nidentity_file='{}'\nknown_hosts_file='{}'\nssh_program='{}'\ninput_source='substituters'\n[backends.ssh.pool]\nsource='static'\n[backends.ssh.pool.fixture]\naddress='fixture'\n",identity.display(),hosts.display(),transport.display())).unwrap();
+                let config = ServiceConfig::load_with_environment(&path, |_| None).unwrap();
+                Box::new(StaticSshBackend::new(
+                    config.static_ssh_backends()[0].clone(),
+                    endpoint.clone(),
+                    telchar::service::transfer_limits::ObjectAdmissionState::new(
+                        &Default::default(),
+                    ),
+                ))
+            };
+            let result = executor.execute(&execution).unwrap();
+            assert_eq!(result.status(), telchar::backend::BuildStatus::Built);
+            drop(executor);
+            for (policy, expected) in [
+                (
+                    OutputSubstitution::ForceOn,
+                    telchar::backend::BuildStatus::AlreadyValid,
+                ),
+                (
+                    OutputSubstitution::Passthru,
+                    telchar::backend::BuildStatus::Built,
+                ),
+            ] {
+                let deleted = Command::new("nix-store")
+                    .args(["--store", "local", "--delete", &output])
+                    .output()
+                    .unwrap();
+                assert!(deleted.status.success(), "{deleted:?}");
+                execution.set_output_substitution(policy);
+                let mut executor: Box<dyn BuildBackend> = if backend == "local" {
+                    Box::new(GatewayStoreExecutor::new(endpoint.clone()))
+                } else {
+                    let config =
+                        ServiceConfig::load_with_environment(&root.join("policy.toml"), |_| None)
+                            .unwrap();
+                    Box::new(StaticSshBackend::new(
+                        config.static_ssh_backends()[0].clone(),
+                        endpoint.clone(),
+                        telchar::service::transfer_limits::ObjectAdmissionState::new(
+                            &Default::default(),
+                        ),
+                    ))
+                };
+                assert_eq!(
+                    executor.execute(&execution).unwrap().status(),
+                    expected,
+                    "{backend} {policy:?}"
+                );
+            }
+        }
+        assert!(
+            Path::new(&input).exists(),
+            "{backend} failed to prepare cold cached input"
+        );
+        assert_eq!(fs::read(output).unwrap(), b"executed");
+    }
 }

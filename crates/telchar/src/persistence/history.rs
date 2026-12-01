@@ -180,7 +180,7 @@ fn history_snapshot(transaction: &mut DatabaseTransaction<'_>, path: &str) -> io
         ),
         (
             "attempts",
-            "SELECT row_to_json(record)::text FROM (SELECT attempt_id, derivation_path, ordinal, backend_name, backend_kind, backend_execution_id, state, created_at, started_at, collecting_at, completed_at, traceparent, tracestate FROM shared_build_attempts WHERE derivation_path = $1 ORDER BY ordinal LIMIT $2) record",
+            "SELECT row_to_json(record)::text FROM (SELECT attempt_id, derivation_path, ordinal, backend_name, backend_kind, backend_execution_id, state, created_at, started_at, collecting_at, completed_at, traceparent, tracestate, output_substitution FROM shared_build_attempts WHERE derivation_path = $1 ORDER BY ordinal LIMIT $2) record",
         ),
         (
             "outcomes",

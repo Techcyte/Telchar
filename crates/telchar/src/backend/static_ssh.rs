@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use nix_worker_protocol::{
     AddToStoreNarInfo, BuildDerivationClientRequest, BuildDerivationOutputRequest,
-    WorkerBuildStatus, WorkerClient, WorkerOptions, WorkerPathInfo,
+    WorkerBuildStatus, WorkerClient, WorkerPathInfo,
 };
 
 use crate::backend::{BuildBackend, BuildExecution, BuildResult, BuildStatus, OutputTrust};
@@ -425,6 +425,20 @@ fn execute_remote_build(
         .map(|path| path.store_path.as_bytes().to_vec())
         .collect::<Vec<_>>();
     let missing_started = Instant::now();
+    {
+        let remote = lease
+            .connection
+            .as_mut()
+            .expect("prepared connection")
+            .remote
+            .as_mut()
+            .expect("connected worker");
+        remote
+            .set_options(&crate::service::config::OutputSubstitution::Passthru.worker_options())?;
+        for path in &closure_paths {
+            remote.add_temporary_root(path)?;
+        }
+    }
     let inputs = select_remote_inputs(lease, config, active, &closure)?;
     let remote = lease
         .connection
@@ -441,6 +455,9 @@ fn execute_remote_build(
         return Err(io::Error::other(
             "speculative input is unavailable on the producing store",
         ));
+    }
+    for path in &closure_paths {
+        remote.add_temporary_root(path)?;
     }
     tracing::debug!(
         event = "backend.static_ssh.inputs.selected",
@@ -571,14 +588,28 @@ fn execute_remote_build(
         output_count = outputs.len(),
         "static SSH worker protocol operation started"
     );
+    // Keep preparation roots live while using a distinct connection for build options.
+    let _prepared_inputs = lease.connection.take().expect("prepared inputs");
+    pool::Connection::prepare(lease, config, active)?;
+    let remote = lease
+        .connection
+        .as_mut()
+        .expect("build connection")
+        .remote
+        .as_mut()
+        .expect("connected worker");
+    for path in &closure_paths {
+        remote.add_temporary_root(path)?;
+    }
+    let valid = remote.query_valid_paths(&closure_paths, false)?;
+    if closure_paths.iter().any(|path| !valid.contains(path)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "prepared SSH input is unavailable",
+        ));
+    }
     remote
-        .set_options(&WorkerOptions {
-            overrides: vec![
-                (b"builders".to_vec(), Vec::new()),
-                (b"post-build-hook".to_vec(), Vec::new()),
-            ],
-            ..WorkerOptions::default()
-        })
+        .set_options(&execution.output_substitution().worker_options())
         .map_err(|_| io::Error::other("static SSH execution options failed"))?;
     let remote_result =
         remote.build_derivation(&request, &mut |message| send_logs(logs, message))?;

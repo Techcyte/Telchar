@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use nix_worker_protocol::{
     AddToStoreNarInfo, BuildDerivationClientRequest, WorkerBuildResult, WorkerClient,
-    WorkerClientProfile, WorkerMissingPaths, WorkerOptions, WorkerPathInfo,
+    WorkerClientProfile, WorkerMissingPaths, WorkerPathInfo,
 };
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -222,14 +222,36 @@ impl GatewayStoreConnection {
         request: &BuildDerivationClientRequest<'_>,
         logs: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<WorkerBuildResult> {
+        self.build_derivation_with_policy(
+            request,
+            crate::service::config::OutputSubstitution::ForceOn,
+            logs,
+        )
+    }
+
+    pub fn build_derivation_with_policy(
+        &mut self,
+        request: &BuildDerivationClientRequest<'_>,
+        policy: crate::service::config::OutputSubstitution,
+        logs: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<WorkerBuildResult> {
+        // Inputs are prepared first. Build-connection roots survive until this connection closes.
+        for path in request.input_sources {
+            self.add_temporary_root(path)?;
+        }
+        let valid = self.query_valid_paths(request.input_sources, false)?;
+        if request
+            .input_sources
+            .iter()
+            .any(|path| !valid.contains(path))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "prepared build input is unavailable",
+            ));
+        }
         super::telemetry::run("set_options", || {
-            self.client.set_options(&WorkerOptions {
-                overrides: vec![
-                    (b"builders".to_vec(), Vec::new()),
-                    (b"post-build-hook".to_vec(), Vec::new()),
-                ],
-                ..WorkerOptions::default()
-            })
+            self.client.set_options(&policy.worker_options())
         })
         .map_err(|_| io::Error::other("gateway Nix daemon execution options failed"))?;
         super::telemetry::run("build_derivation", || {

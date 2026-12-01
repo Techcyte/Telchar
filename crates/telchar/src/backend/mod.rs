@@ -779,6 +779,7 @@ fn valid_component(value: &str, maximum_bytes: usize) -> bool {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildExecution<'a> {
+    output_substitution: crate::service::config::OutputSubstitution,
     request_id: &'a str,
     build: &'a BuildRequest,
     timeout: Duration,
@@ -808,6 +809,7 @@ impl<'a> BuildExecution<'a> {
             ));
         }
         Ok(Self {
+            output_substitution: Default::default(),
             request_id,
             build,
             timeout,
@@ -819,6 +821,13 @@ impl<'a> BuildExecution<'a> {
             store_local_inputs: std::collections::BTreeSet::new(),
             trace_context: telchar_telemetry::TraceContext::default(),
         })
+    }
+
+    pub fn output_substitution(&self) -> crate::service::config::OutputSubstitution {
+        self.output_substitution
+    }
+    pub fn set_output_substitution(&mut self, policy: crate::service::config::OutputSubstitution) {
+        self.output_substitution = policy;
     }
 
     pub fn request_id(&self) -> &str {

@@ -86,3 +86,36 @@ fn malformed_structured_allow_substitutes_cannot_silently_enable_passthru_fetch(
     assert!(OutputSubstitution::ForceOn.allows_fetch(&request).unwrap());
     assert!(!OutputSubstitution::ForceOff.allows_fetch(&request).unwrap());
 }
+
+#[test]
+fn executor_options_control_only_assigned_build_substitution_and_never_identity() {
+    for (policy, substitutes, always) in [
+        (OutputSubstitution::ForceOn, true, b"true".as_slice()),
+        (OutputSubstitution::Passthru, true, b"false".as_slice()),
+        (OutputSubstitution::ForceOff, false, b"false".as_slice()),
+    ] {
+        let options = policy.worker_options();
+        assert_eq!(options.use_substitutes, substitutes);
+        assert_eq!(
+            options
+                .overrides
+                .iter()
+                .find(|(name, _)| name == b"always-allow-substitutes")
+                .unwrap()
+                .1,
+            always
+        );
+        assert_eq!(options.overrides.len(), 3);
+        for key in [b"builders".as_slice(), b"post-build-hook".as_slice()] {
+            assert!(
+                options
+                    .overrides
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
+    }
+}

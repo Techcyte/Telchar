@@ -283,19 +283,32 @@ without logging cache URLs or credentials.
 output_substitution = "force_on" # default; "passthru" or "force_off"
 ```
 
-This startup-only gateway policy controls Telchar's pre-build output `EnsurePath`
-step, not cache URLs, cache credentials, worker input fetching or recipe identity.
+This startup-only policy controls Telchar's pre-build output `EnsurePath` step
+and the assigned local, static SSH and Nomad executor's build connection. It does
+not change cache URLs, credentials, trust, recipe bytes or request identity.
 `force_on` attempts substitution regardless of recipe `allowSubstitutes`.
 `passthru` honors flat and structured `__json` recipe attributes, with absence
-allowing substitution. `force_off` skips this pre-build fetch. All three modes
+allowing substitution. `force_off` skips this pre-build fetch and disables Nix
+substitution on the build connection. All three modes
 reuse already-valid local outputs and retain normal integrity checks, hooks and
 publication rules. A miss falls through to backend dispatch.
 
-**This is not a rebuild guarantee.** After dispatch, the backend Nix daemon may
-independently substitute according to its own configuration and recipe semantics.
-Telchar does not rewrite recipe attributes or backend `SetOptions` to enforce this
-setting. Durable validated results, valid plain-path responses and stored graph
-pruning remain reusable; they do not fetch output cache objects through this step.
+Executors prepare inputs first using the configured input-source policy:
+substitution and gateway upload fallback remain allowed during this explicit phase.
+All admitted inputs are rooted and rechecked without fetching before execution.
+Only then does the build connection set `substitute=false` and
+`always-allow-substitutes=false` for `force_off`. A missing input fails; execution
+never re-enables substitution or falls back to an output fetch. `force_on` sets
+`always-allow-substitutes=true`; `passthru` leaves the recipe in control with that
+override false. No derivation attributes are rewritten. The selected policy is
+bound once to the durable exact attempt; restart/config changes cannot change an
+already-owned attempt or its followers.
+
+**This is not a rebuild/check mode or a ban on all cache traffic.** To benchmark
+execution with `force_off`, use a cold target: already-valid outputs, durable
+validated Telchar results, valid plain-path responses and stored graph pruning
+remain reusable. Input preparation can still fetch cached inputs. No automatic
+cache deletion or check/rebuild is performed.
 Explicit client `EnsurePath` and substitution-enabled validity operations are
 separate store-transfer requests, not controlled by this build policy. Configure
 trusted cache sources on the relevant Nix daemon as before. Changing this policy
