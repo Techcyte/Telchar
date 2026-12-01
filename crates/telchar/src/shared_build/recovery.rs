@@ -654,6 +654,31 @@ fn complete_recovered_success(
     retention: Duration,
     outputs: &mut dyn SharedBuildOutputStore,
 ) -> io::Result<bool> {
+    let attempt = persistence::read_shared_build_attempt(database, &build.derivation_path)
+        .map_err(io::Error::other)?;
+    if attempt.as_ref().is_some_and(|attempt| {
+        attempt.backend_execution_id != build.backend_execution_id
+            || attempt.backend_name != build.backend_name
+            || attempt.backend_kind != build.backend_kind
+    }) {
+        return Err(io::Error::other("recovered attempt identity changed"));
+    }
+    let lock = super::completion::finalization_lock(&build.derivation_path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let current = super::completion::read_finalizing_attempt(
+        database,
+        &build.derivation_path,
+        attempt.as_ref().map(|attempt| attempt.attempt_id),
+    )?;
+    if current.request_digest != build.request_digest || current.created_at != build.created_at {
+        return Err(io::Error::other("recovered build identity changed"));
+    }
+    match current.state {
+        SharedBuildState::Succeeded => return Ok(true),
+        SharedBuildState::Failed => return Ok(false),
+        _ => {}
+    }
+    let build = &current;
     let request = build
         .build_request
         .as_ref()
@@ -735,6 +760,21 @@ fn complete_recovery_failure(
     build: &SharedBuild,
     retention: Duration,
 ) -> io::Result<()> {
+    let attempt = persistence::read_shared_build_attempt(database, &build.derivation_path)
+        .map_err(io::Error::other)?;
+    let lock = super::completion::finalization_lock(&build.derivation_path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let current = super::completion::read_finalizing_attempt(
+        database,
+        &build.derivation_path,
+        attempt.as_ref().map(|attempt| attempt.attempt_id),
+    )?;
+    if matches!(
+        current.state,
+        SharedBuildState::Succeeded | SharedBuildState::Failed
+    ) {
+        return Ok(());
+    }
     persistence::complete_shared_build_failure(
         database,
         &build.derivation_path,

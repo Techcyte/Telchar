@@ -24,30 +24,45 @@ const TEST: &str = "rendered_environment_connects_real_worker_and_callback";
 
 #[test]
 fn rendered_environment_connects_real_worker_and_callback() {
-    connected_callback(None, "zstd", false);
+    connected_callback(None, "zstd", false, false);
 }
 
 #[test]
 fn admitted_predecessor_output_cannot_complete_successor() {
-    connected_callback(Some(false), "zstd", false);
+    connected_callback(Some(false), "zstd", false, false);
 }
 
 #[test]
 fn admitted_predecessor_failure_cannot_fail_successor() {
-    connected_callback(Some(true), "zstd", false);
+    connected_callback(Some(true), "zstd", false, false);
 }
 
 #[test]
 fn rendered_environment_connects_uncompressed_real_worker_and_callback() {
-    connected_callback(None, "none", false);
+    connected_callback(None, "none", false, false);
 }
 
 #[test]
 fn output_hook_failure_blocks_real_nomad_callback_success_and_publication() {
-    connected_callback(None, "zstd", true);
+    connected_callback(None, "zstd", true, false);
 }
 
-fn connected_callback(failed_build: Option<bool>, compression: &str, output_hook_failure: bool) {
+#[test]
+fn adopted_recovery_waits_for_callback_output_hook_success() {
+    connected_callback(None, "zstd", false, true);
+}
+
+#[test]
+fn adopted_recovery_waits_for_callback_output_hook_failure() {
+    connected_callback(None, "zstd", true, true);
+}
+
+fn connected_callback(
+    failed_build: Option<bool>,
+    compression: &str,
+    output_hook_failure: bool,
+    concurrent_recovery: bool,
+) {
     let stale = failed_build.is_some();
     if std::env::var_os("TELCHAR_WORKER_TEST_STORE_URI").is_none() {
         let database = telchar_test_support::postgres::PostgresFixture::start();
@@ -71,6 +86,8 @@ fn connected_callback(failed_build: Option<bool>, compression: &str, output_hook
                     Some(false) => {
                         "admitted_predecessor_output_cannot_complete_successor"
                     }
+                    None if concurrent_recovery && output_hook_failure => "adopted_recovery_waits_for_callback_output_hook_failure",
+                    None if concurrent_recovery => "adopted_recovery_waits_for_callback_output_hook_success",
                     None if output_hook_failure => "output_hook_failure_blocks_real_nomad_callback_success_and_publication",
                     None if compression == "none" => "rendered_environment_connects_uncompressed_real_worker_and_callback",
                     None => TEST,
@@ -81,7 +98,7 @@ fn connected_callback(failed_build: Option<bool>, compression: &str, output_hook
             .status()
             .unwrap();
         assert!(status.success());
-        if output_hook_failure {
+        if output_hook_failure || concurrent_recovery {
             return;
         }
         if stale {
@@ -380,22 +397,99 @@ uri = "{worker_store_uri}"
     let build_key = request.shared_build_key();
     let _leader = registry.acquire(&build_key);
     let processed = root.join("processed-outputs");
+    let release_hook = root.join("release-hook");
+    let hook_command = format!(
+        "cat >> \"$1\"; {}{}",
+        if concurrent_recovery {
+            "while [ ! -e \"$2\" ]; do sleep 0.01; done; "
+        } else {
+            ""
+        },
+        if output_hook_failure {
+            "exit 7"
+        } else {
+            "true"
+        }
+    );
     let output_hook = telchar::service::output_hook::OutputHook::new(
         "/bin/sh",
         [
             "-c",
-            if output_hook_failure {
-                "cat > \"$1\"; exit 7"
-            } else {
-                "cat > \"$1\""
-            },
+            &hook_command,
             "output",
             processed.to_str().unwrap(),
+            release_hook.to_str().unwrap(),
         ],
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         1024,
     )
     .unwrap();
+    let recovery_hook = output_hook.clone();
+    let recovery_thread = if concurrent_recovery {
+        let database = hook_delivery_database.clone();
+        let endpoint = endpoint.clone();
+        let runtime = hook_delivery_store.clone();
+        let processed = processed.clone();
+        Some(std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while std::fs::read(&processed).unwrap_or_default().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "callback did not enter output hook"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let build = db::read_shared_build(&database, drv).unwrap().unwrap();
+            assert_eq!(build.state, db::SharedBuildState::Collecting);
+            let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+            let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+            let database_for_recovery = database.clone();
+            let recovery = std::thread::spawn(move || {
+                let mut outputs = ObservedRecoveryOutputs {
+                    inner: telchar::shared_build::recovery::GatewaySharedBuildOutputStore::new(
+                        endpoint,
+                    )
+                    .hook_delivery_retention(runtime.retention().unwrap())
+                    .output_hook(Some(recovery_hook)),
+                    checked: checked_tx,
+                };
+                let result = telchar::shared_build::recovery::reconcile_shared_builds(
+                    &database_for_recovery,
+                    Duration::from_secs(60),
+                    vec![build],
+                    &mut outputs,
+                    &mut MonitoringBackend,
+                );
+                finished_tx.send(result).unwrap();
+            });
+            checked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                finished_rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err()
+            );
+            let invocations = std::fs::read_to_string(&processed).unwrap().lines().count();
+            // Release even on the red path so neither callback nor recovery is stranded.
+            std::fs::write(release_hook, b"release").unwrap();
+            let outcome = finished_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            recovery.join().unwrap();
+            assert_eq!(
+                invocations, 1,
+                "callback and recovery ran concurrent output hooks"
+            );
+            assert_eq!(outcome.succeeded, usize::from(!output_hook_failure));
+            assert_eq!(outcome.failed, usize::from(output_hook_failure));
+            assert_eq!(
+                std::fs::read_to_string(processed).unwrap().lines().count(),
+                1
+            );
+        }))
+    } else {
+        None
+    };
     let mut callback_service = telchar::nomad::callback_service::NomadCallbackService::start(
         callback,
         config.nomad_callback().unwrap().clone(),
@@ -538,6 +632,9 @@ uri = "{worker_store_uri}"
     );
     scheduler_thread.join().unwrap();
     callback_service.shutdown().unwrap();
+    if let Some(recovery) = recovery_thread {
+        recovery.join().unwrap();
+    }
     let mut store = GatewayStoreConnection::connect(&endpoint).unwrap();
     assert!(store.is_valid_path(output.as_bytes()).unwrap());
     assert_eq!(std::fs::read(output).unwrap(), b"connected-nomad");
@@ -713,4 +810,60 @@ uri = "{worker_store_uri}"
     drop(entered);
     drop(parent);
     telemetry.shutdown();
+}
+
+struct MonitoringBackend;
+impl telchar::shared_build::recovery::RecoveryBackend for MonitoringBackend {
+    fn capabilities(
+        &self,
+        _: &str,
+    ) -> Option<(BackendKind, telchar::backend::BackendCapabilities)> {
+        Some((BackendKind::Nomad, BackendKind::Nomad.capabilities()))
+    }
+    fn adopt(
+        &mut self,
+        _: &db::SharedBuild,
+    ) -> std::io::Result<telchar::shared_build::recovery::AdoptedExecution> {
+        Ok(telchar::shared_build::recovery::AdoptedExecution::Monitoring)
+    }
+}
+
+struct ObservedRecoveryOutputs {
+    inner: telchar::shared_build::recovery::GatewaySharedBuildOutputStore,
+    checked: std::sync::mpsc::Sender<()>,
+}
+impl telchar::shared_build::recovery::SharedBuildOutputStore for ObservedRecoveryOutputs {
+    fn contains_all(&mut self, outputs: &[String]) -> std::io::Result<bool> {
+        let result = self.inner.contains_all(outputs)?;
+        self.checked.send(()).unwrap();
+        Ok(result)
+    }
+    fn validate_outputs(&mut self, request: &telchar::build::BuildRequest) -> std::io::Result<()> {
+        self.inner.validate_outputs(request)
+    }
+    fn retain_outputs(
+        &mut self,
+        database: &dyn db::DatabaseSource,
+        build: &db::SharedBuild,
+        retention: Duration,
+    ) -> std::io::Result<()> {
+        self.inner.retain_outputs(database, build, retention)
+    }
+    fn protect_hook_delivery(
+        &mut self,
+        database: &dyn db::DatabaseSource,
+        build: &db::SharedBuild,
+    ) -> std::io::Result<()> {
+        self.inner.protect_hook_delivery(database, build)
+    }
+    fn discard_outputs(
+        &mut self,
+        database: &dyn db::DatabaseSource,
+        build: &db::SharedBuild,
+    ) -> std::io::Result<()> {
+        self.inner.discard_outputs(database, build)
+    }
+    fn run_output_hook(&mut self, outputs: &[String]) -> std::io::Result<()> {
+        self.inner.run_output_hook(outputs)
+    }
 }

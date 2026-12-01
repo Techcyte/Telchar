@@ -1311,6 +1311,39 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         }
         return Ok(NodeOutcome::Failed(failure.clone()));
     }
+    let finalizing_attempt = if durable_execution_owned.get() {
+        Some(
+            crate::persistence::read_shared_build_attempt(database, derivation_path)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("node attempt unavailable"))?
+                .attempt_id,
+        )
+    } else {
+        None
+    };
+    let finalization_lock = finalizing_attempt
+        .map(|_| crate::shared_build::completion::finalization_lock(derivation_path));
+    let mut finalization_guard = None;
+    if let Some(lock) = &finalization_lock {
+        finalization_guard = Some(lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let current = crate::shared_build::completion::read_finalizing_attempt(
+            database,
+            derivation_path,
+            finalizing_attempt,
+        )?;
+        if current.state == crate::persistence::SharedBuildState::Failed {
+            release_attached_request_leases(store_retention, database, session_id, &request_id)?;
+            if let Some(leader) = completion_owner.take() {
+                let _ = leader.complete(Err(
+                    crate::shared_build::SharedBuildTerminalFailure::Backend,
+                ));
+            }
+            return Ok(NodeOutcome::Failed(crate::backend::BuildFailure {
+                status: 9,
+                message: "shared build finalization failed".into(),
+            }));
+        }
+    }
     let validation_started = std::time::Instant::now();
     let output_paths = if result.gateway_validated() {
         result
@@ -1403,10 +1436,15 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("speculative build unavailable"))?
             .state;
-        if state != crate::persistence::SharedBuildState::Provisional {
+        if !matches!(
+            state,
+            crate::persistence::SharedBuildState::Provisional
+                | crate::persistence::SharedBuildState::Succeeded
+        ) {
             crate::persistence::defer_shared_build_success(database, derivation_path, &metadata)
                 .map_err(io::Error::other)?;
         }
+        drop(finalization_guard.take());
         loop {
             let expired =
                 crate::persistence::speculative_deadline_expired(database, derivation_path)
@@ -1485,6 +1523,33 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
             }
         }
     }
+    // Never hold a completion guard while waiting for prerequisites above.
+    if finalization_guard.is_none()
+        && let Some(lock) = &finalization_lock
+    {
+        finalization_guard = Some(lock.lock().unwrap_or_else(|p| p.into_inner()));
+        let current = crate::shared_build::completion::read_finalizing_attempt(
+            database,
+            derivation_path,
+            finalizing_attempt,
+        )?;
+        if current.state == crate::persistence::SharedBuildState::Failed {
+            release_attached_request_leases(store_retention, database, session_id, &request_id)?;
+            if let Some(leader) = completion_owner.take() {
+                let _ = leader.complete(Err(
+                    crate::shared_build::SharedBuildTerminalFailure::Backend,
+                ));
+            }
+            return Ok(NodeOutcome::Failed(crate::backend::BuildFailure {
+                status: 9,
+                message: "shared build finalization failed".into(),
+            }));
+        }
+        if !result.gateway_validated() {
+            validate_build_outputs(&result, admitted, store_export)?;
+        }
+    }
+    let _finalization_guard = finalization_guard;
     let output_leases = output_paths
         .iter()
         .map(|path| (output_lease_id(), path.clone()))

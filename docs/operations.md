@@ -387,8 +387,11 @@ uses the same bounded command runner as the post-build hook: positive timeout
 and input limit, at most 64 arguments of at most 4096 bytes each, and at most
 4096 diagnostic bytes per stream retained at DEBUG (`post_build_hook.output`,
 `hook = "output_hook"`). Never print credentials or key material. Commands run
-with daemon permissions; signing credentials and gateway-store access remain
-deployment responsibilities, not Telchar configuration or native cryptography.
+in a dedicated process group, which is killed on exit/error/timeout so ordinary
+child processes cannot outlive the command. Scripts must not daemonize or escape
+that group. Commands run with daemon permissions; signing credentials and
+gateway-store access remain deployment responsibilities, not Telchar
+configuration or native cryptography.
 Keep private keys in protected files outside the Nix store.
 
 The hook runs synchronously after output validation/import, prerequisite
@@ -409,8 +412,12 @@ processing is not client-upload verification or a per-path authorization layer.
 
 Recovery also runs the current configured hook before recovered success.
 A crash after command success but before durable completion can replay it;
-there is no exactly-once guarantee or durable hook acknowledgement. Scripts
-must be idempotent and tolerate replay and partial side effects. Ordinary
+there is no exactly-once guarantee or durable hook acknowledgement. Within the
+single-active daemon, per-attempt completion is serialized across callback,
+recovery and requester execution; database ownership fencing still controls
+terminal writes. This process-local guard does not prevent external command
+overlap across a crash or ownership transition. Scripts must be idempotent and
+tolerate replay and partial side effects. Ordinary
 command failure is terminal, not an automatic build retry. The separate
 `post_build_hook` remains the asynchronous cache publisher and may optionally
 wait for acknowledgement as described below; it is not a signing gate.

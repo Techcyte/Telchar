@@ -1,5 +1,6 @@
 //! Coalesces equivalent in-process requests into one leader execution with bounded follower waiting.
 
+pub(crate) mod completion;
 pub mod recovery;
 pub mod scheduler;
 

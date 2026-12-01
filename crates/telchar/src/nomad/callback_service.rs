@@ -612,6 +612,8 @@ pub fn serve_connection(
     ) {
         Ok(outcome) => outcome,
         Err(error) => {
+            let lock = crate::shared_build::completion::finalization_lock(derivation_path);
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
             let _ = crate::persistence::complete_shared_build_execution(
                 database,
                 derivation_path,
@@ -630,6 +632,20 @@ pub fn serve_connection(
         build_request.expected_outputs().len(),
         &outcome,
     );
+    let lock = crate::shared_build::completion::finalization_lock(derivation_path);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let build = crate::shared_build::completion::read_finalizing_attempt(
+        database,
+        derivation_path,
+        Some(attempt_id),
+    )?;
+    if matches!(
+        build.state,
+        crate::persistence::SharedBuildState::Succeeded
+            | crate::persistence::SharedBuildState::Failed
+    ) {
+        return Ok(());
+    }
     if let BuildCollectionOutcome::Failed {
         diagnostic,
         nix_failure,
@@ -653,15 +669,6 @@ pub fn serve_connection(
         crate::shared_build::recovery::GatewaySharedBuildOutputStore::new(gateway_store.clone())
             .hook_delivery_retention(runtime.retention()?);
     outputs.validate_outputs(build_request)?;
-    let build = crate::persistence::read_shared_build(database, derivation_path)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("Nomad shared build is unavailable"))?;
-    let attempt = crate::persistence::read_shared_build_attempt(database, derivation_path)
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("Nomad attempt is unavailable"))?;
-    if attempt.attempt_id != attempt_id {
-        return Err(io::Error::other("Nomad output retention attempt mismatch"));
-    }
     if crate::persistence::read_provisional_prerequisites(database, derivation_path)
         .map_err(io::Error::other)?
         != crate::persistence::PrerequisiteState::Succeeded
