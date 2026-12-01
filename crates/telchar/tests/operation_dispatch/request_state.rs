@@ -22,6 +22,16 @@ fn equivalent_build_requests_keep_distinct_request_ids_and_reuse_durable_success
     )
     .expect("helper writes");
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("helper executable");
+    let hook_input = root.join("processed");
+    let hook = root.join("output-hook");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ncat >> '{}'\n", hook_input.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.join("config.toml");
+    fs::write(&config, format!("route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[output_hook]\nexecutable = \"{}\"\n", hook.display())).unwrap();
     let socket = root.join("store.sock");
     let store = spawn_cached_output_query_daemon(&socket);
     let mut fixture = FrontendFixture::spawn_with_store(
@@ -31,6 +41,7 @@ fn equivalent_build_requests_keep_distinct_request_ids_and_reuse_durable_success
             ("TELCHAR_TEST_BUILD_HELPER", helper.display().to_string()),
             ("TELCHAR_TEST_STORE_RETENTION", "filesystem-only".to_owned()),
             ("RUST_LOG", "debug".to_owned()),
+            ("TELCHAR_CONFIG", config.display().to_string()),
         ],
     );
     let child = &mut fixture.frontend;
@@ -67,6 +78,11 @@ fn equivalent_build_requests_keep_distinct_request_ids_and_reuse_durable_success
             .count(),
         1,
         "durable success avoids duplicate backend execution"
+    );
+    assert_eq!(
+        fs::read_to_string(hook_input).unwrap().lines().count(),
+        1,
+        "durable cache reuse must not rerun the output hook"
     );
     let mut database = fixture.database.connect();
     let mut request_ids = database

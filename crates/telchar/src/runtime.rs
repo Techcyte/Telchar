@@ -589,7 +589,8 @@ fn run_daemon() -> io::Result<()> {
             telchar::shared_build::recovery::GatewaySharedBuildOutputStore::with_endpoint(
                 gateway_store.endpoint().cloned(),
             )
-            .hook_delivery_retention(gateway_store.retention()?);
+            .hook_delivery_retention(gateway_store.retention()?)
+            .output_hook(config.output_hook().cloned());
         telchar::shared_build::recovery::reconcile_active_shared_builds(
             &database,
             output_retention.duration(),
@@ -665,6 +666,7 @@ fn run_daemon() -> io::Result<()> {
         let retention = output_retention.duration();
         let gateway_store = gateway_store.clone();
         let recovery_scheduler = Arc::clone(&shared_build_scheduler);
+        let output_hook = config.output_hook().cloned();
         recovery_services.push(
             telchar::service::daemon_services::RecoveryMonitorService::start_with_ownership(
                 Duration::from_millis(100),
@@ -674,7 +676,7 @@ fn run_daemon() -> io::Result<()> {
                     let mut outputs =
                         telchar::shared_build::recovery::GatewaySharedBuildOutputStore::with_endpoint(
                             gateway_store.endpoint().cloned(),
-                        ).hook_delivery_retention(gateway_store.retention()?);
+                        ).hook_delivery_retention(gateway_store.retention()?).output_hook(output_hook.clone());
                     let outcome = telchar::shared_build::recovery::reconcile_adopted_shared_builds(
                         &database,
                         retention,
@@ -736,6 +738,7 @@ fn run_daemon() -> io::Result<()> {
                 Arc::clone(&shared_builds),
                 Some(gateway_store.clone()),
                 object_admission.clone(),
+                config.output_hook().cloned(),
             )?,
         )
     } else {

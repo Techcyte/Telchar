@@ -248,6 +248,19 @@ Hostile multi-tenancy requires a separate design for stores, authorization, cach
 
 Unsupported operations fail closed: Nix's protocol has no generic envelope for safely skipping arbitrary messages. A matching version number is not compatibility evidence; typed coverage and real-Nix fixtures are required.
 
+## Synchronous output processing
+
+The optional `output_hook` is an operator-owned, bounded command gate, separate
+from asynchronous `post_build_hook` publication. Newly completed owned attempts,
+including substitution and restart recovery, invoke it after authoritative
+gateway validation/import and prerequisite success, but before durable success
+or shared/client completion. Command failure fails the attempt and prevents
+publication. Followers and already durable cached successes do not invoke it.
+Recovery can replay a successful command after a crash before the success
+transaction: hooks must be idempotent, not exactly-once. Enabling a signing
+script is not retroactive signing or client-upload verification. See
+[output-hook configuration and limits](operations.md#synchronous-output-hook).
+
 ## Non-goals
 
 Telchar does not replace client daemons, run CI pipelines or arbitrary jobs, provision compute, autoscale, provide a binary cache or log service, expose interactive shells, migrate active builds, offer generic retries, schedule active/active, isolate hostile tenants, or terminate TLS.

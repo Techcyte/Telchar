@@ -90,6 +90,7 @@ impl NomadCallbackService {
         shared_builds: Arc<crate::shared_build::SharedBuildRegistry>,
         hook_delivery_store: Option<crate::store::runtime::GatewayStoreRuntime>,
         object_admission: crate::service::transfer_limits::ObjectAdmissionState,
+        output_hook: Option<crate::service::output_hook::OutputHook>,
     ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -171,6 +172,7 @@ impl NomadCallbackService {
                 let shared_builds = Arc::clone(&shared_builds);
                 let hook_delivery_store = hook_delivery_store.clone();
                 let object_admission = object_admission.clone();
+                let output_hook = output_hook.clone();
                 let worker = std::thread::spawn(move || {
                     let _permit = permit;
                     crate::service::metrics::nomad_callback_started();
@@ -184,6 +186,7 @@ impl NomadCallbackService {
                         &shared_builds,
                         hook_delivery_store.as_ref(),
                         &object_admission,
+                        output_hook.as_ref(),
                     );
                     match result {
                         Ok(()) => crate::service::metrics::nomad_callback_finished("succeeded"),
@@ -303,6 +306,7 @@ pub fn serve_connection(
     shared_builds: &crate::shared_build::SharedBuildRegistry,
     hook_delivery_store: Option<&crate::store::runtime::GatewayStoreRuntime>,
     object_admission: &crate::service::transfer_limits::ObjectAdmissionState,
+    output_hook: Option<&crate::service::output_hook::OutputHook>,
 ) -> io::Result<()> {
     let namespaces = backends
         .iter()
@@ -603,7 +607,6 @@ pub fn serve_connection(
         connection_deadline,
         shared_builds,
         &build_request.shared_build_key(),
-        hook_delivery_store,
         attempt_id,
         object_admission,
     ) {
@@ -676,6 +679,22 @@ pub fn serve_connection(
         return Ok(());
     }
     outputs.retain_outputs(database, &build, output_retention)?;
+    if let Some(hook) = output_hook
+        && hook.run(&build.expected_outputs).is_err()
+    {
+        crate::persistence::complete_shared_build_execution(
+            database,
+            derivation_path,
+            attempt_id,
+            Some("output-hook-failure"),
+            &serde_json::json!({"stage": "output-hook"}),
+            output_retention,
+        )
+        .map_err(io::Error::other)?;
+        outputs.discard_outputs(database, &build)?;
+        return Ok(());
+    }
+    outputs.protect_hook_delivery(database, &build)?;
     crate::persistence::complete_shared_build_execution(
         database,
         derivation_path,
@@ -816,7 +835,6 @@ fn receive_build_outputs<S: io::Read + io::Write>(
     connection_deadline: Instant,
     shared_builds: &crate::shared_build::SharedBuildRegistry,
     shared_build_key: &str,
-    hook_delivery_store: Option<&crate::store::runtime::GatewayStoreRuntime>,
     attempt_id: i64,
     object_admission: &crate::service::transfer_limits::ObjectAdmissionState,
 ) -> io::Result<BuildCollectionOutcome> {
@@ -947,26 +965,6 @@ fn receive_build_outputs<S: io::Read + io::Write>(
                 session.accept(Direction::WorkerToGateway, frame)?;
                 if metadata.final_chunk {
                     let receipt = import.finish()?;
-                    if database.post_build_hooks_enabled()
-                        && crate::persistence::read_provisional_prerequisites(
-                            database,
-                            derivation_path,
-                        )
-                        .map_err(io::Error::other)?
-                            == crate::persistence::PrerequisiteState::Succeeded
-                    {
-                        let mut retention = hook_delivery_store
-                            .ok_or_else(|| {
-                                io::Error::other("hook delivery retention is unavailable")
-                            })?
-                            .retention()?;
-                        crate::service::hook_delivery::prepare_outputs(
-                            database,
-                            derivation_path,
-                            retention.as_mut(),
-                            std::slice::from_ref(&receipt.path),
-                        )?;
-                    }
                     let receipt_frame = Frame::new(
                         FrameKind::OutputReceipt,
                         encode_metadata(&receipt, limits.maximum_frame_metadata_bytes())?,
@@ -1922,6 +1920,7 @@ maximum_diagnostic_bytes = 1024
             Arc::clone(&shared),
             None,
             crate::service::transfer_limits::ObjectAdmissionState::new(&Default::default()),
+            None,
         )
         .unwrap();
         if std::env::var_os("TELCHAR_TEST_CALLBACK_DESCRIPTOR_PRESSURE").is_some() {

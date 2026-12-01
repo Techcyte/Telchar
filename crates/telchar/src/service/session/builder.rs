@@ -13,6 +13,7 @@ pub struct SessionBuilder<'a> {
     backend_targets: Option<&'a [crate::backend::BackendTarget]>,
     running_disconnect_policy: Option<crate::service::deployment::RunningDisconnectPolicy>,
     output_retention: Option<crate::service::deployment::OutputRetention>,
+    output_hook: Option<&'a crate::service::output_hook::OutputHook>,
     publication_policy: crate::service::hook_delivery::PublicationPolicy,
     maximum_retained_input_bytes: Option<u64>,
     stored_build_limits: Option<crate::build::StoredBuildLimits>,
@@ -50,6 +51,7 @@ pub(super) struct SessionContext<'a> {
     pub backend_targets: &'a [crate::backend::BackendTarget],
     pub running_disconnect_policy: crate::service::deployment::RunningDisconnectPolicy,
     pub output_retention: crate::service::deployment::OutputRetention,
+    pub output_hook: Option<&'a crate::service::output_hook::OutputHook>,
     pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
     pub stored_build_limits: crate::build::StoredBuildLimits,
@@ -93,6 +95,7 @@ impl<'a> SessionBuilder<'a> {
             backend_targets: None,
             running_disconnect_policy: None,
             output_retention: None,
+            output_hook: None,
             publication_policy: Default::default(),
             maximum_retained_input_bytes: None,
             stored_build_limits: None,
@@ -137,6 +140,14 @@ impl<'a> SessionBuilder<'a> {
             backends,
             shared_builds,
         });
+        self
+    }
+
+    pub fn output_hook(
+        mut self,
+        hook: Option<&'a crate::service::output_hook::OutputHook>,
+    ) -> Self {
+        self.output_hook = hook;
         self
     }
 
@@ -279,6 +290,7 @@ impl<'a> SessionBuilder<'a> {
             backend_targets: self.backend_targets.ok_or_else(missing)?,
             running_disconnect_policy: self.running_disconnect_policy.ok_or_else(missing)?,
             output_retention: self.output_retention.ok_or_else(missing)?,
+            output_hook: self.output_hook,
             publication_policy: self.publication_policy.validate()?,
             maximum_retained_input_bytes: self.maximum_retained_input_bytes.ok_or_else(missing)?,
             stored_build_limits: self.stored_build_limits.ok_or_else(missing)?,

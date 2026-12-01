@@ -24,25 +24,30 @@ const TEST: &str = "rendered_environment_connects_real_worker_and_callback";
 
 #[test]
 fn rendered_environment_connects_real_worker_and_callback() {
-    connected_callback(None, "zstd");
+    connected_callback(None, "zstd", false);
 }
 
 #[test]
 fn admitted_predecessor_output_cannot_complete_successor() {
-    connected_callback(Some(false), "zstd");
+    connected_callback(Some(false), "zstd", false);
 }
 
 #[test]
 fn admitted_predecessor_failure_cannot_fail_successor() {
-    connected_callback(Some(true), "zstd");
+    connected_callback(Some(true), "zstd", false);
 }
 
 #[test]
 fn rendered_environment_connects_uncompressed_real_worker_and_callback() {
-    connected_callback(None, "none");
+    connected_callback(None, "none", false);
 }
 
-fn connected_callback(failed_build: Option<bool>, compression: &str) {
+#[test]
+fn output_hook_failure_blocks_real_nomad_callback_success_and_publication() {
+    connected_callback(None, "zstd", true);
+}
+
+fn connected_callback(failed_build: Option<bool>, compression: &str, output_hook_failure: bool) {
     let stale = failed_build.is_some();
     if std::env::var_os("TELCHAR_WORKER_TEST_STORE_URI").is_none() {
         let database = telchar_test_support::postgres::PostgresFixture::start();
@@ -66,6 +71,7 @@ fn connected_callback(failed_build: Option<bool>, compression: &str) {
                     Some(false) => {
                         "admitted_predecessor_output_cannot_complete_successor"
                     }
+                    None if output_hook_failure => "output_hook_failure_blocks_real_nomad_callback_success_and_publication",
                     None if compression == "none" => "rendered_environment_connects_uncompressed_real_worker_and_callback",
                     None => TEST,
                 },
@@ -75,6 +81,9 @@ fn connected_callback(failed_build: Option<bool>, compression: &str) {
             .status()
             .unwrap();
         assert!(status.success());
+        if output_hook_failure {
+            return;
+        }
         if stale {
             assert!(collector.has_log_event("nomad.callback.connection_failed"));
             if failed_build == Some(true) {
@@ -370,6 +379,23 @@ uri = "{worker_store_uri}"
     let registry = Arc::new(registry);
     let build_key = request.shared_build_key();
     let _leader = registry.acquire(&build_key);
+    let processed = root.join("processed-outputs");
+    let output_hook = telchar::service::output_hook::OutputHook::new(
+        "/bin/sh",
+        [
+            "-c",
+            if output_hook_failure {
+                "cat > \"$1\"; exit 7"
+            } else {
+                "cat > \"$1\""
+            },
+            "output",
+            processed.to_str().unwrap(),
+        ],
+        Duration::from_secs(5),
+        1024,
+    )
+    .unwrap();
     let mut callback_service = telchar::nomad::callback_service::NomadCallbackService::start(
         callback,
         config.nomad_callback().unwrap().clone(),
@@ -380,6 +406,7 @@ uri = "{worker_store_uri}"
         Arc::clone(&registry),
         Some(hook_delivery_store.clone()),
         telchar::service::transfer_limits::ObjectAdmissionState::new(&Default::default()),
+        Some(output_hook),
     )
     .unwrap();
     let env = job["Job"]["TaskGroups"][0]["Tasks"][0]["Env"]
@@ -514,6 +541,30 @@ uri = "{worker_store_uri}"
     let mut store = GatewayStoreConnection::connect(&endpoint).unwrap();
     assert!(store.is_valid_path(output.as_bytes()).unwrap());
     assert_eq!(std::fs::read(output).unwrap(), b"connected-nomad");
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&std::fs::read(&processed).unwrap()).unwrap(),
+        [output]
+    );
+    if output_hook_failure {
+        let build = db::read_shared_build(&database, drv).unwrap().unwrap();
+        assert_eq!(build.state, db::SharedBuildState::Failed);
+        assert_eq!(
+            build.failure_classification.as_deref(),
+            Some("output-hook-failure")
+        );
+        assert_eq!(
+            db::post_build_hooks_backlog(&hook_delivery_database)
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(std::fs::read_dir(&hook_delivery_roots).unwrap().count(), 0);
+        drop(entered);
+        drop(parent);
+        telemetry.shutdown();
+        return;
+    }
+
     assert_eq!(
         db::read_shared_build(&database, drv)
             .unwrap()

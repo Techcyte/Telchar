@@ -141,6 +141,7 @@ pub struct ServiceConfig {
     maximum_retained_input_bytes: u64,
     stored_build_limits: crate::build::StoredBuildLimits,
     audit_enabled: bool,
+    output_hook: Option<crate::service::output_hook::OutputHook>,
     post_build_hook: Option<crate::service::post_build_hook::PostBuildHook>,
     hook_delivery_policy: crate::service::hook_delivery::HookDeliveryPolicy,
     publication_policy: crate::service::hook_delivery::PublicationPolicy,
@@ -234,6 +235,10 @@ impl ServiceConfig {
 
     pub fn audit_enabled(&self) -> bool {
         self.audit_enabled
+    }
+
+    pub fn output_hook(&self) -> Option<&crate::service::output_hook::OutputHook> {
+        self.output_hook.as_ref()
     }
 
     pub fn post_build_hook(&self) -> Option<&crate::service::post_build_hook::PostBuildHook> {
@@ -360,6 +365,7 @@ impl ServiceConfig {
             || self.maximum_retained_input_bytes != replacement.maximum_retained_input_bytes
             || self.stored_build_limits != replacement.stored_build_limits
             || self.audit_enabled != replacement.audit_enabled
+            || self.output_hook != replacement.output_hook
             || self.post_build_hook != replacement.post_build_hook
             || self.hook_delivery_policy != replacement.hook_delivery_policy
             || self.publication_policy != replacement.publication_policy
@@ -657,6 +663,17 @@ impl ServiceConfig {
                 section.on_failure.unwrap_or(publication_policy.on_failure);
         }
         let publication_policy = publication_policy.validate()?;
+        let output_hook = raw
+            .output_hook
+            .map(|config| {
+                crate::service::output_hook::OutputHook::new(
+                    config.executable,
+                    config.arguments,
+                    Duration::from_secs(config.timeout_seconds.unwrap_or(300)),
+                    config.maximum_input_bytes.unwrap_or(64 * 1024),
+                )
+            })
+            .transpose()?;
         let post_build_hook = raw
             .post_build_hook
             .map(|config| {
@@ -804,6 +821,7 @@ impl ServiceConfig {
             maximum_retained_input_bytes,
             stored_build_limits,
             audit_enabled: raw.audit.unwrap_or_default().enabled,
+            output_hook,
             post_build_hook,
             hook_delivery_policy,
             publication_policy,

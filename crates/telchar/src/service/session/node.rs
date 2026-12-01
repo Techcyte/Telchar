@@ -52,6 +52,7 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub audit_subject: &'a str,
     pub quota_subject: &'a str,
     pub output_retention: crate::service::deployment::OutputRetention,
+    pub output_hook: Option<&'a crate::service::output_hook::OutputHook>,
     pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
     pub disk_reserve: crate::service::disk_reserve::DiskReserve,
@@ -68,6 +69,7 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub preparation: Option<crate::shared_build::scheduler::ReadyNodePreparation<'a>>,
 }
 
+#[derive(Debug)]
 pub(super) enum NodeOutcome {
     Succeeded {
         cached: bool,
@@ -77,6 +79,7 @@ pub(super) enum NodeOutcome {
     SessionFatal(NodeSessionFatal),
 }
 
+#[derive(Debug)]
 pub(super) enum NodeSessionFatal {
     Reject {
         rejection: &'static str,
@@ -184,6 +187,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         quota_subject,
         output_retention,
         publication_policy: _,
+        output_hook,
         maximum_retained_input_bytes,
         disk_reserve,
         disk_probe,
@@ -1607,6 +1611,35 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         .is_some_and(|build| build.state == crate::persistence::SharedBuildState::Succeeded);
     if durable_execution_owned.get()
         && !build_already_succeeded
+        && let Some(hook) = output_hook
+        && hook.run(&output_paths).is_err()
+    {
+        crate::persistence::complete_shared_build_failure(
+            database,
+            derivation_path,
+            "output-hook-failure",
+            &serde_json::json!({"stage": "output-hook"}),
+            output_retention.duration(),
+        )
+        .map_err(io::Error::other)?;
+        shared_build_scheduler.capacity_changed();
+        for (lease_id, _) in &output_leases {
+            crate::persistence::release_store_lease(database, lease_id)
+                .map_err(io::Error::other)?;
+        }
+        store_retention.rollback(&retained_outputs)?;
+        if let Some(leader) = completion_owner.take() {
+            let _ = leader.complete(Err(
+                crate::shared_build::SharedBuildTerminalFailure::Backend,
+            ));
+        }
+        return Ok(NodeOutcome::Failed(crate::backend::BuildFailure {
+            status: 9,
+            message: "output hook command failed".into(),
+        }));
+    }
+    if durable_execution_owned.get()
+        && !build_already_succeeded
         && database.post_build_hooks_enabled()
         && let Err(error) = crate::service::hook_delivery::prepare_outputs(
             database,
@@ -1848,6 +1881,24 @@ mod tests {
         cancel_at: usize,
         speculative_child: Option<bool>,
     ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
+        run_prepared_node_with_hook(
+            available_bytes,
+            unavailable,
+            detached,
+            cancel_at,
+            speculative_child,
+            None,
+        )
+    }
+
+    pub(super) fn run_prepared_node_with_hook(
+        available_bytes: u64,
+        unavailable: bool,
+        detached: bool,
+        cancel_at: usize,
+        speculative_child: Option<bool>,
+        hook: Option<&crate::service::output_hook::OutputHook>,
+    ) -> (NodeOutcome, usize, Vec<Vec<u8>>, i64, i64) {
         let fixture = telchar_test_support::postgres::PostgresFixture::start();
         crate::persistence::migrate(fixture.url()).unwrap();
         let database = crate::persistence::Database::connect(fixture.url()).unwrap();
@@ -1986,6 +2037,7 @@ mod tests {
                 audit_subject: "audit",
                 quota_subject: "quota",
                 output_retention: crate::service::deployment::OutputRetention::default(),
+                output_hook: hook,
                 publication_policy: Default::default(),
                 maximum_retained_input_bytes: u64::MAX,
                 disk_reserve: crate::service::disk_reserve::DiskReserve::parse("1").unwrap(),
@@ -2040,7 +2092,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 build.state,
-                if speculative_child == Some(true) {
+                if matches!(outcome, NodeOutcome::Succeeded { .. }) {
                     crate::persistence::SharedBuildState::Succeeded
                 } else {
                     crate::persistence::SharedBuildState::Failed
@@ -2128,5 +2180,39 @@ mod tests {
             NodeOutcome::SessionFatal(NodeSessionFatal::Detached)
         ));
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod output_hook_tests {
+    use super::*;
+
+    #[test]
+    fn output_hook_failure_blocks_owned_success_after_prerequisite_validation() {
+        for command in [
+            "cat >/dev/null; exit 7",
+            "cat >/dev/null; while :; do :; done",
+        ] {
+            let hook = crate::service::output_hook::OutputHook::new(
+                "/bin/sh",
+                ["-c", command],
+                Duration::from_millis(100),
+                1024,
+            )
+            .unwrap();
+            let (outcome, calls, _, _, _) = super::tests::run_prepared_node_with_hook(
+                1024,
+                false,
+                false,
+                usize::MAX,
+                Some(true),
+                Some(&hook),
+            );
+            assert!(
+                matches!(&outcome, NodeOutcome::Failed(failure) if failure.message == "output hook command failed"),
+                "{outcome:?}"
+            );
+            assert_eq!(calls, 1);
+        }
     }
 }

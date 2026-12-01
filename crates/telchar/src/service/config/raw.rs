@@ -19,6 +19,7 @@ pub(super) struct RawServiceConfig {
     pub(super) maximum_stored_build_nodes: Option<usize>,
     pub(super) maximum_stored_build_depth: Option<usize>,
     pub(super) maximum_stored_build_bytes: Option<u64>,
+    pub(super) output_hook: Option<OutputHookSection>,
     pub(super) post_build_hook: Option<PostBuildHookSection>,
     pub(super) audit: Option<AuditSection>,
     pub(super) database: Option<DatabaseSection>,
@@ -501,4 +502,14 @@ pub(super) struct RawNomadResourceProfile {
 pub(super) struct RawCredentialMapping {
     pub(super) audit_subject: Option<String>,
     pub(super) quota_subject: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OutputHookSection {
+    pub(super) executable: PathBuf,
+    #[serde(default)]
+    pub(super) arguments: Vec<String>,
+    pub(super) timeout_seconds: Option<u64>,
+    pub(super) maximum_input_bytes: Option<usize>,
 }

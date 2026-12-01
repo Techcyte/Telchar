@@ -666,3 +666,203 @@ fn invalid_output_metadata_fails_before_result_and_releases_request_state() {
     );
     fs::remove_dir_all(root).expect("fixture cleans");
 }
+
+#[test]
+fn output_hook_gates_owned_success_followers_and_publication_once() {
+    let root = tempfile::tempdir().unwrap();
+    let helper = root.path().join("build");
+    let hook = root.path().join("hook");
+    let publisher = root.path().join("publish");
+    let entered = root.path().join("entered");
+    let released = root.path().join("released");
+    let published = root.path().join("published");
+    let config = root.path().join("config.toml");
+    fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nprintf '{\"version\":1,\"success\":true,\"status\":\"built\",\"outputs\":[[\"out\",\"/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract\"]]}\\n'\n").unwrap();
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n",
+            entered.display(),
+            released.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &publisher,
+        format!("#!/bin/sh\ncat >> '{}'\n", published.display()),
+    )
+    .unwrap();
+    for path in [&helper, &hook, &publisher] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(&config, format!("route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[output_hook]\nexecutable = \"{}\"\ntimeout_seconds = 20\n[post_build_hook]\nexecutable = \"{}\"\n", hook.display(), publisher.display())).unwrap();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///fixed-gateway.sock",
+        [
+            ("TELCHAR_CONFIG", config.display().to_string()),
+            ("TELCHAR_TEST_BUILD_HELPER", helper.display().to_string()),
+        ],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_build_derivation_request(&mut input, "x86_64-linux", 0);
+    input.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entered.exists() {
+        assert!(Instant::now() < deadline, "output hook did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut follower = Command::new(env!("CARGO_BIN_EXE_telchar"))
+        .arg("serve-stdio")
+        .env("TELCHAR_CONFIG", fixture.root.join("telchar.toml"))
+        .env("TELCHAR_IPC_SOCKET", fixture.root.join("daemon.sock"))
+        .env("TELCHAR_AUTHENTICATED_KEY", "SHA256:fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut follower_input = follower.stdin.take().unwrap();
+    let mut follower_output = follower.stdout.take().unwrap();
+    complete_handshake(&mut follower_input, &mut follower_output);
+    write_build_derivation_request(&mut follower_input, "x86_64-linux", 0);
+    follower_input.flush().unwrap();
+    assert_eq!(
+        read_integer(&mut follower_output),
+        nix_worker_protocol::STDERR_NEXT
+    );
+    assert_eq!(
+        read_string(&mut follower_output),
+        "identical build already in progress\n"
+    );
+    let mut database = fixture.database.connect();
+    assert_eq!(
+        database
+            .query_one("SELECT state FROM shared_builds", &[])
+            .unwrap()
+            .get::<_, String>(0),
+        "collecting"
+    );
+    assert_eq!(
+        database
+            .query_one("SELECT count(*) FROM post_build_hooks_outbox", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    assert!(!published.exists());
+    let (leader_tx, leader_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let frame = read_integer(&mut output);
+        leader_tx.send((frame, output)).unwrap();
+    });
+    let (follower_tx, follower_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let frame = read_integer(&mut follower_output);
+        follower_tx.send((frame, follower_output)).unwrap();
+    });
+    assert!(leader_rx.recv_timeout(Duration::from_millis(100)).is_err());
+    assert!(
+        follower_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err()
+    );
+    fs::write(&released, b"release").unwrap();
+    let mut streams = Vec::new();
+    for (frame, mut stream) in [
+        leader_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        follower_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+    ] {
+        assert_eq!(frame, STDERR_LAST);
+        assert_eq!(read_integer(&mut stream), 0);
+        assert_eq!(read_string(&mut stream), "");
+        for _ in 0..6 {
+            read_integer(&mut stream);
+        }
+        for _ in 0..read_integer(&mut stream) {
+            read_string(&mut stream);
+            read_string(&mut stream);
+        }
+        streams.push(stream);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fs::read(&published).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "publisher did not run");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read_to_string(&entered).unwrap(),
+        "[\"/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract\"]\n"
+    );
+    assert_eq!(fs::read_to_string(&published).unwrap().lines().count(), 1);
+    assert_eq!(
+        database
+            .query_one("SELECT state FROM shared_builds", &[])
+            .unwrap()
+            .get::<_, String>(0),
+        "succeeded"
+    );
+    drop(input);
+    drop(follower_input);
+    drop(streams);
+    assert!(fixture.frontend.wait().unwrap().success());
+    assert!(follower.wait().unwrap().success());
+    fixture.finish();
+}
+
+#[test]
+fn output_hook_nonzero_and_timeout_fail_before_durable_success_or_publication() {
+    for command in ["exit 7", "while :; do :; done"] {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("build");
+        let hook = root.path().join("hook");
+        let config = root.path().join("config.toml");
+        fs::write(&helper, "#!/bin/sh\ncat >/dev/null\nprintf '{\"version\":1,\"success\":true,\"status\":\"built\",\"outputs\":[[\"out\",\"/nix/store/11111111111111111111111111111111-telchar-build-derivation-contract\"]]}\\n'\n").unwrap();
+        fs::write(&hook, format!("#!/bin/sh\ncat >/dev/null\n{command}\n")).unwrap();
+        for path in [&helper, &hook] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(&config, format!("route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n[output_hook]\nexecutable = \"{}\"\ntimeout_seconds = 1\n[post_build_hook]\nexecutable = \"/bin/false\"\n", hook.display())).unwrap();
+        let mut fixture = FrontendFixture::spawn_with_store(
+            None,
+            "unix:///fixed-gateway.sock",
+            [
+                ("TELCHAR_CONFIG", config.display().to_string()),
+                ("TELCHAR_TEST_BUILD_HELPER", helper.display().to_string()),
+            ],
+        );
+        let mut input = fixture.frontend.stdin.take().unwrap();
+        let mut output = fixture.frontend.stdout.take().unwrap();
+        complete_handshake(&mut input, &mut output);
+        write_build_derivation_request(&mut input, "x86_64-linux", 0);
+        input.flush().unwrap();
+        assert_eq!(read_integer(&mut output), STDERR_LAST);
+        assert_eq!(read_integer(&mut output), 9);
+        assert_eq!(read_string(&mut output), "output hook command failed");
+        for _ in 0..6 {
+            read_integer(&mut output);
+        }
+        assert_eq!(read_integer(&mut output), 0);
+        let mut database = fixture.database.connect();
+        assert_eq!(
+            database
+                .query_one("SELECT state FROM shared_builds", &[])
+                .unwrap()
+                .get::<_, String>(0),
+            "failed"
+        );
+        assert_eq!(
+            database
+                .query_one("SELECT count(*) FROM post_build_hooks_outbox", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+        assert_eq!(database.query_one("SELECT count(*) FROM store_leases WHERE purpose = 'output' AND state = 'active'", &[]).unwrap().get::<_, i64>(0), 0);
+        drop(input);
+        drop(output);
+        assert!(fixture.frontend.wait().unwrap().success());
+        fixture.finish();
+    }
+}

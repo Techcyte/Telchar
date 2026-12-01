@@ -27,6 +27,10 @@ pub trait SharedBuildOutputStore {
         build: &SharedBuild,
     ) -> io::Result<()>;
 
+    fn run_output_hook(&mut self, _outputs: &[String]) -> io::Result<()> {
+        Ok(())
+    }
+
     fn discard_outputs(
         &mut self,
         _database: &dyn crate::persistence::DatabaseSource,
@@ -38,6 +42,7 @@ pub trait SharedBuildOutputStore {
 
 pub struct GatewaySharedBuildOutputStore {
     endpoint: Option<GatewayStoreEndpoint>,
+    output_hook: Option<crate::service::output_hook::OutputHook>,
     hook_delivery_retention: Option<Box<dyn crate::store::retention::StoreRetentionBackend>>,
     output_protection: Option<GatewayStoreConnection>,
 }
@@ -46,6 +51,7 @@ impl GatewaySharedBuildOutputStore {
     pub fn new(endpoint: GatewayStoreEndpoint) -> Self {
         Self {
             endpoint: Some(endpoint),
+            output_hook: None,
             hook_delivery_retention: None,
             output_protection: None,
         }
@@ -54,9 +60,15 @@ impl GatewaySharedBuildOutputStore {
     pub fn with_endpoint(endpoint: Option<GatewayStoreEndpoint>) -> Self {
         Self {
             endpoint,
+            output_hook: None,
             hook_delivery_retention: None,
             output_protection: None,
         }
+    }
+
+    pub fn output_hook(mut self, hook: Option<crate::service::output_hook::OutputHook>) -> Self {
+        self.output_hook = hook;
+        self
     }
 
     pub fn hook_delivery_retention(
@@ -80,6 +92,13 @@ impl GatewaySharedBuildOutputStore {
 }
 
 impl SharedBuildOutputStore for GatewaySharedBuildOutputStore {
+    fn run_output_hook(&mut self, outputs: &[String]) -> io::Result<()> {
+        match &self.output_hook {
+            Some(hook) => hook.run(outputs),
+            None => Ok(()),
+        }
+    }
+
     fn discard_outputs(
         &mut self,
         database: &dyn crate::persistence::DatabaseSource,
@@ -652,6 +671,18 @@ fn complete_recovered_success(
     advance_to_collecting(database, build)?;
     let retention_database = database.database().map_err(io::Error::other)?;
     outputs.retain_outputs(&retention_database, build, retention)?;
+    if outputs.run_output_hook(&build.expected_outputs).is_err() {
+        persistence::complete_shared_build_failure(
+            database,
+            &build.derivation_path,
+            "output-hook-failure",
+            &serde_json::json!({"stage": "output-hook"}),
+            retention,
+        )
+        .map_err(io::Error::other)?;
+        outputs.discard_outputs(&retention_database, build)?;
+        return Ok(false);
+    }
     let hook_delivery_database = database.database().map_err(io::Error::other)?;
     outputs.protect_hook_delivery(&hook_delivery_database, build)?;
     let completed = persistence::complete_shared_build_success(

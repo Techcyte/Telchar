@@ -22,15 +22,27 @@ struct OutputStore {
     validation_failure: bool,
     expire_on_retention: bool,
     discarded: Vec<String>,
+    hook: Option<telchar::service::output_hook::OutputHook>,
+    validated: bool,
+    hooked: bool,
 }
 
 impl SharedBuildOutputStore for OutputStore {
+    fn run_output_hook(&mut self, outputs: &[String]) -> io::Result<()> {
+        assert!(self.validated, "hook preceded validation");
+        self.hooked = true;
+        match &self.hook {
+            Some(hook) => hook.run(outputs),
+            None => Ok(()),
+        }
+    }
     fn retain_outputs(
         &mut self,
         database: &dyn telchar::persistence::DatabaseSource,
         build: &SharedBuild,
         _: Duration,
     ) -> io::Result<()> {
+        assert!(!self.hooked, "retention must precede the output hook");
         if self.expire_on_retention {
             let attempt =
                 telchar::persistence::read_shared_build_attempt(database, &build.derivation_path)
@@ -54,6 +66,7 @@ impl SharedBuildOutputStore for OutputStore {
     }
 
     fn validate_outputs(&mut self, _: &telchar::build::BuildRequest) -> io::Result<()> {
+        self.validated = true;
         if self.validation_failure {
             Err(io::Error::other("output authority rejected"))
         } else {
@@ -65,6 +78,10 @@ impl SharedBuildOutputStore for OutputStore {
         database: &dyn telchar::persistence::DatabaseSource,
         build: &SharedBuild,
     ) -> io::Result<()> {
+        assert!(
+            self.hooked,
+            "publication protection preceded the output hook"
+        );
         for root in
             telchar::persistence::prepare_post_build_hook_roots(database, &build.derivation_path)
                 .map_err(io::Error::other)?
@@ -1041,4 +1058,111 @@ fn capability_disagreement_and_missing_adopted_execution_fail_closed() {
             SharedBuildState::Failed
         );
     }
+}
+
+#[test]
+fn recovered_output_hook_failure_precedes_success_and_publication() {
+    for command in [
+        "cat >/dev/null; exit 7",
+        "cat >/dev/null; while :; do :; done",
+    ] {
+        let fixture = PostgresFixture::start();
+        telchar::persistence::migrate(fixture.url()).unwrap();
+        claim(&fixture, "local", BackendKind::Local, None);
+        let hook = telchar::service::output_hook::OutputHook::new(
+            "/bin/sh",
+            ["-c", command],
+            Duration::from_millis(100),
+            1024,
+        )
+        .unwrap();
+        let mut outputs = OutputStore {
+            valid: BTreeSet::from([OUTPUT.to_owned()]),
+            hook: Some(hook),
+            ..Default::default()
+        };
+        let database = telchar::persistence::Database::connect(fixture.url())
+            .unwrap()
+            .with_post_build_hooks(true);
+        let outcome = reconcile_active_shared_builds(
+            &database,
+            Duration::from_secs(60),
+            &mut outputs,
+            &mut Backends::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.succeeded, 0);
+        assert!(outputs.hooked);
+        assert_eq!(outputs.discarded, [OUTPUT]);
+        let build = telchar::persistence::read_shared_build(&database, DERIVATION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            build.failure_classification.as_deref(),
+            Some("output-hook-failure")
+        );
+        assert_eq!(
+            fixture
+                .connect()
+                .query_one("SELECT count(*) FROM post_build_hooks_outbox", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+    }
+}
+
+#[test]
+fn recovered_output_hook_success_precedes_publication_and_is_not_replayed_for_durable_success() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    claim(&fixture, "local", BackendKind::Local, None);
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("hook-input");
+    let hook = telchar::service::output_hook::OutputHook::new(
+        "/bin/sh",
+        ["-c", "cat >> \"$1\"", "hook", input.to_str().unwrap()],
+        Duration::from_secs(1),
+        1024,
+    )
+    .unwrap();
+    let mut outputs = OutputStore {
+        valid: BTreeSet::from([OUTPUT.to_owned()]),
+        hook: Some(hook),
+        ..Default::default()
+    };
+    let database = telchar::persistence::Database::connect(fixture.url())
+        .unwrap()
+        .with_post_build_hooks(true);
+    let mut backends = Backends::default();
+    let outcome = reconcile_active_shared_builds(
+        &database,
+        Duration::from_secs(60),
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(outcome.succeeded, 1);
+    assert!(outputs.hooked);
+    assert_eq!(
+        fixture
+            .connect()
+            .query_one("SELECT count(*) FROM post_build_hooks_outbox", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    let outcome = reconcile_active_shared_builds(
+        &database,
+        Duration::from_secs(60),
+        &mut outputs,
+        &mut backends,
+    )
+    .unwrap();
+    assert_eq!(outcome.succeeded, 0);
+    assert_eq!(
+        std::fs::read_to_string(input).unwrap(),
+        format!("[\"{OUTPUT}\"]\n")
+    );
 }

@@ -49,6 +49,10 @@ impl PostBuildHook {
     }
 
     pub fn run(&self, outputs: &[String]) -> io::Result<()> {
+        self.run_named(outputs, "post_build_hook")
+    }
+
+    pub(crate) fn run_named(&self, outputs: &[String], hook: &str) -> io::Result<()> {
         let input = serde_json::to_vec(outputs).map_err(|_| invalid())?;
         let input_length = input.len().checked_add(1).ok_or_else(invalid)?;
         if outputs.is_empty() || input_length > self.maximum_input_bytes {
@@ -98,7 +102,7 @@ impl PostBuildHook {
                     Err(_) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        log_output(&diagnostics, &truncated);
+                        log_output(&diagnostics, &truncated, hook);
                         return Err(command_failed());
                     }
                 }
@@ -106,7 +110,7 @@ impl PostBuildHook {
             if let Some(status) = child.try_wait().map_err(|_| command_failed())? {
                 collect_output(&mut stdout, &mut diagnostics[0], &mut truncated[0]);
                 collect_output(&mut stderr, &mut diagnostics[1], &mut truncated[1]);
-                log_output(&diagnostics, &truncated);
+                log_output(&diagnostics, &truncated, hook);
                 return if status.success() {
                     Ok(())
                 } else {
@@ -118,7 +122,7 @@ impl PostBuildHook {
                 let _ = child.wait();
                 collect_output(&mut stdout, &mut diagnostics[0], &mut truncated[0]);
                 collect_output(&mut stderr, &mut diagnostics[1], &mut truncated[1]);
-                log_output(&diagnostics, &truncated);
+                log_output(&diagnostics, &truncated, hook);
                 return Err(command_failed());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -142,15 +146,16 @@ fn collect_output(reader: &mut impl Read, output: &mut Vec<u8>, truncated: &mut 
     }
 }
 
-fn log_output(diagnostics: &[Vec<u8>; 2], truncated: &[bool; 2]) {
+fn log_output(diagnostics: &[Vec<u8>; 2], truncated: &[bool; 2], hook: &str) {
     for (index, stream) in ["stdout", "stderr"].into_iter().enumerate() {
         if !diagnostics[index].is_empty() || truncated[index] {
             tracing::debug!(
                 event = "post_build_hook.output",
+                hook,
                 stream,
                 truncated = truncated[index],
                 output = ?String::from_utf8_lossy(&diagnostics[index]),
-                "post-build hook command output"
+                "bounded hook command output"
             );
         }
     }

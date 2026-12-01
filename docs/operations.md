@@ -366,6 +366,55 @@ The Nix builder entry describes the requested system and features. It cannot sel
 
 Requester disconnect normally leaves admitted execution running. Followers share the same execution and do not consume another execution slot or backend permit.
 
+## Synchronous output hook
+
+An optional output hook gates newly completed shared executions. Use it for
+operator-owned output processing such as signing in the gateway store:
+
+```toml
+[output_hook]
+executable = "/run/current-system/sw/bin/sign-gateway-outputs"
+arguments = []
+timeout_seconds = 300
+maximum_input_bytes = 65536
+```
+
+Telchar invokes the absolute executable directly, with no shell interpolation.
+Stdin is one newline-terminated JSON array of authoritative output paths, for
+example `["/nix/store/…-out"]`. The script must parse JSON and pass paths as
+separate arguments to its tools, not interpolate them into shell code. This
+uses the same bounded command runner as the post-build hook: positive timeout
+and input limit, at most 64 arguments of at most 4096 bytes each, and at most
+4096 diagnostic bytes per stream retained at DEBUG (`post_build_hook.output`,
+`hook = "output_hook"`). Never print credentials or key material. Commands run
+with daemon permissions; signing credentials and gateway-store access remain
+deployment responsibilities, not Telchar configuration or native cryptography.
+Keep private keys in protected files outside the Nix store.
+
+The hook runs synchronously after output validation/import, prerequisite
+success and retention, before durable success, follower completion, requester
+success and cache-publication delivery. Nonzero exit, spawn/input error or
+timeout fails the shared attempt closed with `output-hook-failure`; no
+publication is enqueued. Imported paths may remain in the gateway store even
+when the attempt fails. The hook does not roll back external side effects.
+No hook configured preserves normal behavior. Changing the hook requires a
+daemon restart; SIGHUP rejects changes.
+
+Only the owner of a newly completed attempt runs it, including gateway
+substitution and recovered output-first completion. Standalone uploads and
+coalesced followers do not run it. Reuse of already durable successful results
+does not rerun it: enabling a signing hook is **not retroactive signing** or a
+signature requirement for every path already in the gateway store. Output
+processing is not client-upload verification or a per-path authorization layer.
+
+Recovery also runs the current configured hook before recovered success.
+A crash after command success but before durable completion can replay it;
+there is no exactly-once guarantee or durable hook acknowledgement. Scripts
+must be idempotent and tolerate replay and partial side effects. Ordinary
+command failure is terminal, not an automatic build retry. The separate
+`post_build_hook` remains the asynchronous cache publisher and may optionally
+wait for acknowledgement as described below; it is not a signing gate.
+
 ## Post-build hook
 
 An optional command runs after successful builds and is configured in strict TOML:
@@ -404,7 +453,7 @@ Delivery is at least once: a crash between upload and acknowledgement can repeat
 
 When multiple gateways share a cache, configure `narinfo-cache-negative-ttl = 0` (or a short value) on each gateway's Nix daemon. A cached miss can otherwise hide another gateway's cache publication until its negative cache entry expires.
 
-Configure hooks only through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol. The [direct-store example](../examples/direct-store/README.md) includes a JSON-consuming publication script, client copy-back signing requirements, and graph admission log interpretation. Gateway signing keys belong in protected files outside the Nix store; configure `secret-key-files` on the gateway Nix daemon and `trusted-public-keys` on clients, not in Telchar TOML.
+Configure cache-publication hooks through `[post_build_hook]`. Cache publication is one use, not a built-in cache protocol. The [direct-store example](../examples/direct-store/README.md) includes a JSON-consuming publication script, client copy-back signing requirements, and graph admission log interpretation. Gateway signing keys belong in protected files outside the Nix store; configure `secret-key-files` on the gateway Nix daemon and `trusted-public-keys` on clients, not in Telchar TOML.
 
 ## Read-only operator CLI
 
