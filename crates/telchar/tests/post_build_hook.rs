@@ -210,3 +210,37 @@ fn publisher_rejects_relative_executable_and_bounds_diagnostics() {
 
     assert_eq!(error.to_string(), "post-build hook command failed");
 }
+
+#[test]
+fn hook_failure_terminates_descendants_before_returning() {
+    for timeout in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let started = root.path().join("descendant-started");
+        let marker = root.path().join("late-side-effect");
+        let command = format!(
+            "cat >/dev/null; (touch \"$1\"; sleep 0.6; touch \"$2\") & while [ ! -e \"$1\" ]; do sleep 0.01; done; {}",
+            if timeout { "wait" } else { "exit 7" },
+        );
+        let hook = PostBuildHook::new(
+            "/bin/sh",
+            [
+                "-c",
+                &command,
+                "hook",
+                started.to_str().unwrap(),
+                marker.to_str().unwrap(),
+            ],
+            Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(hook.run(&["output".into()]).is_err());
+        assert!(started.exists(), "descendant must exist before failure");
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(
+            !marker.exists(),
+            "descendant survived {}",
+            if timeout { "timeout" } else { "nonzero exit" }
+        );
+    }
+}

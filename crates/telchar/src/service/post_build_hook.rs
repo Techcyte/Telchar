@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -58,13 +59,15 @@ impl PostBuildHook {
         if outputs.is_empty() || input_length > self.maximum_input_bytes {
             return Err(invalid());
         }
-        let mut child = Command::new(&self.executable)
+        let child = Command::new(&self.executable)
             .args(&self.arguments)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| command_failed())?;
+        let mut child = HookProcess(child);
         let mut stdout = child.stdout.take().ok_or_else(command_failed)?;
         let mut stderr = child.stderr.take().ok_or_else(command_failed)?;
         rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK)
@@ -100,8 +103,7 @@ impl PostBuildHook {
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
                     Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        child.terminate();
                         log_output(&diagnostics, &truncated, hook);
                         return Err(command_failed());
                     }
@@ -118,8 +120,7 @@ impl PostBuildHook {
                 };
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.terminate();
                 collect_output(&mut stdout, &mut diagnostics[0], &mut truncated[0]);
                 collect_output(&mut stderr, &mut diagnostics[1], &mut truncated[1]);
                 log_output(&diagnostics, &truncated, hook);
@@ -170,4 +171,36 @@ fn invalid() -> io::Error {
 
 fn command_failed() -> io::Error {
     io::Error::other("post-build hook command failed")
+}
+
+// Also covers setup/poll failures and nonzero exits, not only timeout paths.
+struct HookProcess(std::process::Child);
+
+impl HookProcess {
+    fn terminate(&mut self) {
+        if let Some(pid) = rustix::process::Pid::from_raw(self.0.id() as rustix::process::RawPid) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl std::ops::Deref for HookProcess {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HookProcess {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for HookProcess {
+    fn drop(&mut self) {
+        self.terminate();
+    }
 }
