@@ -64,7 +64,7 @@ fn connection_failure_trace_is_bounded() {
     let mut query = GatewayStoreQuery::new(
         GatewayStoreEndpoint::parse("unix:///nonexistent/sensitive-socket-marker").unwrap(),
     );
-    let trace = capture(tracing::Level::TRACE, || {
+    let trace = capture(tracing::Level::WARN, || {
         let error = query
             .query_valid_paths(
                 &[b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sensitive-path-marker".to_vec()],
@@ -73,8 +73,39 @@ fn connection_failure_trace_is_bounded() {
             .unwrap_err();
         assert!(!error.to_string().contains("sensitive-"));
     });
-    assert!(trace.contains("store.daemon.connected"), "{trace}");
-    assert!(trace.contains("success=false"), "{trace}");
+    assert!(trace.contains("store.daemon.operation_failed"), "{trace}");
+    assert!(trace.contains("operation=\"connect\""), "{trace}");
+    assert!(trace.contains("error_kind=NotFound"), "{trace}");
+    assert!(!trace.contains("sensitive-"), "{trace}");
+}
+
+#[test]
+fn stalled_handshake_reports_operation_without_peer_payload() {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+    let directory =
+        std::env::temp_dir().join(format!("telchar-query-trace-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let socket = directory.join("sensitive-socket-marker");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    });
+    let endpoint = GatewayStoreEndpoint::parse(&format!("unix://{}", socket.display())).unwrap();
+    let trace = capture(tracing::Level::WARN, || {
+        let error = telchar::store::GatewayStoreConnection::connect_with_timeout(
+            &endpoint,
+            Duration::from_millis(20),
+        )
+        .err()
+        .unwrap();
+        assert!(!error.to_string().contains("sensitive-"));
+    });
+    peer.join().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+    assert!(trace.contains("operation=\"handshake\""), "{trace}");
+    assert!(trace.contains("error_kind="), "{trace}");
     assert!(!trace.contains("sensitive-"), "{trace}");
 }
 

@@ -97,7 +97,7 @@ impl GatewayStoreConnection {
             elapsed_us = connecting.map(|start| start.elapsed().as_micros() as u64),
             success = stream.is_ok()
         );
-        let stream = stream.map_err(|_| connection_error())?;
+        let stream = stream.map_err(|error| operation_error("connect", error))?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|_| connection_error())?;
@@ -117,9 +117,9 @@ impl GatewayStoreConnection {
                 client,
                 shutdown_stream,
             }),
-            Err(_) => {
+            Err(error) => {
                 let _ = shutdown_stream.shutdown(Shutdown::Both);
-                Err(connection_error())
+                Err(operation_error("handshake", error))
             }
         }
     }
@@ -131,14 +131,14 @@ impl GatewayStoreConnection {
     pub fn add_temporary_root(&mut self, path: &[u8]) -> io::Result<()> {
         self.client
             .add_temporary_root(path)
-            .map_err(|_| connection_error())
+            .map_err(|error| operation_error("add-temporary-root", error))
     }
 
     pub fn is_valid_path(&mut self, path: &[u8]) -> io::Result<bool> {
         super::telemetry::run("is_valid_path", || {
             self.client
                 .is_valid_path(path)
-                .map_err(|_| connection_error())
+                .map_err(|error| operation_error("is-valid-path", error))
         })
     }
 
@@ -152,7 +152,7 @@ impl GatewayStoreConnection {
         let result = super::telemetry::run("query_valid_paths", || {
             self.client
                 .query_valid_paths(paths, substitute)
-                .map_err(|_| connection_error())
+                .map_err(|error| operation_error("query-valid-paths", error))
         });
         tracing::trace!(
             event = "store.daemon.query_valid_paths",
@@ -168,7 +168,7 @@ impl GatewayStoreConnection {
         let result = super::telemetry::run("query_path_info", || {
             self.client
                 .query_path_info(path)
-                .map_err(|_| connection_error())
+                .map_err(|error| operation_error("query-path-info", error))
         });
         tracing::debug!(
             event = "store.daemon.query_path_info.completed",
@@ -183,7 +183,7 @@ impl GatewayStoreConnection {
         super::telemetry::run("query_missing", || {
             self.client
                 .query_missing(targets)
-                .map_err(|_| connection_error())
+                .map_err(|error| operation_error("query-missing", error))
         })
     }
 
@@ -213,7 +213,7 @@ impl GatewayStoreConnection {
         super::telemetry::run("ensure_path", || {
             self.client
                 .ensure_path(path)
-                .map_err(|_| connection_error())
+                .map_err(|error| operation_error("ensure-path", error))
         })
     }
 
@@ -352,6 +352,17 @@ pub(super) fn connect_until(
     let stream = UnixStream::from(fd);
     stream.set_nonblocking(false)?;
     Ok(stream)
+}
+
+fn operation_error(operation: &'static str, error: io::Error) -> io::Error {
+    tracing::warn!(
+        event = "store.daemon.operation_failed",
+        operation,
+        error_kind = ?error.kind(),
+        raw_os_error = error.raw_os_error(),
+        "gateway Nix daemon operation failed"
+    );
+    io::Error::new(error.kind(), CONNECTION_ERROR)
 }
 
 fn connection_error() -> io::Error {
