@@ -52,6 +52,8 @@ Scheduling examines at most 256 entries per pass and retains its cursor across q
 
 Within a priority tier, locality first favors the backend that completed the most nodes of the same direct-store request, then ranks retained input NAR bytes attributed to their producers. Same-request completion history is process-local; it does not create new durable state or override available capacity. Scores saturate at `u64::MAX`; missing records contribute nothing and ties keep configuration order. Sizes come from the current input closure, without additional durable producer state. Backend hints remain advisory: Nomad uses soft node affinity; SSH prefers a matching ready builder with capacity. Neither can migrate accepted execution.
 
+Producer locality adds one saturating chain-priority point below subject/request fairness. Three locality-driven bypasses force the oldest eligible work in the same request tier next; unregistered FIFO work has one-place lookahead. Hints are scoped to queued execution and rechecked against compatibility and SSH health/inventory without reserving capacity. The restart-only `producer_affinity_priority` switch defaults to enabled and controls queue and Nomad priority bonuses, not soft placement affinity or recovery identity.
+
 ### Direct-store graph execution
 
 The session admits a bounded graph before execution and owns its readiness state
@@ -131,8 +133,6 @@ checks exact expected gateway outputs first. Valid outputs win regardless of the
 - **Nomad:** adopt only the persisted backend name and deterministic job identity. Do not change that name's endpoint or namespace while work is in flight.
 
 Backends are interchangeable only before dispatch. Recovery never migrates active work or blindly resubmits it. Direct-store graph readiness, priorities, and unstarted nodes are process-local: restart recovers running nodes through the same durable identities but drops unstarted nodes. Resubmission reconstructs the graph and priorities and joins or reuses existing work; no migration or retry mechanism is added.
-
-Producer locality adds one saturating chain-priority point below subject/request fairness. Three locality-driven bypasses force the oldest eligible work in the same request tier next; unregistered FIFO work has one-place lookahead. Hints are scoped to queued execution and rechecked against compatibility and SSH health/inventory without reserving capacity. The restart-only `producer_affinity_priority` switch defaults to enabled and controls queue and Nomad priority bonuses, not soft placement affinity or recovery identity.
 
 ## Gateway store
 
