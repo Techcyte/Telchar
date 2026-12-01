@@ -107,6 +107,12 @@ impl StoreImportBackend for GatewayStoreImport {
         source: &mut dyn Read,
     ) -> io::Result<()> {
         let started = std::time::Instant::now();
+        tracing::debug!(
+            event = "store.import.started",
+            channel = "upload",
+            nar_bytes = info.nar_size(),
+            reference_count = info.references().len()
+        );
         crate::service::metrics::transfer_started("inbound", "store_nar", "gateway_store");
         let result = (|| {
             let declared = declared_path_info(info)?;
@@ -125,6 +131,7 @@ impl StoreImportBackend for GatewayStoreImport {
             })?;
             Ok(())
         })();
+        tracing::debug!(event = "store.import.completed", channel = "upload", success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind), elapsed_ms = started.elapsed().as_millis());
         match &result {
             Ok(()) => crate::service::metrics::transfer_finished(
                 "inbound",

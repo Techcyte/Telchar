@@ -289,11 +289,15 @@ impl StoreRetentionBackend for FilesystemStoreRetentionBackend {
     }
 
     fn rollback(&mut self, retained: &[RetainedPath]) -> io::Result<()> {
-        rollback_paths(&self.root_directory, retained)
+        let result = rollback_paths(&self.root_directory, retained);
+        tracing::debug!(event = "store.retention.completed", operation = "rollback", path_count = retained.len(), success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind));
+        result
     }
 
     fn release(&mut self, released: &[ReleasedRetentionEntry]) -> io::Result<()> {
-        release_paths(&self.root_directory, released)
+        let result = release_paths(&self.root_directory, released);
+        tracing::debug!(event = "store.retention.completed", operation = "release", path_count = released.len(), success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind));
+        result
     }
 }
 
@@ -459,15 +463,27 @@ impl StoreRetentionBackend for NixStoreRetentionBackend {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        self.retain_entries(entries)
+        let started = std::time::Instant::now();
+        tracing::debug!(
+            event = "store.retention.started",
+            operation = "retain",
+            path_count = entries.len()
+        );
+        let result = self.retain_entries(entries);
+        tracing::debug!(event = "store.retention.completed", operation = "retain", path_count = entries.len(), success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind), elapsed_ms = started.elapsed().as_millis());
+        result
     }
 
     fn rollback(&mut self, retained: &[RetainedPath]) -> io::Result<()> {
-        rollback_paths(&self.root_directory, retained)
+        let result = rollback_paths(&self.root_directory, retained);
+        tracing::debug!(event = "store.retention.completed", operation = "rollback", path_count = retained.len(), success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind));
+        result
     }
 
     fn release(&mut self, released: &[ReleasedRetentionEntry]) -> io::Result<()> {
-        release_paths(&self.root_directory, released)
+        let result = release_paths(&self.root_directory, released);
+        tracing::debug!(event = "store.retention.completed", operation = "release", path_count = released.len(), success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind));
+        result
     }
 }
 

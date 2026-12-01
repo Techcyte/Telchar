@@ -413,6 +413,27 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 
 #[test]
 fn renewal_worker_pauses_admission_and_recovers_same_generation_for_both_owners() {
+    let name = "renewal_worker_pauses_admission_and_recovers_same_generation_for_both_owners";
+    if !telchar_test_support::process::is_child(name) {
+        let output = telchar_test_support::process::assert_success(
+            &mut telchar_test_support::process::command(name),
+        );
+        let logs = String::from_utf8_lossy(&output.stdout);
+        for marker in [
+            "database.ownership.admission",
+            "decision=\"wait\"",
+            "decision=\"resume\"",
+            "connection-uncertain",
+        ] {
+            assert!(logs.contains(marker), "{marker}: {logs}");
+        }
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .without_time()
+        .init();
     for local_executor in [false, true] {
         let mut fixture = PostgresFixture::start();
         telchar::persistence::migrate(fixture.url()).unwrap();

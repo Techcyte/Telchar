@@ -30,6 +30,7 @@ struct SchedulerState {
     request_fifo: BTreeMap<String, i64>,
     next_preparation: u64,
     preparing: BTreeMap<u64, ReadyCohort>,
+    reported_decisions: Option<[usize; 4]>,
 }
 
 struct ReadyCohort {
@@ -118,6 +119,7 @@ impl SharedBuildScheduler {
                 request_fifo: BTreeMap::new(),
                 next_preparation: 0,
                 preparing: BTreeMap::new(),
+                reported_decisions: None,
             }),
             changed: Condvar::new(),
         })
@@ -216,7 +218,8 @@ impl SharedBuildScheduler {
         cancelled: &mut dyn FnMut() -> io::Result<bool>,
     ) -> io::Result<SharedBuild> {
         let started = Instant::now();
-        tracing::trace!(
+        tracing::debug!(
+            derivation_path,
             event = "shared_build.scheduler.wait.started",
             "shared build scheduler admission wait started"
         );
@@ -224,8 +227,15 @@ impl SharedBuildScheduler {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reported_state = None;
         loop {
             if cancelled()? {
+                tracing::debug!(
+                    event = "shared_build.scheduler.wait.completed",
+                    derivation_path,
+                    reason = "cancelled",
+                    elapsed_ms = started.elapsed().as_millis()
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "queued build cancelled",
@@ -239,6 +249,10 @@ impl SharedBuildScheduler {
             let build = persistence::read_shared_build(&self.database, derivation_path)
                 .map_err(shared_build_error)?
                 .ok_or_else(|| io::Error::other("queued shared build is unavailable"))?;
+            if reported_state != Some(build.state) {
+                tracing::debug!(event = "shared_build.scheduler.wait.state", derivation_path, state = ?build.state, reason = if build.state == SharedBuildState::Claimed { "quota-or-ready-cohort" } else { "placement-or-admission" });
+                reported_state = Some(build.state);
+            }
             match build.state {
                 SharedBuildState::Running
                     if persistence::shared_build_waits_for_placement(
@@ -249,6 +263,7 @@ impl SharedBuildScheduler {
                 SharedBuildState::Running => {
                     tracing::debug!(
                         event = "shared_build.scheduler.admitted",
+                        derivation_path,
                         duration_ms = started.elapsed().as_millis(),
                         "shared build admitted by scheduler"
                     );
@@ -392,6 +407,7 @@ impl SharedBuildScheduler {
         let started = Instant::now();
         let mut examined_subjects = 0;
         let mut admitted_builds = 0_usize;
+        let mut decisions = [0; 4];
         tracing::trace!(
             event = "shared_build.scheduler.examination.started",
             "shared build scheduler examination started"
@@ -414,6 +430,7 @@ impl SharedBuildScheduler {
                     duration_ms = started.elapsed().as_millis(),
                     "shared build scheduler examination completed"
                 );
+                debug_decisions(state, decisions);
                 return Ok(());
             };
             if examined_subjects > 0
@@ -426,6 +443,7 @@ impl SharedBuildScheduler {
                     duration_ms = started.elapsed().as_millis(),
                     "shared build scheduler examination completed"
                 );
+                debug_decisions(state, decisions);
                 return Ok(());
             }
             if saturated_subjects.contains(&entry.quota_subject) {
@@ -437,6 +455,7 @@ impl SharedBuildScheduler {
             let limits = (self.limits_for_subject)(&entry.quota_subject);
             let subject = entry.quota_subject.clone();
             let Some(entry) = self.select_subject_node(state, entry)? else {
+                decisions[0] += 1;
                 saturated_subjects.insert(subject);
                 continue;
             };
@@ -453,6 +472,7 @@ impl SharedBuildScheduler {
                 )
                 .map_err(shared_build_error)?
                 {
+                    decisions[1] += 1;
                     saturated_subjects.insert(entry.quota_subject);
                     continue;
                 }
@@ -477,9 +497,12 @@ impl SharedBuildScheduler {
                     self.changed.notify_all();
                 }
                 Err(error) if error.failure() == SharedBuildFailure::Quota => {
+                    decisions[2] += 1;
                     saturated_subjects.insert(entry.quota_subject);
                 }
-                Err(error) if error.failure() == SharedBuildFailure::InvalidState => {}
+                Err(error) if error.failure() == SharedBuildFailure::InvalidState => {
+                    decisions[3] += 1;
+                }
                 Err(error) => return Err(shared_build_error(error)),
             }
         }
@@ -490,7 +513,22 @@ impl SharedBuildScheduler {
             duration_ms = started.elapsed().as_millis(),
             "shared build scheduler examination completed"
         );
+        debug_decisions(state, decisions);
         Ok(())
+    }
+}
+
+fn debug_decisions(state: &mut SchedulerState, decisions: [usize; 4]) {
+    if tracing::enabled!(tracing::Level::DEBUG) && state.reported_decisions != Some(decisions) {
+        tracing::debug!(
+            event = "shared_build.scheduler.decision",
+            ready_cohort_pending_count = decisions[0],
+            placement_quota_wait_count = decisions[1],
+            subject_quota_wait_count = decisions[2],
+            state_changed_count = decisions[3],
+            reason = "examination-summary"
+        );
+        state.reported_decisions = Some(decisions);
     }
 }
 

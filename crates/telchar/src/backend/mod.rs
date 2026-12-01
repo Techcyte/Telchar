@@ -476,6 +476,11 @@ impl BackendPool {
         let wait_target_name = preferred.name().to_owned();
         let wait_target_kind = preferred.kind().as_str();
         let started = Instant::now();
+        tracing::debug!(
+            event = "backend.permit.wait.started",
+            backend_name = wait_target_name,
+            timeout_ms = timeout.as_millis()
+        );
         crate::service::metrics::backend_permit_wait_started(
             &wait_target_name,
             wait_target_kind,
@@ -531,6 +536,12 @@ impl BackendPool {
                     started.elapsed(),
                     self.inner.capacity_class,
                 );
+                tracing::debug!(
+                    event = "backend.permit.wait.completed",
+                    backend_name = target.name(),
+                    reason = "capacity-acquired",
+                    elapsed_ms = started.elapsed().as_millis()
+                );
                 return Ok(BackendPermit {
                     pool: Arc::clone(&self.inner),
                     index,
@@ -548,6 +559,11 @@ impl BackendPool {
                     &wait_target_name,
                     wait_target_kind,
                     self.inner.capacity_class,
+                );
+                tracing::debug!(
+                    event = "backend.permit.wait.completed",
+                    reason = "capacity-timeout",
+                    elapsed_ms = started.elapsed().as_millis()
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -572,6 +588,11 @@ impl BackendPool {
                     wait_target_kind,
                     self.inner.capacity_class,
                 );
+                tracing::debug!(
+                    event = "backend.permit.wait.completed",
+                    reason = "capacity-timeout",
+                    elapsed_ms = started.elapsed().as_millis()
+                );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "backend permit wait timed out",
@@ -584,6 +605,11 @@ impl BackendPool {
         let started = Instant::now();
         let target_name = self.inner.targets[index].name().to_owned();
         let target_kind = self.inner.targets[index].kind().as_str();
+        tracing::debug!(
+            event = "backend.permit.wait.started",
+            backend_name = target_name,
+            timeout_ms = timeout.as_millis()
+        );
         crate::service::metrics::backend_permit_wait_started(
             &target_name,
             target_kind,
@@ -624,6 +650,12 @@ impl BackendPool {
                     started.elapsed(),
                     self.inner.capacity_class,
                 );
+                tracing::debug!(
+                    event = "backend.permit.wait.completed",
+                    backend_name = target.name(),
+                    reason = "capacity-acquired",
+                    elapsed_ms = started.elapsed().as_millis()
+                );
                 return Ok(BackendPermit {
                     pool: Arc::clone(&self.inner),
                     index,
@@ -641,6 +673,11 @@ impl BackendPool {
                     &target_name,
                     target_kind,
                     self.inner.capacity_class,
+                );
+                tracing::debug!(
+                    event = "backend.permit.wait.completed",
+                    reason = "capacity-timeout",
+                    elapsed_ms = started.elapsed().as_millis()
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -664,6 +701,11 @@ impl BackendPool {
                     &target_name,
                     target_kind,
                     self.inner.capacity_class,
+                );
+                tracing::debug!(
+                    event = "backend.permit.wait.completed",
+                    reason = "capacity-timeout",
+                    elapsed_ms = started.elapsed().as_millis()
                 );
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,

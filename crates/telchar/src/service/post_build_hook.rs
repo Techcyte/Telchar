@@ -155,8 +155,8 @@ fn log_output(diagnostics: &[Vec<u8>; 2], truncated: &[bool; 2], hook: &str) {
                 hook,
                 stream,
                 truncated = truncated[index],
-                output = ?String::from_utf8_lossy(&diagnostics[index]),
-                "bounded hook command output"
+                captured_bytes = diagnostics[index].len(),
+                "hook command output withheld"
             );
         }
     }

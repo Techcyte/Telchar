@@ -110,8 +110,8 @@ impl Write for LogOutput {
 }
 
 #[test]
-fn publisher_logs_bounded_stdout_and_stderr_at_debug() {
-    let name = "publisher_logs_bounded_stdout_and_stderr_at_debug";
+fn publisher_reports_output_counts_without_private_contents_at_debug() {
+    let name = "publisher_reports_output_counts_without_private_contents_at_debug";
     if !telchar_test_support::process::is_child(name) {
         telchar_test_support::process::assert_success(&mut telchar_test_support::process::command(
             name,
@@ -136,8 +136,9 @@ fn publisher_logs_bounded_stdout_and_stderr_at_debug() {
         .unwrap();
     let bytes = output.0.lock().unwrap();
     let logs = String::from_utf8_lossy(&bytes);
-    assert!(logs.contains("stdout-marker"), "{logs}");
-    assert!(logs.contains("stderr-marker"), "{logs}");
+    assert!(!logs.contains("stdout-marker"), "{logs}");
+    assert!(!logs.contains("stderr-marker"), "{logs}");
+    assert!(logs.contains("captured_bytes=4096"), "{logs}");
     assert!(logs.contains("post_build_hook.output"), "{logs}");
     assert!(logs.contains("truncated=true"), "{logs}");
     assert!(bytes.len() < 70000, "diagnostic output is bounded");

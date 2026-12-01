@@ -683,6 +683,27 @@ fn invalid_registered_outputs_cannot_become_recovered_success() {
 
 #[test]
 fn complete_expected_outputs_win_before_backend_recovery() {
+    let name = "complete_expected_outputs_win_before_backend_recovery";
+    if !telchar_test_support::process::is_child(name) {
+        let output = telchar_test_support::process::assert_success(
+            &mut telchar_test_support::process::command(name),
+        );
+        let logs = String::from_utf8_lossy(&output.stdout);
+        for marker in [
+            "shared_build.recovery.examine",
+            "gateway-outputs-present",
+            "shared_build.recovery.completed",
+            DERIVATION,
+        ] {
+            assert!(logs.contains(marker), "{marker}: {logs}");
+        }
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .without_time()
+        .init();
     let fixture = PostgresFixture::start();
     telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
     claim(&fixture, "missing-backend", BackendKind::Local, None);
@@ -838,6 +859,26 @@ fn output_only_execution_uses_configured_backend_recovery_capability() {
 
 #[test]
 fn adoptable_execution_resumes_only_with_matching_persisted_capabilities() {
+    let name = "adoptable_execution_resumes_only_with_matching_persisted_capabilities";
+    if !telchar_test_support::process::is_child(name) {
+        let output = telchar_test_support::process::assert_success(
+            &mut telchar_test_support::process::command(name),
+        );
+        let logs = String::from_utf8_lossy(&output.stdout);
+        for marker in [
+            "exact-execution-identity",
+            "adopted-active",
+            "attempt_id=Some(",
+        ] {
+            assert!(logs.contains(marker), "{marker}: {logs}");
+        }
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .without_time()
+        .init();
     let fixture = PostgresFixture::start();
     telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
     claim(

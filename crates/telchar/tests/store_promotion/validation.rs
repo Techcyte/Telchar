@@ -38,6 +38,78 @@ fn promotes_matching_staged_nar_and_verifies_registered_metadata() {
 }
 
 #[test]
+fn promotion_debug_diagnostics_explain_hash_rejection_without_private_metadata() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for debug in [false, true] {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(if debug {
+                tracing::Level::DEBUG
+            } else {
+                tracing::Level::INFO
+            })
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let staging = TestDirectory::create();
+            let mut declared = declared_path_info();
+            declared.signatures = vec!["private-signature-sentinel".into()];
+            let mut backend = RecordingBackend::accepting(registered_path_info());
+            validate_and_promote_nar(
+                Cursor::new(regular_nar(CONTENT)),
+                staging.path(),
+                Path::new(STORE_DIRECTORY),
+                &declared,
+                &mut backend,
+            )
+            .unwrap();
+            let mut nar = regular_nar(CONTENT);
+            nar[96] ^= 0xff;
+            assert!(
+                validate_and_promote_nar(
+                    Cursor::new(nar),
+                    staging.path(),
+                    Path::new(STORE_DIRECTORY),
+                    &declared,
+                    &mut backend
+                )
+                .is_err()
+            );
+        });
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        for marker in [
+            "store.promotion.started",
+            "store.promotion.completed",
+            "nar-hash-mismatch",
+            "success=true",
+            "success=false",
+        ] {
+            assert_eq!(logs.contains(marker), debug, "{marker}: {logs}");
+        }
+        assert!(!logs.contains("private-signature-sentinel"), "{logs}");
+        assert!(
+            !logs.contains(CONTENT.escape_ascii().to_string().as_str()),
+            "{logs}"
+        );
+    }
+}
+
+#[test]
 fn rejects_nar_above_transfer_limit_before_helper_invocation() {
     let staging = TestDirectory::create();
     let declared = declared_path_info();

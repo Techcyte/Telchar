@@ -75,11 +75,40 @@ pub(crate) struct OwnershipObserver {
 
 impl OwnershipObserver {
     pub(crate) fn wait_for_authority(&self) -> std::io::Result<()> {
+        let mut started = None;
         loop {
             let mut health = self.health.lock().expect("ownership health mutex");
-            health.check().map_err(std::io::Error::other)?;
+            health
+                .check()
+                .inspect_err(|error| {
+                    tracing::debug!(
+                        event = "database.ownership.admission",
+                        owner_kind = self.owner_kind,
+                        decision = "reject",
+                        reason = error.failure().as_str()
+                    );
+                })
+                .map_err(std::io::Error::other)?;
             if !health.recovering {
+                if let Some(started) = started {
+                    tracing::debug!(
+                        event = "database.ownership.admission",
+                        owner_kind = self.owner_kind,
+                        decision = "resume",
+                        elapsed_ms = std::time::Instant::elapsed(&started).as_millis()
+                    );
+                }
                 return Ok(());
+            }
+            if started.is_none() {
+                started = Some(Instant::now());
+                tracing::debug!(
+                    event = "database.ownership.admission",
+                    owner_kind = self.owner_kind,
+                    decision = "wait",
+                    reason = "connection-uncertain",
+                    uncertainty_sequence = health.uncertainty_sequence
+                );
             }
             drop(health);
             std::thread::sleep(Duration::from_millis(10));

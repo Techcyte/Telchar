@@ -92,49 +92,87 @@ pub fn wait_for_publication(
     cancelled: &mut dyn FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
     let started = std::time::Instant::now();
-    let database = database
-        .database()
-        .map_err(|_| io::Error::other("publication status unavailable"))?
-        .for_request(
-            started + timeout,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    loop {
-        if cancelled()? {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "publication wait cancelled",
-            ));
-        }
-        if started.elapsed() >= timeout {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "post-build publication timed out",
-            ));
-        }
-        match persistence::post_build_hook_status(&database, derivation_path).map_err(|_| {
+    tracing::debug!(
+        event = "publication.wait.started",
+        derivation_path,
+        timeout_ms = timeout.as_millis()
+    );
+    let result = (|| {
+        let mut reported_pending = false;
+        let database = database
+            .database()
+            .map_err(|_| io::Error::other("publication status unavailable"))?
+            .for_request(
+                started + timeout,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+        loop {
+            if cancelled()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "publication wait cancelled",
+                ));
+            }
             if started.elapsed() >= timeout {
-                io::Error::new(io::ErrorKind::TimedOut, "post-build publication timed out")
-            } else {
-                io::Error::other("publication status unavailable")
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "post-build publication timed out",
+                ));
             }
-        })? {
-            None => return Ok(()),
-            Some(persistence::PublicationStatus::Succeeded) => return Ok(()),
-            Some(persistence::PublicationStatus::Failed) => {
-                return Err(io::Error::other("post-build publication failed"));
+            match persistence::post_build_hook_status(&database, derivation_path).map_err(|_| {
+                if started.elapsed() >= timeout {
+                    io::Error::new(io::ErrorKind::TimedOut, "post-build publication timed out")
+                } else {
+                    io::Error::other("publication status unavailable")
+                }
+            })? {
+                None => {
+                    tracing::debug!(
+                        event = "publication.wait.decision",
+                        derivation_path,
+                        reason = "no-obligation"
+                    );
+                    return Ok(());
+                }
+                Some(persistence::PublicationStatus::Succeeded) => {
+                    tracing::debug!(
+                        event = "publication.wait.decision",
+                        derivation_path,
+                        reason = "acknowledged"
+                    );
+                    return Ok(());
+                }
+                Some(persistence::PublicationStatus::Failed) => {
+                    tracing::debug!(
+                        event = "publication.wait.decision",
+                        derivation_path,
+                        reason = "delivery-failed"
+                    );
+                    return Err(io::Error::other("post-build publication failed"));
+                }
+                _ => {
+                    if !reported_pending {
+                        tracing::debug!(
+                            event = "publication.wait.decision",
+                            derivation_path,
+                            reason = "delivery-pending"
+                        );
+                        reported_pending = true;
+                    }
+                }
             }
-            _ => {}
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "post-build publication timed out",
+                ));
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
         }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "post-build publication timed out",
-            ));
-        }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
-    }
+    })();
+    tracing::debug!(event = "publication.wait.completed", derivation_path, success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind), elapsed_ms = started.elapsed().as_millis());
+    result
 }
 
 pub fn prepare_outputs(
@@ -176,6 +214,12 @@ pub fn run_attempt(
     else {
         return Ok(false);
     };
+    tracing::debug!(
+        event = "publication.delivery.started",
+        attempt_id = hook_delivery.attempt_id,
+        delivery_attempt = hook_delivery.attempt_count,
+        output_count = hook_delivery.output_paths.len()
+    );
     database
         .database()
         .map_err(io::Error::other)?
@@ -183,6 +227,12 @@ pub fn run_attempt(
     if hook_delivery.attempt_count > policy.maximum_attempts
         || hook_delivery.age >= policy.maximum_age
     {
+        tracing::debug!(
+            event = "publication.delivery.decision",
+            attempt_id = hook_delivery.attempt_id,
+            reason = "retry-exhausted",
+            decision = "abandon"
+        );
         if persistence::abandon_post_build_hooks(database, &hook_delivery, "retry-exhausted")
             .map_err(io::Error::other)?
         {
@@ -198,6 +248,12 @@ pub fn run_attempt(
             .collect::<Vec<_>>();
         let valid = store.query_valid_paths(&paths, false)?;
         if paths.iter().any(|path| !valid.contains(path)) {
+            tracing::debug!(
+                event = "publication.delivery.decision",
+                attempt_id = hook_delivery.attempt_id,
+                reason = "missing-output",
+                decision = "abandon"
+            );
             if persistence::abandon_post_build_hooks(database, &hook_delivery, "missing-path")
                 .map_err(io::Error::other)?
             {
@@ -216,10 +272,21 @@ pub fn run_attempt(
             "failed"
         },
     );
+    tracing::debug!(event = "publication.delivery.completed", attempt_id = hook_delivery.attempt_id, delivery_attempt = hook_delivery.attempt_count, success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind), elapsed_ms = started.elapsed().as_millis(), decision = if result.is_ok() { "acknowledge" } else { "retry" });
     match result {
         Ok(()) => {
-            persistence::acknowledge_post_build_hooks(database, &hook_delivery)
+            let acknowledged = persistence::acknowledge_post_build_hooks(database, &hook_delivery)
                 .map_err(io::Error::other)?;
+            tracing::debug!(
+                event = "publication.delivery.acknowledged",
+                attempt_id = hook_delivery.attempt_id,
+                accepted = acknowledged,
+                reason = if acknowledged {
+                    "current-claim"
+                } else {
+                    "claim-no-longer-current"
+                }
+            );
         }
         Err(error) => {
             tracing::warn!(event = "post_build_hooks.attempt_failed", attempt = hook_delivery.attempt_count,

@@ -41,6 +41,12 @@ struct Operation {
 
 impl Drop for Operation {
     fn drop(&mut self) {
+        tracing::debug!(
+            event = "store.operation.completed",
+            operation = self.name,
+            outcome = self.outcome,
+            elapsed_ms = self.started.elapsed().as_millis()
+        );
         let instruments = instruments();
         let terminal = [
             KeyValue::new("operation", self.name),
@@ -58,6 +64,7 @@ impl Drop for Operation {
 }
 
 pub(super) fn run<T, E>(name: &'static str, action: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    tracing::debug!(event = "store.operation.started", operation = name);
     let span = tracing::info_span!(
         "store.operation",
         operation = name,

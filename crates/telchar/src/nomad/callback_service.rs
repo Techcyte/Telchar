@@ -879,7 +879,11 @@ fn receive_build_outputs<S: io::Read + io::Write>(
             }
             FrameKind::LogChunk => {
                 session.accept(Direction::WorkerToGateway, frame.clone())?;
-                tracing::debug!(event = "server.build.output", derivation_path, output = %String::from_utf8_lossy(frame.payload()));
+                tracing::debug!(
+                    event = "server.build.output",
+                    derivation_path,
+                    chunk_bytes = frame.payload().len()
+                );
                 if let Some(capture) = &capture {
                     capture.push(frame.payload());
                 }

@@ -425,7 +425,16 @@ pub fn validate_and_promote_nar(
     declared: &DeclaredPathInfo,
     backend: &mut impl StorePromotionBackend,
 ) -> io::Result<RegisteredPathInfo> {
-    validate_declaration(declared, store_directory)?;
+    let started = std::time::Instant::now();
+    tracing::debug!(
+        event = "store.promotion.started",
+        nar_bytes = declared.nar_size,
+        reference_count = declared.references.len(),
+        content_addressed = declared.content_address.is_some()
+    );
+    validate_declaration(declared, store_directory).inspect_err(|error| {
+        tracing::debug!(event = "store.promotion.decision", reason = "invalid-declaration", error_kind = ?error.kind());
+    })?;
     let nar_path = create_staging_file(staging_directory)?;
     let result = promote_staged(
         source,
@@ -436,6 +445,7 @@ pub fn validate_and_promote_nar(
         backend,
     );
     let cleanup = std::fs::remove_file(&nar_path);
+    tracing::debug!(event = "store.promotion.completed", success = result.is_ok() && cleanup.is_ok(), error_kind = ?result.as_ref().err().or_else(|| cleanup.as_ref().err()).map(io::Error::kind), elapsed_ms = started.elapsed().as_millis());
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
@@ -462,23 +472,39 @@ fn promote_staged(
         stage_nar_to_file(source, &mut staged, text_root)
     })?;
     if fingerprint.sha256 != declared.nar_hash {
+        tracing::debug!(
+            event = "store.promotion.decision",
+            reason = "nar-hash-mismatch"
+        );
         let error = io::Error::new(io::ErrorKind::InvalidData, "NAR hash mismatch");
         let _ = backend.is_valid_path(&declared.path);
         return Err(error);
     }
     if fingerprint.size != declared.nar_size {
+        tracing::debug!(
+            event = "store.promotion.decision",
+            reason = "nar-size-mismatch"
+        );
         let error = io::Error::new(io::ErrorKind::InvalidData, "NAR size mismatch");
         let _ = backend.is_valid_path(&declared.path);
         return Err(error);
     }
     for reference in &declared.references {
         if reference != &declared.path && !backend.is_valid_path(reference)? {
+            tracing::debug!(
+                event = "store.promotion.decision",
+                reason = "reference-not-valid"
+            );
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "reference is not valid",
             ));
         }
     }
+    tracing::debug!(
+        event = "store.promotion.decision",
+        reason = "nar-and-references-validated"
+    );
     staged.seek(SeekFrom::Start(0))?;
     let request = PromotionRequest {
         version: 1,
@@ -518,6 +544,10 @@ fn promote_staged(
         || registered.references != declared.references
         || registered.content_address != declared.content_address
     {
+        tracing::debug!(
+            event = "store.promotion.decision",
+            reason = "registered-metadata-mismatch"
+        );
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "registered metadata mismatch",

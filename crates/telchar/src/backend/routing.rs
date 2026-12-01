@@ -876,6 +876,44 @@ impl BuildBackend for BackendExecutor {
         system: &str,
         required_features: &[&str],
     ) -> io::Result<crate::backend::BackendTarget> {
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let mut supported = 0;
+            let mut excluded_policy = 0;
+            let mut excluded_ssh = 0;
+            let mut incompatible = 0;
+            for target in self.backends.inner.pool.targets() {
+                if !self.ordinary_target(target) {
+                    excluded_policy += 1;
+                } else if !target.supports(system, required_features) {
+                    incompatible += 1;
+                } else if target.kind() == BackendKind::StaticSsh
+                    && (!self
+                        .backends
+                        .inner
+                        .schedulable_static_ssh
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(target.name())
+                        || !self
+                            .backends
+                            .inner
+                            .static_ssh_health
+                            .is_ready(target.name()))
+                {
+                    excluded_ssh += 1;
+                } else {
+                    supported += 1;
+                }
+            }
+            tracing::debug!(
+                event = "backend.routing.candidates",
+                eligible_count = supported,
+                policy_excluded_count = excluded_policy,
+                incompatible_count = incompatible,
+                ssh_unready_count = excluded_ssh,
+                required_feature_count = required_features.len()
+            );
+        }
         let selected = self
             .backends
             .inner
@@ -1043,6 +1081,8 @@ impl BuildBackend for BackendExecutor {
         };
         tracing::debug!(
             event = "backend.execution.started",
+            request_id = execution.request_id(),
+            derivation_path = %String::from_utf8_lossy(execution.build().derivation_path()),
             backend_name = target_name,
             backend_kind = target_kind.as_str(),
             "backend execution started"
@@ -1125,6 +1165,7 @@ impl BuildBackend for BackendExecutor {
                 let liability = match liability {
                     Ok(attempt) => attempt,
                     Err(error) => {
+                        tracing::debug!(event = "backend.permit.retained", request_id = execution.request_id(), backend_name = target_name, reason = "nomad-obligation-query-uncertain", error_kind = ?error.kind());
                         self.backends
                             .inner
                             .uncertain_nomad_permits
@@ -1135,6 +1176,13 @@ impl BuildBackend for BackendExecutor {
                     }
                 };
                 if let Some(attempt) = liability {
+                    tracing::debug!(
+                        event = "backend.permit.retained",
+                        request_id = execution.request_id(),
+                        backend_name = target_name,
+                        attempt_id = attempt.attempt_id,
+                        reason = "nomad-execution-obligation-pending"
+                    );
                     self.backends
                         .inner
                         .nomad_obligations
@@ -1163,14 +1211,16 @@ impl BuildBackend for BackendExecutor {
                     failure_class,
                 );
                 tracing::debug!(
-                    event = "backend.execution.completed",
-                    backend_name = target_name,
-                    backend_kind = target_kind.as_str(),
-                    result = result_name,
-                    failure_class,
-                    duration_ms = started.elapsed().as_millis(),
-                    "backend execution completed"
-                );
+                        event = "backend.execution.completed",
+                request_id = execution.request_id(),
+                derivation_path = %String::from_utf8_lossy(execution.build().derivation_path()),
+                        backend_name = target_name,
+                        backend_kind = target_kind.as_str(),
+                        result = result_name,
+                        failure_class,
+                        duration_ms = started.elapsed().as_millis(),
+                        "backend execution completed"
+                    );
                 return result;
             }
         };
@@ -1224,6 +1274,8 @@ impl BuildBackend for BackendExecutor {
         );
         tracing::debug!(
             event = "backend.execution.completed",
+            request_id = execution.request_id(),
+            derivation_path = %String::from_utf8_lossy(execution.build().derivation_path()),
             backend_name = target_name,
             backend_kind = target_kind.as_str(),
             result = result_name,

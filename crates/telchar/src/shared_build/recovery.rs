@@ -410,6 +410,7 @@ pub fn reconcile_shared_builds(
 ) -> io::Result<ReconciliationOutcome> {
     let mut outcome = ReconciliationOutcome::default();
     for build in active {
+        tracing::debug!(event = "shared_build.recovery.examine", derivation_path = build.derivation_path, backend_name = build.backend_name, state = ?build.state, execution_recovery = ?build.capabilities.execution_recovery());
         if persistence::shared_build_waits_for_placement(database, &build.derivation_path)
             .map_err(io::Error::other)?
         {
@@ -420,6 +421,12 @@ pub fn reconcile_shared_builds(
                 persistence::read_provisional_prerequisites(database, &build.derivation_path)
                     .map_err(io::Error::other)?;
             if !expired && prerequisites == persistence::PrerequisiteState::Waiting {
+                tracing::debug!(
+                    event = "shared_build.recovery.decision",
+                    derivation_path = build.derivation_path,
+                    decision = "monitor",
+                    reason = "placement-prerequisites-pending"
+                );
                 outcome.monitoring += 1;
                 outcome
                     .monitoring_derivations
@@ -473,6 +480,12 @@ pub fn reconcile_shared_builds(
             .map_err(|_| io::Error::other("shared build prerequisite recovery failed"))?
         {
             persistence::PrerequisiteState::Waiting => {
+                tracing::debug!(
+                    event = "shared_build.recovery.decision",
+                    derivation_path = build.derivation_path,
+                    decision = "monitor",
+                    reason = "prerequisites-pending"
+                );
                 if matches!(
                     build.state,
                     SharedBuildState::Running | SharedBuildState::Collecting
@@ -532,6 +545,12 @@ pub fn reconcile_shared_builds(
             persistence::PrerequisiteState::Succeeded => {}
         }
         if outputs.contains_all(&build.expected_outputs)? {
+            tracing::debug!(
+                event = "shared_build.recovery.decision",
+                derivation_path = build.derivation_path,
+                reason = "gateway-outputs-present",
+                decision = "validate"
+            );
             if complete_recovered_success(database, &build, retention, outputs)? {
                 outcome.succeeded += 1;
             } else {
@@ -546,18 +565,36 @@ pub fn reconcile_shared_builds(
                 || attempt.backend_kind != build.backend_kind
                 || attempt.backend_execution_id != build.backend_execution_id
         }) {
+            tracing::debug!(
+                event = "shared_build.recovery.decision",
+                derivation_path = build.derivation_path,
+                decision = "fail",
+                reason = "attempt-identity-mismatch"
+            );
             complete_recovery_failure(database, &build, retention)?;
             outcome.failed += 1;
             continue;
         }
         let configured = backends.capabilities(&build.backend_name);
         if configured != Some((build.backend_kind, build.capabilities)) {
+            tracing::debug!(
+                event = "shared_build.recovery.decision",
+                derivation_path = build.derivation_path,
+                decision = "fail",
+                reason = "configured-backend-identity-changed"
+            );
             complete_recovery_failure(database, &build, retention)?;
             outcome.failed += 1;
             continue;
         }
         match build.capabilities.execution_recovery() {
             ExecutionRecovery::OutputOnly => {
+                tracing::debug!(
+                    event = "shared_build.recovery.decision",
+                    derivation_path = build.derivation_path,
+                    reason = "outputs-missing-output-only-backend",
+                    decision = "recover-outputs"
+                );
                 let recovered = match backends.recover_outputs(&build) {
                     Ok(recovered) => recovered,
                     Err(error) => {
@@ -582,6 +619,7 @@ pub fn reconcile_shared_builds(
                 }
             }
             ExecutionRecovery::Adoptable => {
+                tracing::debug!(event = "shared_build.recovery.decision", derivation_path = build.derivation_path, decision = "adopt", reason = "exact-execution-identity", attempt_id = ?attempt.as_ref().map(|attempt| attempt.attempt_id), has_execution_id = build.backend_execution_id.is_some());
                 if build.backend_execution_id.is_none() {
                     complete_recovery_failure(database, &build, retention)?;
                     outcome.failed += 1;
@@ -589,6 +627,12 @@ pub fn reconcile_shared_builds(
                 }
                 match backends.adopt(&build) {
                     Ok(AdoptedExecution::Monitoring) => {
+                        tracing::debug!(
+                            event = "shared_build.recovery.decision",
+                            derivation_path = build.derivation_path,
+                            decision = "monitor",
+                            reason = "adopted-active"
+                        );
                         outcome.monitoring += 1;
                         outcome
                             .monitoring_derivations
@@ -607,6 +651,12 @@ pub fn reconcile_shared_builds(
                         }
                     }
                     Ok(AdoptedExecution::Failed | AdoptedExecution::Missing) | Err(_) => {
+                        tracing::debug!(
+                            event = "shared_build.recovery.decision",
+                            derivation_path = build.derivation_path,
+                            decision = "fail",
+                            reason = "adoption-failed-or-missing"
+                        );
                         complete_recovery_failure(database, &build, retention)?;
                         outcome.failed += 1;
                     }
@@ -692,11 +742,19 @@ fn complete_recovered_success(
     if paths != build.expected_outputs {
         return Err(io::Error::other("recovered output identity mismatch"));
     }
-    outputs.validate_outputs(request)?;
+    outputs.validate_outputs(request).inspect_err(|error| {
+        tracing::debug!(event = "shared_build.recovery.decision", derivation_path = build.derivation_path, reason = "output-validation-failed", decision = "reject", error_kind = ?error.kind());
+    })?;
     advance_to_collecting(database, build)?;
     let retention_database = database.database().map_err(io::Error::other)?;
     outputs.retain_outputs(&retention_database, build, retention)?;
     if outputs.run_output_hook(&build.expected_outputs).is_err() {
+        tracing::debug!(
+            event = "shared_build.recovery.decision",
+            derivation_path = build.derivation_path,
+            reason = "output-hook-failed",
+            decision = "fail"
+        );
         persistence::complete_shared_build_failure(
             database,
             &build.derivation_path,
@@ -729,6 +787,7 @@ fn complete_recovered_success(
         outputs.discard_outputs(&database, &completed)?;
         return Ok(false);
     }
+    tracing::debug!(event = "shared_build.recovery.completed", derivation_path = build.derivation_path, attempt_id = ?attempt.as_ref().map(|attempt| attempt.attempt_id), outcome = "succeeded");
     Ok(true)
 }
 

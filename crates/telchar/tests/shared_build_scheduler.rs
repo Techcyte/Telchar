@@ -25,6 +25,30 @@ fn claim(fixture: &PostgresFixture, derivation_path: &str, digest: u8) {
 
 #[test]
 fn saturated_waiters_share_bounded_subject_examinations() {
+    let name = "saturated_waiters_share_bounded_subject_examinations";
+    if !telchar_test_support::process::is_child(name) {
+        let output = telchar_test_support::process::assert_success(
+            &mut telchar_test_support::process::command(name),
+        );
+        let logs = String::from_utf8_lossy(&output.stdout);
+        assert!(logs.contains("shared_build.scheduler.decision"), "{logs}");
+        assert!(logs.contains("subject_quota_wait_count=1"), "{logs}");
+        let summaries = logs
+            .lines()
+            .filter(|line| line.contains("shared_build.scheduler.decision"))
+            .collect::<Vec<_>>();
+        assert!(
+            summaries.windows(2).all(|pair| pair[0] != pair[1]),
+            "unchanged scheduling decisions repeated: {logs}"
+        );
+        assert!(!logs.contains("alice"), "quota subjects must not be logged");
+        return;
+    }
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .without_time()
+        .init();
     let fixture = PostgresFixture::start();
     telchar::persistence::migrate(fixture.url()).unwrap();
     let active = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-active.drv";
