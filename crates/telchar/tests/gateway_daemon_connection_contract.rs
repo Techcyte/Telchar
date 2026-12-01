@@ -218,19 +218,33 @@ fn build_derivation_preserves_bounded_daemon_diagnostic() {
     server.join().expect("server exits");
 }
 
+fn complete_empty_input_verification(stream: &mut (impl Read + Write)) {
+    assert_eq!(read_integer(stream), 31);
+    assert_eq!(read_integer(stream), 0);
+    assert_eq!(read_integer(stream), 0);
+    integer(stream, STDERR_LAST);
+    integer(stream, 0);
+    stream.flush().expect("input validity response flushes");
+}
+
 fn read_execution_options(stream: &mut impl Read) {
     assert_eq!(read_integer(stream), 19);
     for expected in [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1] {
         assert_eq!(read_integer(stream), expected);
     }
-    assert_eq!(read_integer(stream), 2);
-    for name in [b"builders".as_slice(), b"post-build-hook".as_slice()] {
+    assert_eq!(read_integer(stream), 3);
+    for (name, value) in [
+        (b"builders".as_slice(), b"".as_slice()),
+        (b"post-build-hook".as_slice(), b"".as_slice()),
+        (b"always-allow-substitutes".as_slice(), b"true".as_slice()),
+    ] {
         assert_eq!(read_byte_string(stream), name);
-        assert_eq!(read_byte_string(stream), b"");
+        assert_eq!(read_byte_string(stream), value);
     }
 }
 
 fn read_build_derivation_request(stream: &mut (impl Read + Write)) {
+    complete_empty_input_verification(stream);
     read_execution_options(stream);
     integer(stream, STDERR_LAST);
     stream.flush().expect("options response flushes");
@@ -316,6 +330,7 @@ fn execution_setup_failure_prevents_build_submission() {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("connection accepts");
             complete_handshake(&mut stream, 1);
+            complete_empty_input_verification(&mut stream);
             read_execution_options(&mut stream);
             if rejected {
                 integer(&mut stream, STDERR_ERROR);
