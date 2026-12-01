@@ -223,9 +223,11 @@ fn read_execution_options(stream: &mut impl Read) {
     for expected in [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1] {
         assert_eq!(read_integer(stream), expected);
     }
-    assert_eq!(read_integer(stream), 1);
-    assert_eq!(read_byte_string(stream), b"builders");
-    assert_eq!(read_byte_string(stream), b"");
+    assert_eq!(read_integer(stream), 2);
+    for name in [b"builders".as_slice(), b"post-build-hook".as_slice()] {
+        assert_eq!(read_byte_string(stream), name);
+        assert_eq!(read_byte_string(stream), b"");
+    }
 }
 
 fn read_build_derivation_request(stream: &mut (impl Read + Write)) {
