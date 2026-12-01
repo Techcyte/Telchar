@@ -235,7 +235,7 @@ maximum_concurrent_builds = 2
 
 `maximum_concurrent_builds` limits logical builds using the backend; a retry keeps that logical build's permit while replacing its Nomad execution attempt. `max_retries` is bounded to `100` and should normally remain small.
 
-Normal placement locality is advisory. Validated successful output completion records `NodeID` from the verified allocation. Consumers on the same named backend receive soft `${node.unique.id}` affinity, weight `50`, toward the producer with the largest sum of retained input NAR bytes from the current gateway closure. Scores saturate at `u64::MAX`; ties choose the lexicographically greatest node ID. Unknown locations omit affinity; output-only recovery and already-valid results create no producer. Missing nodes allow normal placement. Routing does not query node capacity, reconstruct branches, or switch backends for queued work; locality adds no hard constraint, reservation, resubmission, or deadline change.
+Normal placement locality is advisory. Validated successful output completion records `NodeID` from the verified allocation. Consumers on the same named backend receive soft `${node.unique.id}` affinity, weight `50`, toward the producer with the largest sum of retained input NAR bytes from the current gateway closure. Scores saturate at `u64::MAX`; ties choose the lexicographically greatest node ID. Unknown locations omit affinity; output-only recovery and already-valid results create no producer. Missing nodes allow normal placement; a syntactically valid historical node ID may still receive the job-priority bonus, since Telchar does not probe Nomad nodes. Routing does not query node capacity, reconstruct branches, or switch backends for queued work; locality adds no hard constraint, reservation, resubmission, or deadline change.
 
 ### Shared-store speculative dependents
 
@@ -282,7 +282,7 @@ operator = "="
 value = "general"
 ```
 
-The required `[backends.nomad.<name>.resources]` table is the default resource profile. Its priority defaults to `50`; an operator may bound it explicitly:
+The required `[backends.nomad.<name>.resources]` table is the default resource profile. Its priority minimum/default are `50`, with implicit maximum `55`; an operator may bound it explicitly:
 
 ```toml
 [backends.nomad.primary.resources]
@@ -324,7 +324,7 @@ value = "aws-overflow"
 
 No mapped feature selects `default`; one selects its profile; multiple mapped features fail as ambiguous. Unknown required features remain incompatible. Profile constraints append to base constraints. Features request placement, not authorization: operators must bound advertisement, mappings, resources, priority, constraints, and queue/concurrency.
 
-Jobs use the selected `priority_default`; minimum/maximum bound later operator adjustments. Derivations cannot supply numeric priority. Nomad priority affects preemption when enabled, not pending-job order. Dependency readiness and Telchar admission remain separate gates.
+Jobs start from the selected `priority_default`. With `producer_affinity_priority = true` (the service-wide default), a valid same-backend producer-node affinity adds `5` once, capped at the selected profile maximum and absolute `100`. Explicit bounds and profile base priorities are preserved. Disabling the switch removes both this bonus and the Telchar queue bonus, not the soft node affinity (weight `50`). Minimum/maximum also bound operator adjustments. Derivations cannot supply numeric priority. Nomad priority affects preemption when enabled, not pending-job order. Dependency readiness and Telchar admission remain separate gates.
 
 Profiles do not infer CPU, memory, priority, or placement from derivation/closure size, input count, or presumed cost. Constraints can select GPU nodes but cannot reserve GPUs; device reservations remain roadmap work.
 

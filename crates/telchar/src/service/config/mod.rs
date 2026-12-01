@@ -129,6 +129,7 @@ pub struct LogRetention {
 pub struct ServiceConfig {
     retain_original_derivations: bool,
     output_substitution: OutputSubstitution,
+    producer_affinity_priority: bool,
     route_trivial_local: bool,
     local_trivial_backend: Option<String>,
     local_trivial_slots: usize,
@@ -315,6 +316,10 @@ impl ServiceConfig {
         self.backend_permit_wait
     }
 
+    pub fn producer_affinity_priority(&self) -> bool {
+        self.producer_affinity_priority
+    }
+
     pub fn route_trivial_local(&self) -> bool {
         self.route_trivial_local
     }
@@ -360,6 +365,7 @@ impl ServiceConfig {
     ) -> io::Result<StaticSshReloadChanges> {
         if self.retain_original_derivations != replacement.retain_original_derivations
             || self.output_substitution != replacement.output_substitution
+            || self.producer_affinity_priority != replacement.producer_affinity_priority
             || self.route_trivial_local != replacement.route_trivial_local
             || self.local_trivial_backend != replacement.local_trivial_backend
             || self.local_trivial_slots != replacement.local_trivial_slots
@@ -820,10 +826,13 @@ impl ServiceConfig {
             }
             (false, callback) => Some(validate_nomad_callback(callback.unwrap_or_default())?),
         };
-        let nomad_backends = match nomad_callback.as_ref() {
+        let mut nomad_backends = match nomad_callback.as_ref() {
             Some(callback) => validate_nomad_backends(backends.nomad, callback.public_url())?,
             None => Vec::new(),
         };
+        for backend in &mut nomad_backends {
+            backend.producer_affinity_priority = raw.producer_affinity_priority.unwrap_or(true);
+        }
         validate_unique_backend_names(
             local_backend.as_ref(),
             &static_ssh_backends,
@@ -835,6 +844,7 @@ impl ServiceConfig {
             direct_store_speculative_dependents: raw
                 .direct_store_speculative_dependents
                 .unwrap_or(true),
+            producer_affinity_priority: raw.producer_affinity_priority.unwrap_or(true),
             direct_store_keep_going: raw.direct_store_keep_going.unwrap_or(false),
             direct_store_continue_after_failure: raw
                 .direct_store_continue_after_failure

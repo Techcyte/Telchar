@@ -811,24 +811,25 @@ impl NomadClient {
         shared_builds
             .retain_input_closure(execution, &execution_id, obligation)
             .map_err(NomadAttemptFailure::Terminal)?;
+        let rendered_job =
+            render_job_for_execution(&self.config, execution, shared_build_key, attempt_ordinal)
+                .map_err(NomadAttemptFailure::Terminal)?;
+        let submitted_priority = rendered_job["Job"]["Priority"]
+            .as_u64()
+            .unwrap_or(u64::from(profile.priority().default()))
+            as u8;
         let submission = self
             .submit_rendered_job(
                 shared_build_key,
                 attempt_ordinal,
                 execution.trace_context(),
-                render_job_for_execution(
-                    &self.config,
-                    execution,
-                    shared_build_key,
-                    attempt_ordinal,
-                )
-                .map_err(NomadAttemptFailure::Terminal)?,
+                rendered_job,
             )
             .map_err(NomadAttemptFailure::Terminal);
         crate::service::metrics::nomad_submission_finished(
             self.config.target().name(),
             profile.name(),
-            profile.priority().default(),
+            submitted_priority,
             submission_started.elapsed(),
             if submission.is_ok() {
                 "succeeded"
@@ -1332,7 +1333,7 @@ fn wait_for_retry(
     Ok(())
 }
 
-fn valid_nomad_identity(value: &str) -> bool {
+pub(crate) fn valid_nomad_identity(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
@@ -1446,6 +1447,19 @@ pub fn render_job_for_execution(
         }
     }
     if let Some((location, _)) = locations.into_iter().max_by_key(|(_, bytes)| *bytes) {
+        if config.producer_affinity_priority() {
+            let profile = config
+                .select_resource_profile(execution.build().required_system_features())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            job["Job"]["Priority"] = json!(
+                profile
+                    .priority()
+                    .default()
+                    .saturating_add(5)
+                    .min(profile.priority().maximum())
+                    .min(100)
+            );
+        }
         job["Job"]["Affinities"] = json!([{
             "LTarget": "${node.unique.id}", "Operand": "=", "RTarget": location, "Weight": 50,
         }]);

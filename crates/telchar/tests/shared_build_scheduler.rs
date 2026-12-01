@@ -884,3 +884,165 @@ fn overlapping_ready_cohorts_release_on_follower_and_failed_preparation_drop() {
         shared
     );
 }
+
+fn examine_queue(scheduler: &telchar::shared_build::scheduler::SharedBuildScheduler, path: &str) {
+    scheduler.capacity_changed();
+    let mut checks = 0;
+    let _ = scheduler.wait_for_admission_with_cancellation(path, &mut || {
+        checks += 1;
+        Ok(checks > 1)
+    });
+}
+
+fn finish_queued_fixture(fixture: &PostgresFixture, path: &str) {
+    telchar::persistence::complete_shared_build_failure(
+        fixture.url(),
+        path,
+        "fixture-stop",
+        &serde_json::json!({}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+}
+
+#[test]
+fn producer_locality_bounds_fifo_bypasses_under_sustained_arrivals() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(16, 1).unwrap(),
+    )
+    .unwrap();
+    let oldest = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-oldest.drv";
+    claim(&fixture, oldest, 1);
+    telchar::persistence::enqueue_shared_build(fixture.url(), oldest, "alice", 16).unwrap();
+    for index in 0..4 {
+        let path = format!("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-local-{index}.drv");
+        claim(&fixture, &path, index + 2);
+        let _affinity = scheduler.register_producer_affinity(&path, Box::new(|| true));
+        telchar::persistence::enqueue_shared_build(fixture.url(), &path, "alice", 16).unwrap();
+        examine_queue(&scheduler, oldest);
+        let old_state = telchar::persistence::read_shared_build(fixture.url(), oldest)
+            .unwrap()
+            .unwrap()
+            .state;
+        if index < 3 {
+            assert_eq!(old_state, telchar::persistence::SharedBuildState::Claimed);
+            assert_eq!(
+                telchar::persistence::read_shared_build(fixture.url(), &path)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                telchar::persistence::SharedBuildState::Running
+            );
+            finish_queued_fixture(&fixture, &path);
+        } else {
+            assert_eq!(old_state, telchar::persistence::SharedBuildState::Running);
+        }
+    }
+}
+
+#[test]
+fn producer_locality_stays_below_request_fairness_and_rechecks_availability() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(16, 1).unwrap(),
+    )
+    .unwrap();
+    let paths = [
+        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first.drv",
+        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-second.drv",
+        "/nix/store/cccccccccccccccccccccccccccccccc-other-request.drv",
+    ];
+    let _first = scheduler
+        .register_request_node("first-request", paths[0], 1)
+        .unwrap();
+    let _second = scheduler
+        .register_request_node("first-request", paths[1], 1)
+        .unwrap();
+    let _other = scheduler
+        .register_request_node("other-request", paths[2], 100)
+        .unwrap();
+    let available = Arc::new(AtomicBool::new(true));
+    let current = available.clone();
+    let affinity = scheduler
+        .register_producer_affinity(paths[1], Box::new(move || current.load(Ordering::SeqCst)));
+    let _other_affinity = scheduler.register_producer_affinity(paths[2], Box::new(|| true));
+    for (index, path) in paths.iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, "alice", 16).unwrap();
+    }
+    // A now-unavailable producer must not change the baseline tie.
+    available.store(false, Ordering::SeqCst);
+    examine_queue(&scheduler, paths[0]);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), paths[0])
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    finish_queued_fixture(&fixture, paths[0]);
+    available.store(true, Ordering::SeqCst);
+    // The older request still dominates the much longer affinity-bearing request.
+    examine_queue(&scheduler, paths[1]);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), paths[1])
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    drop(affinity);
+}
+
+#[test]
+fn producer_locality_boosts_ready_chain_but_not_subject_rotation() {
+    let fixture = PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let scheduler = telchar::shared_build::scheduler::SharedBuildScheduler::new(
+        telchar::persistence::Database::connect(fixture.url()).unwrap(),
+        |_| SchedulingLimits::new(16, 1).unwrap(),
+    )
+    .unwrap();
+    let a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
+    let b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b.drv";
+    let c = "/nix/store/cccccccccccccccccccccccccccccccc-c.drv";
+    let _a = scheduler
+        .register_request_node("alice-request", a, 1)
+        .unwrap();
+    let _b = scheduler
+        .register_request_node("alice-request", b, 1)
+        .unwrap();
+    let _b_affinity = scheduler.register_producer_affinity(b, Box::new(|| true));
+    for (index, (path, subject)) in [(a, "alice"), (b, "alice"), (c, "bob")].iter().enumerate() {
+        claim(&fixture, path, index as u8 + 1);
+        telchar::persistence::enqueue_shared_build(fixture.url(), path, subject, 16).unwrap();
+    }
+    examine_queue(&scheduler, b);
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), b)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), c)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Running
+    );
+    assert_eq!(
+        telchar::persistence::read_shared_build(fixture.url(), a)
+            .unwrap()
+            .unwrap()
+            .state,
+        telchar::persistence::SharedBuildState::Claimed
+    );
+}

@@ -73,7 +73,7 @@ nix build -L --no-link --builders '' .#checks.x86_64-linux.nixos-speculative-ben
 Ready order is descending longest unbuilt chain to a requested root, then
 derivation path; a coalesced node uses the highest priority of its needing requests.
 Quota subjects remain round-robin. Within a subject, choose the request with the
-fewest running builds, FIFO on ties, then its highest-priority ready node.
+fewest running builds, FIFO on ties, then its highest-priority ready node. Usable producer locality adds one bounded chain-priority point, with oldest-work service after three locality bypasses in that request tier. Unregistered FIFO work has at most one-place lookahead. `producer_affinity_priority = false` disables queue and Nomad priority bonuses without changing compatibility or soft placement affinity.
 Backend placement prefers the most completed nodes of the same request, then
 retained dependency-producer bytes; a busy preferred backend does not prevent
 spreading onto compatible free capacity. Telchar

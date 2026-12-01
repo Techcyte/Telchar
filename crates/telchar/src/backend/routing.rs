@@ -123,6 +123,7 @@ struct ConfiguredBackendsInner {
     nomad_obligations:
         Arc<std::sync::Mutex<std::collections::BTreeMap<i64, crate::backend::BackendPermit>>>,
     nomad_cleanup_cursor: Arc<std::sync::Mutex<Option<i64>>>,
+    producer_affinity_priority: bool,
     permit_wait: std::time::Duration,
     gateway_store: Option<GatewayStoreEndpoint>,
     local_build_helper: Option<PathBuf>,
@@ -283,6 +284,7 @@ impl ConfiguredBackends {
                     std::collections::BTreeMap::new(),
                 )),
                 nomad_cleanup_cursor: Arc::new(std::sync::Mutex::new(None)),
+                producer_affinity_priority: config.producer_affinity_priority(),
                 permit_wait: config.backend_permit_wait(),
                 gateway_store,
                 local_build_helper,
@@ -774,6 +776,52 @@ impl BackendExecutor {
 }
 
 impl BuildBackend for BackendExecutor {
+    fn producer_affinity_available(
+        &self,
+        execution: &BuildExecution<'_>,
+    ) -> Box<dyn Fn() -> bool + Send + Sync> {
+        let backends = self.backends.clone();
+        let producers = execution.producers().to_vec();
+        let system = execution.build().system().to_owned();
+        let features = execution.build().required_system_features().to_vec();
+        let trivial = execution.build().trivial_reason().is_some();
+        Box::new(move || {
+            if !backends.inner.producer_affinity_priority {
+                return false;
+            }
+            let features = features.iter().map(String::as_str).collect::<Vec<_>>();
+            let trivial_pool = backends.inner.trivial_pool.as_ref().filter(|pool| {
+                trivial
+                    && pool
+                        .targets()
+                        .any(|target| target.supports(&system, &features))
+            });
+            let pool = trivial_pool.unwrap_or(&backends.inner.pool);
+            pool.targets().any(|target| {
+                target.supports(&system, &features)
+                    && (trivial_pool.is_some()
+                        || backends.inner.trivial_only_backend.as_deref() != Some(target.name()))
+                    && (target.kind() != BackendKind::StaticSsh
+                        || (backends
+                            .inner
+                            .schedulable_static_ssh
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(target.name())
+                            && backends.inner.static_ssh_health.is_ready(target.name())))
+                    && producers.iter().any(|producer| {
+                        producer.backend_name == target.name()
+                            && producer.backend_kind == target.kind()
+                            && (target.kind() != BackendKind::Nomad
+                                || producer
+                                    .location
+                                    .as_deref()
+                                    .is_some_and(crate::nomad::backend::valid_nomad_identity))
+                    })
+            })
+        })
+    }
+
     fn compatible_live_log_queue_bytes(&self, system: &str, required_features: &[&str]) -> usize {
         self.backends
             .inner

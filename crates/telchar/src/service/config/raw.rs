@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct RawServiceConfig {
     pub(super) retain_original_derivations: Option<bool>,
     pub(super) output_substitution: Option<OutputSubstitution>,
+    pub(super) producer_affinity_priority: Option<bool>,
     pub(super) route_trivial_local: Option<bool>,
     pub(super) local_trivial_backend: Option<String>,
     pub(super) local_trivial_slots: Option<usize>,

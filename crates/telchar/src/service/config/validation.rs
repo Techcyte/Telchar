@@ -713,6 +713,7 @@ pub(super) fn validate_nomad_backends(
                 ));
             }
             backends.push(NomadBackendConfig {
+                producer_affinity_priority: true,
                 input_source: backend
                     .input_source
                     .or(group.input_source)
@@ -1158,7 +1159,7 @@ pub(super) fn validate_nomad_priority(raw: Option<RawNomadPriority>) -> io::Resu
     let raw = raw.unwrap_or(RawNomadPriority {
         minimum: DEFAULT_NOMAD_PRIORITY,
         default: DEFAULT_NOMAD_PRIORITY,
-        maximum: DEFAULT_NOMAD_PRIORITY,
+        maximum: DEFAULT_NOMAD_PRIORITY + 5,
     });
     validate_nomad_priority_values(raw.minimum, raw.default, raw.maximum)
 }

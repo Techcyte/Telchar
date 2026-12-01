@@ -790,6 +790,7 @@ pub struct NomadTaskTemplate {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NomadBackendConfig {
+    pub(super) producer_affinity_priority: bool,
     pub(super) input_source: InputSource,
     pub(super) input_substitution_timeout: Duration,
     pub(super) shared_node_store: bool,
@@ -826,6 +827,10 @@ pub struct NomadBackendConfig {
 }
 
 impl NomadBackendConfig {
+    pub fn producer_affinity_priority(&self) -> bool {
+        self.producer_affinity_priority
+    }
+
     pub fn input_source(&self) -> InputSource {
         self.input_source
     }
