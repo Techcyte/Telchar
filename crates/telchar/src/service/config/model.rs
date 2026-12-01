@@ -991,3 +991,23 @@ impl NomadBackendConfig {
         &self.sidecars
     }
 }
+
+/// Controls gateway pre-build output fetching, never worker input sources.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputSubstitution {
+    #[default]
+    ForceOn,
+    Passthru,
+    ForceOff,
+}
+
+impl OutputSubstitution {
+    pub fn allows_fetch(self, request: &crate::build::BuildRequest) -> io::Result<bool> {
+        match self {
+            Self::ForceOn => Ok(true),
+            Self::Passthru => request.allow_substitutes(),
+            Self::ForceOff => Ok(false),
+        }
+    }
+}

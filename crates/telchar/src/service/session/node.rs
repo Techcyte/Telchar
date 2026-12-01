@@ -53,6 +53,7 @@ pub(super) struct NodeContext<'a, Q: QueryValidPathsStore + ?Sized> {
     pub quota_subject: &'a str,
     pub output_retention: crate::service::deployment::OutputRetention,
     pub output_hook: Option<&'a crate::service::output_hook::OutputHook>,
+    pub output_substitution: crate::service::config::OutputSubstitution,
     pub publication_policy: crate::service::hook_delivery::PublicationPolicy,
     pub maximum_retained_input_bytes: u64,
     pub disk_reserve: crate::service::disk_reserve::DiskReserve,
@@ -209,6 +210,7 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
         quota_subject,
         output_retention,
         publication_policy: _,
+        output_substitution,
         output_hook,
         maximum_retained_input_bytes,
         disk_reserve,
@@ -911,10 +913,30 @@ fn execute_node<Q: QueryValidPathsStore + ?Sized>(
                                     return Ok(None);
                                 }
                             }
-                            Ok(substitute_build_outputs(
-                                store_substitution,
-                                admitted.expected_outputs(),
-                            ))
+                            let paths = admitted
+                                .expected_outputs()
+                                .iter()
+                                .map(|(_, path)| path.clone())
+                                .collect::<Vec<_>>();
+                            let local = store_query.query_valid_paths(&paths, false)?;
+                            let all_local = paths.iter().all(|path| local.contains(path));
+                            let fetch = output_substitution.allows_fetch(admitted)?;
+                            tracing::debug!(event = "worker.build.output_substitution", session_id, derivation_path, policy = ?output_substitution, all_local, fetch);
+                            if all_local {
+                                return Ok(Some(crate::backend::BuildResult::new(
+                                    crate::backend::BuildStatus::AlreadyValid,
+                                    admitted.expected_outputs().to_vec(),
+                                    crate::backend::OutputTrust::TrustedExecutor,
+                                )?));
+                            }
+                            Ok(if fetch {
+                                substitute_build_outputs(
+                                    store_substitution,
+                                    admitted.expected_outputs(),
+                                )
+                            } else {
+                                None
+                            })
                         }) {
                             Err(error) => Err(error),
                             Ok(Some(result)) => {
@@ -1865,8 +1887,13 @@ mod tests {
 
     struct Query;
     impl QueryValidPathsStore for Query {
-        fn query_valid_paths(&mut self, _: &[Vec<u8>], _: bool) -> io::Result<Vec<Vec<u8>>> {
-            panic!("uncached execution needs no validity query")
+        fn query_valid_paths(
+            &mut self,
+            _: &[Vec<u8>],
+            substitute: bool,
+        ) -> io::Result<Vec<Vec<u8>>> {
+            assert!(!substitute, "local validity must never fetch outputs");
+            Ok(Vec::new())
         }
         fn query_missing(
             &mut self,
@@ -2159,6 +2186,7 @@ mod tests {
                 quota_subject: "quota",
                 output_retention: crate::service::deployment::OutputRetention::default(),
                 output_hook: hook,
+                output_substitution: Default::default(),
                 publication_policy: Default::default(),
                 maximum_retained_input_bytes: u64::MAX,
                 disk_reserve: crate::service::disk_reserve::DiskReserve::parse("1").unwrap(),

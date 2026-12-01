@@ -185,3 +185,8 @@ Images are published under `ghcr.io/techcyte/` as `telchar`, `telchar-nomad-work
 ## License
 
 [MIT](LICENSE).
+
+Gateway pre-build output fetching is configurable with `output_substitution`
+(`force_on` by default, `passthru`, or `force_off`); already-valid local outputs
+remain reusable. This does not force backend rebuilding. See the
+[output-substitution policy](docs/operations.md#gateway-pre-build-output-substitution).

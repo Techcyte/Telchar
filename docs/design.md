@@ -266,3 +266,12 @@ script is not retroactive signing or client-upload verification. See
 Telchar does not replace client daemons, run CI pipelines or arbitrary jobs, provision compute, autoscale, provide a binary cache or log service, expose interactive shells, migrate active builds, offer generic retries, schedule active/active, isolate hostile tenants, or terminate TLS.
 
 See the [roadmap](roadmap.md) for proposals.
+
+### Gateway output-substitution policy
+
+Before dispatching an admitted build, the gateway reuses locally valid outputs.
+For missing outputs, `output_substitution` selects force-on (default), recipe
+`allowSubstitutes` passthrough or force-off for the gateway `EnsurePath` step.
+This does not change identity, cache trust, worker input source policy or backend
+Nix substitution after dispatch. Normal output validation and completion gates
+apply regardless of the source. See [operations](operations.md#gateway-pre-build-output-substitution).

@@ -255,7 +255,7 @@ Configure reachable substituters, trusted cache keys and protected credentials
 on the **worker daemon**, not on the stock client or in submitted derivations.
 The gateway still needs the admitted input closure and retains it normally; this
 option reduces gateway-to-worker NAR traffic, not client-to-gateway admission.
-Gateway output `EnsurePath` substitution is independent and unchanged. Require
+Gateway pre-build output substitution is controlled independently by `output_substitution` (below). Require
 trusted cache signatures; do not disable verification to enable this option.
 
 For Nomad, Telchar renders `TELCHAR_INPUT_SOURCE` and
@@ -276,6 +276,30 @@ not HTTP, SSH, WebSocket or compressed wire bytes. Inspect fallback events
 without logging cache URLs or credentials.
 
 ## Stores and retention
+
+### Gateway pre-build output substitution
+
+```toml
+output_substitution = "force_on" # default; "passthru" or "force_off"
+```
+
+This startup-only gateway policy controls Telchar's pre-build output `EnsurePath`
+step, not cache URLs, cache credentials, worker input fetching or recipe identity.
+`force_on` attempts substitution regardless of recipe `allowSubstitutes`.
+`passthru` honors flat and structured `__json` recipe attributes, with absence
+allowing substitution. `force_off` skips this pre-build fetch. All three modes
+reuse already-valid local outputs and retain normal integrity checks, hooks and
+publication rules. A miss falls through to backend dispatch.
+
+**This is not a rebuild guarantee.** After dispatch, the backend Nix daemon may
+independently substitute according to its own configuration and recipe semantics.
+Telchar does not rewrite recipe attributes or backend `SetOptions` to enforce this
+setting. Durable validated results, valid plain-path responses and stored graph
+pruning remain reusable; they do not fetch output cache objects through this step.
+Explicit client `EnsurePath` and substitution-enabled validity operations are
+separate store-transfer requests, not controlled by this build policy. Configure
+trusted cache sources on the relevant Nix daemon as before. Changing this policy
+requires a restart; SIGHUP rejects it.
 
 The gateway Nix daemon handles closure queries, NAR import/export, builds, `EnsurePath` substitution, and GC roots; authorize the Telchar account for these operations. Configure substituters, cache credentials, trusted keys, and store registration there. Telchar imports preserve signatures but explicitly skip signature checking; daemon signature policy does not override that flag. Authenticated clients can upload input-addressed paths reused by other clients. Hash/metadata validation is not proof of execution; see the [security boundary](design.md#security-boundary).
 

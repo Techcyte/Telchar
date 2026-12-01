@@ -983,6 +983,20 @@ impl BuildRequest {
         preferred.then_some(TrivialBuildReason::PreferLocalBuild)
     }
 
+    /// Nix defaults output substitution to allowed when the attribute is absent.
+    pub fn allow_substitutes(&self) -> io::Result<bool> {
+        if let Some(attrs) = environment_value(&self.environment, b"__json")
+            .and_then(|value| serde_json::from_slice::<serde_json::Value>(value).ok())
+        {
+            return match attrs.get("allowSubstitutes") {
+                Some(value) => value.as_bool().ok_or_else(unsupported_request),
+                None => Ok(true),
+            };
+        }
+        Ok(environment_value(&self.environment, b"allowSubstitutes")
+            .is_none_or(|value| value == b"1"))
+    }
+
     pub fn required_system_features(&self) -> &[String] {
         &self.required_system_features
     }

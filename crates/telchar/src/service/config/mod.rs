@@ -126,6 +126,7 @@ pub struct LogRetention {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceConfig {
+    output_substitution: OutputSubstitution,
     route_trivial_local: bool,
     local_trivial_backend: Option<String>,
     local_trivial_slots: usize,
@@ -187,6 +188,10 @@ impl ServiceConfig {
             Some(path) => Self::load_path(Path::new(&path), true, &environment),
             None => Self::load_path(default_path, false, &environment),
         }
+    }
+
+    pub fn output_substitution(&self) -> OutputSubstitution {
+        self.output_substitution
     }
 
     pub fn running_disconnect_policy(&self) -> RunningDisconnectPolicy {
@@ -347,7 +352,8 @@ impl ServiceConfig {
         &self,
         replacement: &Self,
     ) -> io::Result<StaticSshReloadChanges> {
-        if self.route_trivial_local != replacement.route_trivial_local
+        if self.output_substitution != replacement.output_substitution
+            || self.route_trivial_local != replacement.route_trivial_local
             || self.local_trivial_backend != replacement.local_trivial_backend
             || self.local_trivial_slots != replacement.local_trivial_slots
             || self.direct_store_speculative_dependents
@@ -805,6 +811,7 @@ impl ServiceConfig {
             &nomad_backends,
         )?;
         Ok(Self {
+            output_substitution: raw.output_substitution.unwrap_or_default(),
             direct_store_speculative_dependents: raw
                 .direct_store_speculative_dependents
                 .unwrap_or(true),

@@ -49,12 +49,21 @@ fn valid_local_outputs_without_shared_record_do_not_dispatch_backend() {
         &[target],
     )
     .unwrap();
-    for direct_store in [false, true] {
+    for (direct_store, policy) in [
+        (false, "force_on"),
+        (true, "force_on"),
+        (false, "force_off"),
+        (true, "passthru"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("policy.toml");
+        fs::write(&config, format!("output_substitution = '{policy}'\nroute_trivial_local = false\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n")).unwrap();
         let mut fixture = FrontendFixture::spawn_configured_with_mode(
             None,
             Some("unix:///nix/var/nix/daemon-socket/socket"),
             [
                 ("RUST_LOG", "info,telchar=debug".to_owned()),
+                ("TELCHAR_CONFIG", config.display().to_string()),
                 ("OTEL_SDK_DISABLED", "true".to_owned()),
             ],
             None,
@@ -107,6 +116,136 @@ fn valid_local_outputs_without_shared_record_do_not_dispatch_backend() {
             "{diagnostic}"
         );
     }
+}
+
+#[test]
+fn output_substitution_policy_controls_real_cache_fetch_before_backend_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let socket = root.path().join("cache-daemon.sock");
+    let nix_config = format!(
+        "{}\nsubstituters = file://{}\nrequire-sigs = false\n",
+        std::env::var("NIX_CONFIG").unwrap(),
+        cache.display()
+    );
+    let mut daemon = Command::new("nix-daemon")
+        .env("NIX_DAEMON_SOCKET_PATH", &socket)
+        .env("NIX_CONFIG", &nix_config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    for (index, policy, allow, cached, fetch) in [
+        (0, "force_on", false, true, true),
+        (1, "passthru", true, true, true),
+        (2, "passthru", false, true, false),
+        (3, "force_off", true, true, false),
+        (4, "force_on", true, false, false),
+    ] {
+        let expression = format!(
+            r#"derivation {{ name = "telchar-policy-{index}"; system = builtins.currentSystem; builder = "/bin/sh"; allowSubstitutes = {allow}; args = [ "-c" "printf policy-{index} > $out" ]; }}"#
+        );
+        let result = Command::new("nix-instantiate")
+            .args(["--store", "local", "--expr", &expression])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let drv = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+        let result = Command::new("nix-store")
+            .args(["--realise", &drv, "--builders", ""])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let path = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+        if cached {
+            let result = Command::new("nix")
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "copy",
+                    "--to",
+                    &format!("file://{}", cache.display()),
+                    &path,
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+        let result = Command::new("nix-store")
+            .args(["--delete", &path])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let endpoint =
+            telchar::store::GatewayStoreEndpoint::parse(&format!("unix://{}", socket.display()))
+                .unwrap();
+        let mut export = telchar::store::export::GatewayStoreExportBackend::new(endpoint);
+        let target = telchar::backend::BackendTarget::new(
+            "local",
+            telchar::backend::BackendKind::Local,
+            "x86_64-linux",
+            [] as [&str; 0],
+        )
+        .unwrap();
+        let request = telchar::build::BuildRequest::load_stored(
+            std::path::Path::new(&drv),
+            &mut export,
+            &[target],
+        )
+        .unwrap();
+        let config = root.path().join(format!("policy-{index}.toml"));
+        fs::write(&config,format!("route_trivial_local = false\noutput_substitution = '{policy}'\n[backends.local]\nname = 'local'\nsystem = 'x86_64-linux'\nmaximum_concurrent_builds = 1\n")).unwrap();
+        let mut fixture = FrontendFixture::spawn_multi_with_store(
+            &format!("unix://{}", socket.display()),
+            [
+                ("TELCHAR_CONFIG", config.display().to_string()),
+                ("RUST_LOG", "info,telchar=debug".to_owned()),
+                ("OTEL_SDK_DISABLED", "true".to_owned()),
+            ],
+        );
+        let mut input = fixture.frontend.stdin.take().unwrap();
+        let mut output = fixture.frontend.stdout.take().unwrap();
+        complete_handshake(&mut input, &mut output);
+        super::build_failure::send_failure_build(&mut input, &request, "", false);
+        if let Err(error) =
+            read_build_status(&mut output, if fetch || (cached && allow) { 2 } else { 0 })
+        {
+            drop(input);
+            drop(output);
+            panic!("{error}: {}", fixture.finish());
+        }
+        drop(input);
+        drop(output);
+        assert!(fixture.frontend.wait().unwrap().success());
+        let diagnostic = fixture.finish();
+        assert_eq!(
+            diagnostic.contains("backend.execution.started"),
+            !fetch,
+            "policy={policy} allow={allow}: {diagnostic}"
+        );
+        assert!(diagnostic.contains("phase=\"substitute\""));
+        if policy == "force_off" || (policy == "passthru" && !allow) {
+            assert!(
+                diagnostic.contains("all_local=false fetch=false"),
+                "{diagnostic}"
+            );
+            assert!(
+                !diagnostic.contains("worker.build_derivation.substituted"),
+                "{diagnostic}"
+            );
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            format!("policy-{index}").as_bytes()
+        );
+    }
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
 }
 
 #[test]

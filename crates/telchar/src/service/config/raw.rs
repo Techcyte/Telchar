@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawServiceConfig {
+    pub(super) output_substitution: Option<OutputSubstitution>,
     pub(super) route_trivial_local: Option<bool>,
     pub(super) local_trivial_backend: Option<String>,
     pub(super) local_trivial_slots: Option<usize>,
