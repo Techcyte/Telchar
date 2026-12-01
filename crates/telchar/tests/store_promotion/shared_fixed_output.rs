@@ -53,8 +53,15 @@ struct SharedFixedOutput {
 
 impl SharedFixedOutput {
     fn registered(source: &str) -> Self {
-        let first_deriver = instantiate(source, "first-platform");
-        let second_deriver = instantiate(source, "second-platform");
+        // A previous overlapping upload may have registered either deriver.
+        // Seed a fresh path per fixture, while keeping both platforms on it.
+        let identity = TestDirectory::create();
+        let source = format!(
+            "{source}-{}",
+            identity.path().file_name().unwrap().to_str().unwrap()
+        );
+        let first_deriver = instantiate(&source, "first-platform");
+        let second_deriver = instantiate(&source, "second-platform");
         let path = output_of(&first_deriver);
         assert_eq!(
             output_of(&second_deriver),
