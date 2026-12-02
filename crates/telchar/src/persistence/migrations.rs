@@ -235,6 +235,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "original_derivation",
         sql: include_str!("../../migrations/0044_original_derivation.sql"),
     },
+    Migration {
+        version: 45,
+        name: "released_request_lease_index",
+        sql: include_str!("../../migrations/0045_released_request_lease_index.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

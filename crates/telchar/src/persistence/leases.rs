@@ -688,6 +688,18 @@ pub fn release_abandoned_request_leases(
     database: &(impl DatabaseSource + ?Sized),
     maximum_leases: usize,
 ) -> Result<Vec<StoreLeaseRecord>, StoreLeaseError> {
+    release_abandoned_request_leases_batch(database, maximum_leases).map(|batch| batch.leases)
+}
+
+pub(crate) struct AbandonedRequestLeaseBatch {
+    pub leases: Vec<StoreLeaseRecord>,
+    pub progressed_requests: usize,
+}
+
+pub(crate) fn release_abandoned_request_leases_batch(
+    database: &(impl DatabaseSource + ?Sized),
+    maximum_leases: usize,
+) -> Result<AbandonedRequestLeaseBatch, StoreLeaseError> {
     let _database_operation =
         telemetry::DatabaseOperation::start(stringify!(release_abandoned_request_leases));
     if !database.is_configured() || maximum_leases == 0 {
@@ -700,7 +712,7 @@ pub fn release_abandoned_request_leases(
         .map_err(|_| StoreLeaseError(StoreLeaseFailure::Connection))?;
     let abandoned = transaction
         .query(
-            "SELECT ra.session_id, ra.request_id
+            "SELECT ra.session_id, ra.request_id, ra.state
              FROM request_attachments ra
              JOIN protocol_sessions ps USING (session_id)
              WHERE ps.state = 'closed'
@@ -711,12 +723,19 @@ pub fn release_abandoned_request_leases(
                          AND lease.state = 'active' AND lease.purpose IN ('derivation', 'input')
                    )
                ))
+             AND NOT EXISTS (
+                 SELECT 1 FROM build_requests AS request
+                 JOIN shared_build_attempts AS attempt ON attempt.derivation_path = request.derivation_path
+                 JOIN nomad_execution_obligations AS obligation USING (attempt_id)
+                 WHERE request.request_id = ra.request_id AND obligation.resolved_at IS NULL
+             )
              ORDER BY ra.request_id
-             FOR UPDATE OF ra SKIP LOCKED",
-            &[],
+             LIMIT $1 FOR UPDATE OF ra SKIP LOCKED",
+            &[&(maximum_leases.min(256) as i64)],
         )
         .map_err(|_| StoreLeaseError(StoreLeaseFailure::Query))?;
     let mut released = Vec::new();
+    let mut progressed_requests = 0;
     for row in abandoned {
         let session_id = row
             .try_get::<_, String>(0)
@@ -726,20 +745,10 @@ pub fn release_abandoned_request_leases(
             .map_err(|_| StoreLeaseError(StoreLeaseFailure::Query))?;
         validate_request_lease_release_inputs(database, &session_id, &request_id)?;
         let locked = lock_active_request_leases_for_reconciliation(&mut transaction, &request_id)?;
-        let releasable_count = locked
-            .iter()
-            .filter(|lease| {
-                lease.state == StoreLeaseState::Active
-                    && matches!(
-                        lease.purpose,
-                        StoreLeasePurpose::Derivation | StoreLeasePurpose::Input
-                    )
-            })
-            .count();
-        if !released.is_empty() && released.len().saturating_add(releasable_count) > maximum_leases
-        {
-            break;
-        }
+        let was_attached = row
+            .try_get::<_, String>(2)
+            .map_err(|_| StoreLeaseError(StoreLeaseFailure::Query))?
+            == "attached";
         let attachment = transaction
             .query_one(
                 "UPDATE request_attachments SET state = 'detached', detached_at = COALESCE(detached_at, transaction_timestamp()) WHERE session_id = $1 AND request_id = $2 AND state IN ('attached', 'detached') RETURNING session_id, request_id, state, attached_at, detached_at, delivered_at",
@@ -753,11 +762,11 @@ pub fn release_abandoned_request_leases(
             }) => {}
             _ => return Err(StoreLeaseError(StoreLeaseFailure::Query)),
         }
-        released.extend(release_locked_request_leases(
-            &mut transaction,
-            &request_id,
-            &locked,
-        )?);
+        let request_leases = release_locked_request_leases(&mut transaction, &request_id, &locked)?;
+        if was_attached || !request_leases.is_empty() {
+            progressed_requests += 1;
+        }
+        released.extend(request_leases);
         // Keep each lease-bearing request atomic within the connection deadline.
         if !released.is_empty() {
             break;
@@ -775,7 +784,10 @@ pub fn release_abandoned_request_leases(
         result = "success",
         "abandoned request leases released"
     );
-    Ok(released)
+    Ok(AbandonedRequestLeaseBatch {
+        leases: released,
+        progressed_requests,
+    })
 }
 
 pub fn release_unattached_request_leases(

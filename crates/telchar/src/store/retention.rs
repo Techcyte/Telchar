@@ -96,31 +96,35 @@ pub fn reconcile_released_request_leases(
     database: &(impl crate::persistence::DatabaseSource + ?Sized),
     backend: &mut dyn StoreRetentionBackend,
 ) -> io::Result<()> {
-    let mut after_lease_id = None;
-    loop {
-        let leases = crate::persistence::read_released_request_leases_page(
-            database,
-            after_lease_id.as_deref(),
-            256,
-        )
+    while reconcile_released_request_lease_page(database, backend)? == 256 {}
+    Ok(())
+}
+
+fn reconcile_released_request_lease_page(
+    database: &(impl crate::persistence::DatabaseSource + ?Sized),
+    backend: &mut dyn StoreRetentionBackend,
+) -> io::Result<usize> {
+    let leases = crate::persistence::read_released_request_leases_page(database, None, 256)
         .map_err(|_| retention_error())?;
-        let page_len = leases.len();
-        let entries = leases
-            .iter()
-            .map(|lease| ReleasedRetentionEntry::new(&lease.lease_id, &lease.store_path))
-            .collect::<Vec<_>>();
-        backend.release(&entries)?;
-        let lease_ids = leases
-            .iter()
-            .map(|lease| lease.lease_id.clone())
-            .collect::<Vec<_>>();
-        crate::persistence::reconcile_store_leases(database, &lease_ids)
-            .map_err(|_| retention_error())?;
-        if page_len < 256 {
-            return Ok(());
-        }
-        after_lease_id = leases.last().map(|lease| lease.lease_id.clone());
-    }
+    reconcile_lease_roots(database, backend, &leases)?;
+    Ok(leases.len())
+}
+
+fn reconcile_lease_roots(
+    database: &(impl crate::persistence::DatabaseSource + ?Sized),
+    backend: &mut dyn StoreRetentionBackend,
+    leases: &[crate::persistence::StoreLeaseRecord],
+) -> io::Result<()> {
+    let entries = leases
+        .iter()
+        .map(|lease| ReleasedRetentionEntry::new(&lease.lease_id, &lease.store_path))
+        .collect::<Vec<_>>();
+    backend.release(&entries)?;
+    let lease_ids = leases
+        .iter()
+        .map(|lease| lease.lease_id.clone())
+        .collect::<Vec<_>>();
+    crate::persistence::reconcile_store_leases(database, &lease_ids).map_err(|_| retention_error())
 }
 
 pub fn reconcile_startup_retention(
@@ -129,45 +133,50 @@ pub fn reconcile_startup_retention(
     now: SystemTime,
 ) -> io::Result<()> {
     crate::persistence::close_open_protocol_sessions(database).map_err(|_| retention_error())?;
-    reconcile_output_retention(database, backend, now)
+    reconcile_output_retention_inner(database, backend, now, true)
 }
 
 fn reconcile_abandoned_request_leases(
     database: &(impl crate::persistence::DatabaseSource + ?Sized),
     backend: &mut dyn StoreRetentionBackend,
+    drain: bool,
 ) -> io::Result<()> {
     loop {
-        let released = crate::persistence::release_abandoned_request_leases(
+        let batch = crate::persistence::release_abandoned_request_leases_batch(
             database,
             ABANDONED_LEASE_PAGE_SIZE,
         )
         .map_err(|_| retention_error())?;
-        if released.is_empty() {
-            break;
+        reconcile_lease_roots(database, backend, &batch.leases)?;
+        if !drain || batch.progressed_requests == 0 {
+            return Ok(());
         }
-        let entries = released
-            .iter()
-            .map(|lease| ReleasedRetentionEntry::new(&lease.lease_id, &lease.store_path))
-            .collect::<Vec<_>>();
-        backend.release(&entries)?;
-        let lease_ids = released
-            .iter()
-            .map(|lease| lease.lease_id.clone())
-            .collect::<Vec<_>>();
-        crate::persistence::reconcile_store_leases(database, &lease_ids)
-            .map_err(|_| retention_error())?;
     }
-    Ok(())
 }
 
+/// Reconciles one candidate batch and one page of each pending lease class.
+/// Startup and explicit released-root cleanup retain their drain semantics.
 pub fn reconcile_output_retention(
     database: &(impl crate::persistence::DatabaseSource + ?Sized),
     backend: &mut dyn StoreRetentionBackend,
     now: SystemTime,
 ) -> io::Result<()> {
+    reconcile_output_retention_inner(database, backend, now, false)
+}
+
+fn reconcile_output_retention_inner(
+    database: &(impl crate::persistence::DatabaseSource + ?Sized),
+    backend: &mut dyn StoreRetentionBackend,
+    now: SystemTime,
+    drain: bool,
+) -> io::Result<()> {
     let result = (|| {
-        reconcile_abandoned_request_leases(database, backend)?;
-        reconcile_released_request_leases(database, backend)?;
+        reconcile_abandoned_request_leases(database, backend, drain)?;
+        if drain {
+            reconcile_released_request_leases(database, backend)?;
+        } else {
+            reconcile_released_request_lease_page(database, backend)?;
+        }
         let mut after_lease_id = None;
         loop {
             let released = crate::persistence::release_expired_request_output_leases(
@@ -180,19 +189,9 @@ pub fn reconcile_output_retention(
             if released.is_empty() {
                 return Ok(());
             }
-            let entries = released
-                .iter()
-                .map(|lease| ReleasedRetentionEntry::new(&lease.lease_id, &lease.store_path))
-                .collect::<Vec<_>>();
-            backend.release(&entries)?;
-            let lease_ids = released
-                .iter()
-                .map(|lease| lease.lease_id.clone())
-                .collect::<Vec<_>>();
-            crate::persistence::reconcile_store_leases(database, &lease_ids)
-                .map_err(|_| retention_error())?;
+            reconcile_lease_roots(database, backend, &released)?;
             after_lease_id = released.last().map(|lease| lease.lease_id.clone());
-            if released.len() < 256 {
+            if !drain || released.len() < 256 {
                 return Ok(());
             }
         }
