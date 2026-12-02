@@ -684,6 +684,9 @@ fn detach_request_and_release_leases_inner(
     Ok(ReleasedRequestLeases { leases: released })
 }
 
+/// Locks at most `min(maximum_leases, 256)` attachment candidates and releases
+/// at most one lease-bearing request. A request larger than the budget is kept
+/// atomic; zero-lease attachments still consume the candidate budget.
 pub fn release_abandoned_request_leases(
     database: &(impl DatabaseSource + ?Sized),
     maximum_leases: usize,
