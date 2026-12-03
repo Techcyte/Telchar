@@ -257,6 +257,133 @@ fn output_substitution_policy_controls_real_cache_fetch_before_backend_dispatch(
 }
 
 #[test]
+fn direct_store_substitutes_dependency_before_admitting_build_only_ancestor() {
+    assert!(
+        std::env::var_os("TELCHAR_STORE_ROOT").is_some(),
+        "run inside tests/canonical-store.sh"
+    );
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("dependency-cache");
+    let socket = root.path().join("dependency-daemon.sock");
+    let forbidden = root.path().join("ancestor-must-not-run");
+    let ancestor = format!(
+        r#"derivation {{ name = "cached-input-ancestor"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "test ! -e {} || exit 7; printf ancestor > $out" ]; }}"#,
+        forbidden.display()
+    );
+    let dependency = format!(
+        r#"derivation {{ name = "cached-input-dependency"; system = builtins.currentSystem; builder = "/bin/sh"; ancestor = {ancestor}; args = [ "-c" "read value < $ancestor; printf %s $value > $out" ]; }}"#
+    );
+    let instantiate = |expression: &str| {
+        let result = Command::new("nix-instantiate")
+            .args(["--store", "local", "--expr", expression])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    let ancestor_drv = instantiate(&ancestor);
+    let dependency_drv = instantiate(&dependency);
+    let root_drv = instantiate(&format!(
+        r#"derivation {{ name = "cached-input-root"; system = builtins.currentSystem; builder = "/bin/sh"; dependency = {dependency}; args = [ "-c" "read value < $dependency; printf %s $value > $out" ]; }}"#
+    ));
+    let built = Command::new("nix-store")
+        .args(["--realise", &dependency_drv, "--builders", ""])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let dependency_path = String::from_utf8(built.stdout).unwrap().trim().to_owned();
+    let copied = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "copy",
+            "--to",
+            &format!("file://{}", cache.display()),
+            &dependency_path,
+        ])
+        .output()
+        .unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    let ancestor_output = Command::new("nix-store")
+        .args(["--query", "--outputs", &ancestor_drv])
+        .output()
+        .unwrap();
+    assert!(ancestor_output.status.success(), "{ancestor_output:?}");
+    let ancestor_path = String::from_utf8(ancestor_output.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let deleted = Command::new("nix-store")
+        .args(["--delete", &dependency_path, &ancestor_path])
+        .output()
+        .unwrap();
+    assert!(deleted.status.success(), "{deleted:?}");
+    fs::write(&forbidden, "fail any ancestor execution").unwrap();
+    let nix_config = format!(
+        "{}\nsubstituters = file://{}\nrequire-sigs = false\n",
+        std::env::var("NIX_CONFIG").unwrap(),
+        cache.display()
+    );
+    let mut daemon = Command::new("nix-daemon")
+        .env("NIX_DAEMON_SOCKET_PATH", &socket)
+        .env("NIX_CONFIG", nix_config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        &format!("unix://{}", socket.display()),
+        [("OTEL_SDK_DISABLED", "true".to_owned())],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 9);
+    write_integer(&mut input, 1);
+    write_string(&mut input, format!("{root_drv}!out").as_bytes());
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    loop {
+        let frame = read_integer(&mut output);
+        if frame == nix_worker_protocol::STDERR_NEXT {
+            read_string(&mut output);
+        } else {
+            assert_eq!(frame, STDERR_LAST);
+            break;
+        }
+    }
+    assert_eq!(read_integer(&mut output), 1);
+    let build = telchar::persistence::read_shared_build(fixture.database.url(), &root_drv)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        build.state,
+        telchar::persistence::SharedBuildState::Succeeded
+    );
+    for drv in [&dependency_drv, &ancestor_drv] {
+        assert!(
+            telchar::persistence::read_shared_build(fixture.database.url(), drv)
+                .unwrap()
+                .is_none(),
+            "cached input must not become an assigned execution"
+        );
+    }
+    assert!(!std::path::Path::new(&ancestor_path).exists());
+    assert_eq!(fs::read(&dependency_path).unwrap(), b"ancestor");
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    fixture.finish();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+}
+
+#[test]
 fn direct_store_results_select_requested_outputs() {
     let expression = r#"derivation { name = "selected-store-outputs"; system = builtins.currentSystem; builder = "/bin/sh"; outputs = [ "out" "dev" ]; args = [ "-c" "printf out > $out; printf dev > $dev" ]; }"#;
     let instantiated = Command::new("nix-instantiate")

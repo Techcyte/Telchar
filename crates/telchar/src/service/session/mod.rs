@@ -527,7 +527,7 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                 );
                 let (admitted, graph_realizations, original_derivations) =
                     match crate::service::activity::run("load-derivation", || {
-                        BuildRequest::load_stored_builds_with_originals(
+                        BuildRequest::load_stored_builds_with_output_realization(
                             &derivation_paths,
                             store_export,
                             graph_roots.as_mut(),
@@ -538,6 +538,27 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                                     .map_err(io::Error::other)
                             },
                             retain_original_derivations,
+                            output_substitution,
+                            &mut |path| {
+                                crate::service::activity::run("substitute-dependency", || {
+                                    disk_reserve
+                                        .admit_build(disk_probe, &store_directory)
+                                        .map_err(|error| {
+                                            io::Error::other(disk_reserve_error(error))
+                                        })?;
+                                    match store_substitution.ensure_path(path) {
+                                        Ok(()) => Ok(true),
+                                        Err(error) => {
+                                            tracing::debug!(
+                                                event = "gateway.stored_graph.substitution_missed",
+                                                reason = execution_error_reason(&error),
+                                                "selected dependency output substitution missed"
+                                            );
+                                            Ok(false)
+                                        }
+                                    }
+                                })
+                            },
                         )
                     }) {
                         Ok(admitted) => admitted,

@@ -8,11 +8,18 @@ use telchar::store::promotion::RegisteredPathInfo;
 
 struct SharedStore(Arc<Mutex<Store>>);
 impl StoreExportBackend for SharedStore {
-    fn store_uri(&self) -> &str { "fixture" }
+    fn store_uri(&self) -> &str {
+        "fixture"
+    }
     fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo> {
         self.0.lock().unwrap().query_path_info(path)
     }
-    fn export_nar(&mut self, request: &StoreExportRequest, size: u64, sink: &mut dyn io::Write) -> io::Result<()> {
+    fn export_nar(
+        &mut self,
+        request: &StoreExportRequest,
+        size: u64,
+        sink: &mut dyn io::Write,
+    ) -> io::Result<()> {
         self.0.lock().unwrap().export_nar(request, size, sink)
     }
 }
@@ -24,39 +31,73 @@ impl TemporaryRoots for Roots {
         Ok(())
     }
 }
-fn output(index: usize) -> String { path(index).trim_end_matches(".drv").to_owned() }
+fn output(index: usize) -> String {
+    path(index).trim_end_matches(".drv").to_owned()
+}
 
-fn dependency_realization(policy: OutputSubstitution, allow_substitutes: bool, hit: bool, provisional: bool) -> (Vec<BuildRequest>, Vec<Vec<u8>>, Roots) {
+fn dependency_realization(
+    policy: OutputSubstitution,
+    allow_substitutes: bool,
+    hit: bool,
+    provisional: bool,
+) -> (Vec<BuildRequest>, Vec<Vec<u8>>, Roots) {
     let mut fixture = graph(3, true);
     let dependency = fixture.0.get_mut(Path::new(&path(1))).unwrap();
-    // Rebuild the NAR after changing the recipe, not its registered metadata.
-    let contents = format!("Derive([(\"out\",\"{}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"allowSubstitutes\",\"{}\"),(\"out\",\"{}\")])", output(1), path(2), if allow_substitutes { "1" } else { "0" }, output(1));
+    let contents = format!(
+        "Derive([(\"out\",\"{}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"allowSubstitutes\",\"{}\"),(\"out\",\"{}\")])",
+        output(1),
+        path(2),
+        if allow_substitutes { "1" } else { "0" },
+        output(1)
+    );
     *dependency = regular_nar(contents.as_bytes());
     let shared = Arc::new(Mutex::new(fixture));
     let mut store = SharedStore(shared.clone());
     let mut roots = Roots::default();
     let mut fetched = Vec::new();
     let (builds, realizations, _) = BuildRequest::load_stored_builds_with_output_realization(
-        &[PathBuf::from(path(0))], &mut store, &mut roots,
-        &backends("x86_64-linux", &[]), Default::default(),
-        &mut |candidate| Ok(provisional && candidate == output(1).as_bytes()), false,
-        &mut |producer, candidate| {
-            if !policy.allows_fetch(producer)? { return Ok(false); }
+        &[PathBuf::from(path(0))],
+        &mut store,
+        &mut roots,
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |candidate| Ok(provisional && candidate == output(1).as_bytes()),
+        false,
+        policy,
+        &mut |candidate| {
             fetched.push(candidate.to_vec());
             if hit && candidate == output(1).as_bytes() {
-                shared.lock().unwrap().0.insert(PathBuf::from(output(1)), regular_nar(b"cached dependency"));
+                shared
+                    .lock()
+                    .unwrap()
+                    .0
+                    .insert(PathBuf::from(output(1)), regular_nar(b"cached dependency"));
                 Ok(true)
-            } else { Ok(false) }
+            } else {
+                Ok(false)
+            }
         },
-    ).unwrap();
-    assert_eq!(realizations.len(), builds.len(), "execution pruning preserves realization hashing");
+    )
+    .unwrap();
+    assert_eq!(
+        realizations.len(),
+        builds.len(),
+        "execution pruning preserves realization hashing"
+    );
     (builds, fetched, roots)
 }
 
 #[test]
 fn substituted_dependency_prunes_build_only_ancestor() {
-    let (builds, fetched, roots) = dependency_realization(OutputSubstitution::ForceOn, false, true, false);
-    assert_eq!(builds.iter().map(|build| build.derivation_path()).collect::<Vec<_>>(), vec![path(0).as_bytes()]);
+    let (builds, fetched, roots) =
+        dependency_realization(OutputSubstitution::ForceOn, false, true, false);
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path())
+            .collect::<Vec<_>>(),
+        vec![path(0).as_bytes()]
+    );
     assert_eq!(fetched, vec![output(1).into_bytes()]);
     assert!(roots.0.contains(output(1).as_bytes()));
     assert!(!roots.0.contains(output(2).as_bytes()));
@@ -72,23 +113,142 @@ fn dependency_substitution_honors_producer_policy() {
         (OutputSubstitution::ForceOff, true, 3),
     ] {
         let (builds, fetched, _) = dependency_realization(policy, allowed, true, false);
-        assert_eq!(builds.len(), expected, "{policy:?}, allowSubstitutes={allowed}");
-        if policy == OutputSubstitution::ForceOff { assert!(fetched.is_empty()); }
-        if policy == OutputSubstitution::Passthru && !allowed { assert!(!fetched.contains(&output(1).into_bytes())); }
+        assert_eq!(
+            builds.len(),
+            expected,
+            "{policy:?}, allowSubstitutes={allowed}"
+        );
+        if policy == OutputSubstitution::ForceOff {
+            assert!(fetched.is_empty());
+        }
+        if policy == OutputSubstitution::Passthru && !allowed {
+            assert!(!fetched.contains(&output(1).into_bytes()));
+        }
     }
 }
 
 #[test]
 fn missing_dependency_still_admits_build_only_ancestor() {
-    let (builds, _, roots) = dependency_realization(OutputSubstitution::ForceOn, true, false, false);
-    assert_eq!(builds.iter().map(|build| build.derivation_path()).collect::<Vec<_>>(), vec![path(2).as_bytes(), path(1).as_bytes(), path(0).as_bytes()]);
+    let (builds, _, roots) =
+        dependency_realization(OutputSubstitution::ForceOn, true, false, false);
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path())
+            .collect::<Vec<_>>(),
+        vec![path(2).as_bytes(), path(1).as_bytes(), path(0).as_bytes()]
+    );
     assert!(!roots.0.contains(output(1).as_bytes()));
 }
 
 #[test]
 fn provisional_dependency_is_not_fetched_or_pruned() {
-    let (builds, fetched, roots) = dependency_realization(OutputSubstitution::ForceOn, true, true, true);
+    let (builds, fetched, roots) =
+        dependency_realization(OutputSubstitution::ForceOn, true, true, true);
     assert_eq!(builds.len(), 3);
     assert!(!fetched.contains(&output(1).into_bytes()));
     assert!(!roots.0.contains(output(1).as_bytes()));
+}
+
+#[test]
+fn selected_output_realization_does_not_fetch_unselected_outputs() {
+    let mut fixture = graph(3, true);
+    let selected = output(1);
+    let other = format!("{selected}-dev");
+    let contents = format!(
+        "Derive([(\"dev\",\"{other}\",\"\",\"\"),(\"out\",\"{selected}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"dev\",\"{other}\"),(\"out\",\"{selected}\")])",
+        path(2)
+    );
+    fixture
+        .0
+        .insert(PathBuf::from(path(1)), regular_nar(contents.as_bytes()));
+    let shared = Arc::new(Mutex::new(fixture));
+    let mut fetched = Vec::new();
+    let (builds, _, _) = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut SharedStore(shared.clone()),
+        &mut Roots::default(),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |candidate| {
+            fetched.push(candidate.to_vec());
+            shared.lock().unwrap().0.insert(
+                PathBuf::from(std::str::from_utf8(candidate).unwrap()),
+                regular_nar(b"selected"),
+            );
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(builds.len(), 1);
+    assert_eq!(fetched, vec![selected.into_bytes()]);
+    assert!(!shared.lock().unwrap().0.contains_key(Path::new(&other)));
+}
+
+#[test]
+fn realization_requires_registration_and_nonprovisional_recheck() {
+    for registered in [false, true] {
+        let shared = Arc::new(Mutex::new(graph(3, true)));
+        let became_provisional = std::cell::Cell::new(false);
+        let (builds, _, _) = BuildRequest::load_stored_builds_with_output_realization(
+            &[PathBuf::from(path(0))],
+            &mut SharedStore(shared.clone()),
+            &mut Roots::default(),
+            &backends("x86_64-linux", &[]),
+            Default::default(),
+            &mut |candidate| Ok(became_provisional.get() && candidate == output(1).as_bytes()),
+            false,
+            OutputSubstitution::ForceOn,
+            &mut |candidate| {
+                if candidate == output(1).as_bytes() && registered {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .0
+                        .insert(PathBuf::from(output(1)), regular_nar(b"provisional"));
+                    became_provisional.set(true);
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(builds.len(), 3);
+    }
+}
+
+#[test]
+fn substituted_fixed_output_with_wrong_content_fails_closed() {
+    let mut fixture = graph(2, true);
+    let selected = output(1);
+    let contents = format!(
+        "Derive([(\"out\",\"{selected}\",\"sha256\",\"{}\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{selected}\")])",
+        "00".repeat(32)
+    );
+    fixture
+        .0
+        .insert(PathBuf::from(path(1)), regular_nar(contents.as_bytes()));
+    let shared = Arc::new(Mutex::new(fixture));
+    let error = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut SharedStore(shared.clone()),
+        &mut Roots::default(),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |_| {
+            shared
+                .lock()
+                .unwrap()
+                .0
+                .insert(PathBuf::from(&selected), regular_nar(b"wrong content"));
+            Ok(true)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }

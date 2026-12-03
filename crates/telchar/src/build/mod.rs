@@ -236,7 +236,8 @@ struct StoredBuilds<'a, B: ?Sized> {
     completed: BTreeSet<Vec<u8>>,
     builds: Vec<BuildRequest>,
     provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
-    realize_output: &'a mut dyn FnMut(&BuildRequest, &[u8]) -> io::Result<bool>,
+    output_substitution: crate::service::config::OutputSubstitution,
+    realize_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
@@ -582,8 +583,40 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 continue;
             }
             if !self.valid_outputs.contains(output) {
-                self.pending_outputs.insert(output.clone());
-                missing = true;
+                let producer = BuildRequest::from_stored_derivation(
+                    input_path.as_os_str().as_encoded_bytes(),
+                    &contents,
+                    self.backends,
+                )?;
+                let realized = self.output_substitution.allows_fetch(&producer)?
+                    && (self.realize_output)(output)?;
+                // EnsurePath success alone is not authority to prune an execution branch.
+                // Recheck provisional state and registration before retaining and validating.
+                if realized
+                    && !(self.provisional_output)(output)?
+                    && self
+                        .backend
+                        .query_valid_paths(std::slice::from_ref(output))?
+                        .contains(output)
+                {
+                    self.roots.retain(output)?;
+                    let authority = producer
+                        .output_authorities()
+                        .iter()
+                        .find(|authority| authority.name() == name)
+                        .ok_or_else(unsupported_request)?;
+                    crate::store::export::validate_store_output_content(
+                        std::path::Path::new(
+                            std::str::from_utf8(output).map_err(io::Error::other)?,
+                        ),
+                        authority.expected_content_address().as_deref(),
+                        self.backend,
+                    )?;
+                    self.valid_outputs.insert(output.clone());
+                } else {
+                    self.pending_outputs.insert(output.clone());
+                    missing = true;
+                }
             }
         }
         self.dependency_decisions[usize::from(!missing)] += 1;
@@ -729,7 +762,8 @@ impl BuildRequest {
             checked_outputs: BTreeSet::new(),
             pruned: BTreeSet::new(),
             provisional_output: &mut |_| Ok(false),
-            realize_output: &mut |_, _| Ok(false),
+            output_substitution: crate::service::config::OutputSubstitution::ForceOff,
+            realize_output: &mut |_| Ok(false),
         }
         .load(derivation_paths)
     }
@@ -772,7 +806,8 @@ impl BuildRequest {
             limits,
             provisional_output,
             capture_originals,
-            &mut |_, _| Ok(false),
+            crate::service::config::OutputSubstitution::ForceOff,
+            &mut |_| Ok(false),
         )
     }
 
@@ -787,7 +822,8 @@ impl BuildRequest {
         limits: StoredBuildLimits,
         provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
         capture_originals: bool,
-        realize_output: &mut dyn FnMut(&BuildRequest, &[u8]) -> io::Result<bool>,
+        output_substitution: crate::service::config::OutputSubstitution,
+        realize_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
     ) -> io::Result<(Vec<Self>, StoredRealizations, OriginalDerivations)> {
         let mut loader = StoredBuilds {
             backend,
@@ -806,6 +842,7 @@ impl BuildRequest {
             checked_outputs: BTreeSet::new(),
             pruned: BTreeSet::new(),
             provisional_output,
+            output_substitution,
             realize_output,
         };
         let builds = loader.load(derivation_paths)?;
