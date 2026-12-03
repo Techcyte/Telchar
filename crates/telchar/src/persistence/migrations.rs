@@ -240,6 +240,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "released_request_lease_index",
         sql: include_str!("../../migrations/0045_released_request_lease_index.sql"),
     },
+    Migration {
+        version: 46,
+        name: "active_request_input_lease_index",
+        sql: include_str!("../../migrations/0046_active_request_input_lease_index.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -414,6 +419,53 @@ mod tests {
                 .unwrap()
                 .get::<_, Option<String>>(0)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn active_request_input_index_upgrades_existing_history_and_survives_restart() {
+        let mut fixture = PostgresFixture::start();
+        migrate_list(fixture.url(), &MIGRATIONS[..45]).unwrap();
+        fixture.connect().batch_execute(
+            "INSERT INTO protocol_sessions (session_id, requester_reference, state, closed_at)
+             VALUES ('index-session', repeat('a', 64), 'closed', now());
+             INSERT INTO build_requests (request_id, derivation_path, system)
+             VALUES ('index-request', '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-index.drv', 'x86_64-linux');
+             INSERT INTO request_attachments (session_id, request_id, state, detached_at)
+             VALUES ('index-session', 'index-request', 'detached', now());
+             INSERT INTO store_leases (lease_id, owner_kind, owner_id, store_path, purpose, state, nar_size)
+             VALUES ('index-input', 'request', 'index-request', '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-input', 'input', 'active', 1),
+                    ('index-derivation', 'request', 'index-request', '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-index.drv', 'derivation', 'active', 1);
+             INSERT INTO store_leases (lease_id, owner_kind, owner_id, store_path, purpose, state, expires_at)
+             VALUES ('index-output', 'request', 'index-request', '/nix/store/cccccccccccccccccccccccccccccccc-output', 'output', 'active', now() + interval '1 hour');"
+        ).unwrap();
+        let outcome = migrate(fixture.url()).unwrap();
+        assert_eq!(outcome.previously_applied, 45);
+        assert_eq!(outcome.applied_this_run, 1);
+        fixture.restart();
+        assert_eq!(migrate(fixture.url()).unwrap().applied_this_run, 0);
+        let mut client = fixture.connect();
+        assert!(client.query_one(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = 'store_leases_active_request_inputs_idx'::regclass", &[]
+        ).unwrap().get::<_, bool>(0));
+        let released = release_abandoned_request_leases(fixture.url(), 1).unwrap();
+        assert_eq!(released.len(), 2, "the complete input set stays atomic");
+        assert!(
+            released
+                .iter()
+                .all(|lease| lease.state == StoreLeaseState::Released)
+        );
+        assert_eq!(
+            read_store_lease(fixture.url(), "index-output")
+                .unwrap()
+                .unwrap()
+                .state,
+            StoreLeaseState::Active
+        );
+        assert!(
+            release_abandoned_request_leases(fixture.url(), 1)
+                .unwrap()
+                .is_empty()
         );
     }
 

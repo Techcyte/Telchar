@@ -39,22 +39,36 @@ fn abandoned_candidates_avoid_repeated_historical_lease_scans() {
         ABANDONED_REQUEST_LEASE_CANDIDATES_SQL.replace("$1", "256")
     );
     let messages = client.simple_query(&explain).unwrap();
-    let json = messages.iter().find_map(|message| match message {
-        postgres::SimpleQueryMessage::Row(row) => row.get(0),
-        _ => None,
-    }).unwrap();
+    let json = messages
+        .iter()
+        .find_map(|message| match message {
+            postgres::SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        })
+        .unwrap();
     let plan: serde_json::Value = serde_json::from_str(json).unwrap();
     let root = &plan[0]["Plan"];
-    let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
-        + root["Shared Read Blocks"].as_u64().unwrap();
-    println!("abandoned candidates: buffers={buffers}, execution_ms={}", plan[0]["Execution Time"]);
+    let buffers =
+        root["Shared Hit Blocks"].as_u64().unwrap() + root["Shared Read Blocks"].as_u64().unwrap();
+    println!(
+        "abandoned candidates: buffers={buffers}, execution_ms={}",
+        plan[0]["Execution Time"]
+    );
     assert_eq!(root["Actual Rows"].as_u64(), Some(256));
-    assert!(buffers < 100_000, "historical lease probe amplification: {buffers} buffers");
+    assert!(
+        buffers < 100_000,
+        "historical lease probe amplification: {buffers} buffers"
+    );
 
-    let candidates = client.query(ABANDONED_REQUEST_LEASE_CANDIDATES_SQL, &[&256_i64]).unwrap();
+    let candidates = client
+        .query(ABANDONED_REQUEST_LEASE_CANDIDATES_SQL, &[&256_i64])
+        .unwrap();
     assert_eq!(candidates.len(), 256);
     for (offset, row) in candidates.iter().enumerate() {
-        assert_eq!(row.get::<_, String>(1), format!("request-{:06}", 19601 + offset));
+        assert_eq!(
+            row.get::<_, String>(1),
+            format!("request-{:06}", 19601 + offset)
+        );
         assert_eq!(row.get::<_, String>(2), "detached");
     }
 }
