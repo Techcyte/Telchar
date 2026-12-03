@@ -442,7 +442,7 @@ fn run_daemon() -> io::Result<()> {
         tracing::warn!(
             event = "gateway.stored_graph.depth_warning",
             depth_limit = graph_limits.maximum_depth(),
-            "keep stored dependency graph depth conservatively bounded; recursive traversal can exhaust the thread stack at excessive depths"
+            "stored graph depth exceeds the default; account for retained graph memory and loading work"
         );
     }
     tracing::info!(
@@ -450,6 +450,7 @@ fn run_daemon() -> io::Result<()> {
         node_limit = graph_limits.maximum_nodes(),
         depth_limit = graph_limits.maximum_depth(),
         byte_limit = graph_limits.maximum_bytes(),
+        read_workers = graph_limits.read_workers(),
         "stored dependency graph limits configured"
     );
     let transfer_limits = telchar::service::transfer_limits::TransferLimits::from_environment()?;

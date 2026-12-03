@@ -230,6 +230,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     pending_outputs: BTreeSet<Vec<u8>>,
     valid_outputs: BTreeSet<Vec<u8>>,
     checked_outputs: BTreeSet<Vec<u8>>,
+    pruned: BTreeSet<Vec<u8>>,
     derivations: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
@@ -246,7 +247,8 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             self.visit(path).inspect_err(|error| {
             tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes = self.completed.len() + self.visiting.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
         })?;
-            tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
+            let peak_memory_estimate_bytes = self.memory_estimate();
+            tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), derivations_visited = self.completed.len(), derivations_pruned = self.pruned.len(), load_time_ms = started.elapsed().as_millis() as u64, peak_memory_estimate_bytes, depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
         }
         tracing::debug!(
             event = "gateway.stored_graph.dependencies",
@@ -259,7 +261,22 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             selected_outputs_present_count = self.dependency_decisions[1],
             reason = "selected-output-validity-or-provisional-status"
         );
+        opentelemetry::global::meter("telchar")
+            .f64_histogram("telchar.stored_graph.load.duration")
+            .with_unit("s")
+            .build()
+            .record(started.elapsed().as_secs_f64(), &[]);
         Ok(std::mem::take(&mut self.builds))
+    }
+
+    fn memory_estimate(&self) -> u64 {
+        let contents = self.limits.maximum_bytes - self.remaining_bytes;
+        // Text copies and parsed requests coexist; collection bookkeeping is estimated per entry.
+        contents
+            .saturating_mul(4)
+            .saturating_add((self.derivations.len() as u64).saturating_mul(1024))
+            .saturating_add((self.checked_outputs.len() as u64).saturating_mul(512))
+            .saturating_add((self.limits.read_workers as u64).saturating_mul(16 * 1024 * 1024))
     }
 
     fn output_hashes(
@@ -569,6 +586,10 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             }
         }
         self.dependency_decisions[usize::from(!missing)] += 1;
+        if !missing {
+            self.pruned
+                .insert(input_path.as_os_str().as_encoded_bytes().to_vec());
+        }
         Ok(missing)
     }
 }
@@ -705,6 +726,7 @@ impl BuildRequest {
             pending_outputs: BTreeSet::new(),
             valid_outputs: BTreeSet::new(),
             checked_outputs: BTreeSet::new(),
+            pruned: BTreeSet::new(),
             provisional_output: &mut |_| Ok(false),
         }
         .load(derivation_paths)
@@ -755,6 +777,7 @@ impl BuildRequest {
             pending_outputs: BTreeSet::new(),
             valid_outputs: BTreeSet::new(),
             checked_outputs: BTreeSet::new(),
+            pruned: BTreeSet::new(),
             provisional_output,
         };
         let builds = loader.load(derivation_paths)?;

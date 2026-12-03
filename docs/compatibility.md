@@ -77,12 +77,12 @@ fewest running builds, FIFO on ties, then its highest-priority ready node. Usabl
 Backend placement prefers the most completed nodes of the same request, then
 retained dependency-producer bytes; a busy preferred backend does not prevent
 spreading onto compatible free capacity. Telchar
-loads all roots before admission, applying the default 4,096-distinct-derivation, depth-128 and 64 MiB
+loads all roots before admission, applying the default 50,000-distinct-derivation, depth-256 and 512 MiB
 exported-derivation limits across the whole request. Missing prerequisites use the
 same admission, coalescing, backend routing and durable recovery path as individual
 builds. No parent execution slot is held while prerequisites run, and the gateway
-daemon is not asked to build the graph. Operators can configure all three limits;
-keep depth conservatively bounded to avoid recursive stack exhaustion.
+daemon is not asked to build the graph. Operators can configure all three limits.
+Traversal and output-identity hashing use explicit stacks. Dependency-frontier validity checks are batched; gateway derivation reads use bounded workers (`stored_build_read_workers`, default `8`). Valid selected outputs prune execution dependencies, but derivation text can still be required to compute exact output identities.
 See [operations](operations.md#stores-and-retention).
 
 Client-facing keep-going uses explicit connection `SetOptions`, otherwise
