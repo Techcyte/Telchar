@@ -104,14 +104,15 @@ fn hook_delivery_after_restart(disable_hook: bool) {
     .unwrap();
     db::start_shared_build(&database, drv).unwrap();
     db::collect_shared_build(&database, drv).unwrap();
+    let mut hook_root_paths = Vec::new();
     for root in db::prepare_post_build_hook_roots(&database, drv).unwrap() {
-        std::os::unix::fs::symlink(
-            &root.store_path,
-            fixture.root.join("gc-roots").join(root.lease_id()),
-        )
-        .unwrap();
+        let path = fixture.root.join("gc-roots").join(root.lease_id());
+        std::os::unix::fs::symlink(&root.store_path, &path).unwrap();
+        assert_eq!(fs::read_link(&path).unwrap().to_str().unwrap(), output);
+        hook_root_paths.push(path);
         db::retain_post_build_hook_root(&database, &root).unwrap();
     }
+    assert!(!hook_root_paths.is_empty());
     db::complete_shared_build_success(
         &database,
         drv,
@@ -153,6 +154,14 @@ fn hook_delivery_after_restart(disable_hook: bool) {
     if disable_hook {
         fs::write(&config, "route_trivial_local = false\n[backends.local]\nname = \"local\"\nsystem = \"x86_64-linux\"\nmaximum_concurrent_builds = 1\n").unwrap();
     }
+    // Hold a representative directory-validation probe across cleanup so the
+    // assertion cannot mistake unrelated transient files for owned hook roots.
+    let validation_probe = disable_hook.then(|| {
+        tempfile::Builder::new()
+            .prefix(".telchar-retention-probe-")
+            .tempfile_in(fixture.root.join("gc-roots"))
+            .unwrap()
+    });
     fixture.daemon = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .args([
             "daemon",
@@ -177,7 +186,14 @@ fn hook_delivery_after_restart(disable_hook: bool) {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while db::post_build_hooks_backlog(&database).unwrap().0 != 0
-        || (disable_hook && fs::read_dir(fixture.root.join("gc-roots")).unwrap().count() != 0)
+        || (disable_hook
+            && hook_root_paths
+                .iter()
+                .any(|path| match fs::symlink_metadata(path) {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => panic!("cannot inspect hook root {path:?}: {error}"),
+                }))
     {
         assert!(
             fixture.daemon.try_wait().unwrap().is_none(),
@@ -220,6 +236,16 @@ fn hook_delivery_after_restart(disable_hook: bool) {
     }
     if disable_hook {
         assert!(!published.exists());
+        assert_eq!(
+            fixture
+                .database
+                .connect()
+                .query_one("SELECT count(*) FROM post_build_hook_roots", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+        assert!(validation_probe.as_ref().unwrap().path().is_file());
     } else {
         let outputs: Vec<String> = serde_json::from_slice(&fs::read(published).unwrap()).unwrap();
         assert_eq!(outputs, [output]);
