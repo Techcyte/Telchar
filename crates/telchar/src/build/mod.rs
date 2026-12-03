@@ -209,6 +209,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     limits: StoredBuildLimits,
     peak_depth: usize,
     dependency_decisions: [usize; 2],
+    pending_outputs: BTreeSet<Vec<u8>>,
     derivations: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
@@ -472,6 +473,12 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 .iter()
                 .find(|(candidate, _, _, _)| candidate == &name)
                 .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
+            // Pending dependencies remain in this request's graph; execution revalidates outputs.
+            if self.pending_outputs.contains(output) {
+                tracing::debug!(event = "gateway.stored_graph.pending_output_deduplicated");
+                missing = true;
+                continue;
+            }
             let provisional_started = std::time::Instant::now();
             let provisional = (self.provisional_output)(output)?;
             tracing::debug!(
@@ -480,11 +487,13 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 provisional
             );
             if provisional {
+                self.pending_outputs.insert(output.clone());
                 missing = true;
                 continue;
             }
+            let output_path = output;
             let output = std::path::Path::new(
-                std::str::from_utf8(output)
+                std::str::from_utf8(output_path)
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?,
             );
             let validity_started = std::time::Instant::now();
@@ -492,7 +501,10 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             tracing::debug!(event = "gateway.stored_graph.validity_checked", elapsed_us = validity_started.elapsed().as_micros() as u64, valid = validity.is_ok(), failure_kind = ?validity.as_ref().err().map(io::Error::kind));
             match validity {
                 Ok(_) => self.roots.retain(output.as_os_str().as_encoded_bytes())?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.pending_outputs.insert(output_path.clone());
+                    missing = true;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -629,6 +641,7 @@ impl BuildRequest {
             completed: BTreeSet::new(),
             builds: Vec::new(),
             dependency_decisions: [0; 2],
+            pending_outputs: BTreeSet::new(),
             provisional_output: &mut |_| Ok(false),
         }
         .load(derivation_paths)
@@ -676,6 +689,7 @@ impl BuildRequest {
             completed: BTreeSet::new(),
             builds: Vec::new(),
             dependency_decisions: [0; 2],
+            pending_outputs: BTreeSet::new(),
             provisional_output,
         };
         let builds = loader.load(derivation_paths)?;

@@ -216,6 +216,78 @@ fn rejects_dependency_cycle_before_returning_graph() {
 }
 
 #[test]
+fn shared_pending_output_is_checked_once_per_load() {
+    let mut store = graph(3, false);
+    let output = "/nix/store/11111111111111111111111111111111-node-1";
+    let contents = format!(
+        "Derive([(\"out\",\"{output}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])",
+        path(2)
+    );
+    store
+        .0
+        .insert(PathBuf::from(path(1)), regular_nar(contents.as_bytes()));
+    let mut checks = BTreeMap::<Vec<u8>, usize>::new();
+    let (builds, _) = BuildRequest::load_stored_builds_with_realizations(
+        &[PathBuf::from(path(0))],
+        &mut store,
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |output| {
+            *checks.entry(output.to_vec()).or_default() += 1;
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(builds.len(), 3);
+    assert_eq!(checks.values().copied().sum::<usize>(), 2);
+    assert!(checks.values().all(|count| *count == 1));
+}
+
+#[test]
+fn shared_valid_output_refreshes_provisional_status() {
+    let mut store = graph(3, false);
+    let parent_output = "/nix/store/11111111111111111111111111111111-node-1";
+    let shared_output = b"/nix/store/11111111111111111111111111111111-node-2";
+    let contents = format!(
+        "Derive([(\"out\",\"{parent_output}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{parent_output}\")])",
+        path(2)
+    );
+    store
+        .0
+        .insert(PathBuf::from(path(1)), regular_nar(contents.as_bytes()));
+    store.0.insert(
+        PathBuf::from(std::str::from_utf8(shared_output).unwrap()),
+        regular_nar(b"valid"),
+    );
+    let mut checks = 0;
+    let (builds, _) = BuildRequest::load_stored_builds_with_realizations(
+        &[PathBuf::from(path(0))],
+        &mut store,
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |output| {
+            if output == shared_output {
+                checks += 1;
+                Ok(checks == 2)
+            } else {
+                Ok(false)
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(checks, 2);
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path())
+            .collect::<Vec<_>>(),
+        vec![path(1).as_bytes(), path(2).as_bytes(), path(0).as_bytes()]
+    );
+}
+
+#[test]
 fn provisional_gateway_output_remains_a_graph_dependency() {
     let output = PathBuf::from("/nix/store/11111111111111111111111111111111-node-1");
     let mut store = graph(2, true);
