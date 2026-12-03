@@ -338,7 +338,10 @@ fn direct_store_substitutes_dependency_before_admitting_build_only_ancestor() {
     }
     let mut fixture = FrontendFixture::spawn_multi_with_store(
         &format!("unix://{}", socket.display()),
-        [("OTEL_SDK_DISABLED", "true".to_owned())],
+        [
+            ("OTEL_SDK_DISABLED", "true".to_owned()),
+            ("RUST_LOG", "info,telchar=debug".to_owned()),
+        ],
     );
     let mut input = fixture.frontend.stdin.take().unwrap();
     let mut output = fixture.frontend.stdout.take().unwrap();
@@ -378,7 +381,19 @@ fn direct_store_substitutes_dependency_before_admitting_build_only_ancestor() {
     drop(input);
     drop(output);
     assert!(fixture.frontend.wait().unwrap().success());
-    fixture.finish();
+    let diagnostic = fixture.finish();
+    let summary = diagnostic
+        .lines()
+        .find(|line| line.contains("gateway.stored_graph.substitution_completed"))
+        .unwrap();
+    assert!(
+        summary.contains("attempted=1 hits=1 misses=0 errors=0"),
+        "{summary}"
+    );
+    assert!(
+        !diagnostic.contains("operation=\"ensure-path\""),
+        "{diagnostic}"
+    );
     daemon.kill().unwrap();
     daemon.wait().unwrap();
 }
@@ -2107,5 +2122,63 @@ fn stored_dependency_options(fail: bool, collect: bool, operation: u64, keep_goi
             "outcome=\"succeeded\""
         }),
         "{stderr}"
+    );
+}
+
+#[test]
+fn cold_dependency_cache_miss_reports_one_graph_summary_without_warning() {
+    let instantiated = Command::new("nix-instantiate")
+        .args(["--store", "local", "--expr", r#"let dependency = derivation { name = "cold-summary-dependency"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "printf dependency > $out" ]; }; in derivation { name = "cold-summary-root"; system = builtins.currentSystem; builder = "/bin/sh"; inherit dependency; args = [ "-c" "read value < $dependency; printf %s $value > $out" ]; }"#])
+        .output().unwrap();
+    assert!(instantiated.status.success(), "{instantiated:?}");
+    let drv = String::from_utf8(instantiated.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mut fixture = FrontendFixture::spawn_multi_with_store(
+        "unix:///nix/var/nix/daemon-socket/socket",
+        [
+            ("OTEL_SDK_DISABLED", "true".to_owned()),
+            ("RUST_LOG", "info,telchar=debug".to_owned()),
+        ],
+    );
+    let mut input = fixture.frontend.stdin.take().unwrap();
+    let mut output = fixture.frontend.stdout.take().unwrap();
+    complete_handshake(&mut input, &mut output);
+    write_integer(&mut input, 9);
+    write_integer(&mut input, 1);
+    write_string(&mut input, format!("{drv}!out").as_bytes());
+    write_integer(&mut input, 0);
+    input.flush().unwrap();
+    loop {
+        let frame = read_integer(&mut output);
+        if frame == nix_worker_protocol::STDERR_NEXT {
+            read_string(&mut output);
+        } else {
+            assert_eq!(frame, STDERR_LAST);
+            break;
+        }
+    }
+    assert_eq!(read_integer(&mut output), 1);
+    drop(input);
+    drop(output);
+    assert!(fixture.frontend.wait().unwrap().success());
+    let diagnostic = fixture.finish();
+    let summaries = diagnostic
+        .lines()
+        .filter(|line| line.contains("gateway.stored_graph.substitution_completed"))
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), 1, "{diagnostic}");
+    assert!(
+        summaries[0].contains("attempted=1 hits=0 misses=1 errors=0"),
+        "{diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("store.daemon.operation_failed"),
+        "{diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("substitution_missed"),
+        "normal misses are trace-only: {diagnostic}"
     );
 }

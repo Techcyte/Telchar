@@ -278,7 +278,7 @@ substitution. Execution policy is persisted once per exact attempt, outside reci
 identity. Executors prepare and retain inputs before applying build-connection
 options; force-off never implicitly fetches late missing inputs. Worker input
 sources and cache trust remain unchanged. Normal output validation and completion gates
-apply regardless of the source. See [operations](operations.md#gateway-pre-build-output-substitution).
+apply regardless of the source. During stored-graph loading, selected missing dependency outputs are checked in bounded native cache batches before expanding their producers. Cache hits prune build-only ancestors only after rooting and fresh registration, provisional-state and content checks; misses retain the branch. See [operations](operations.md#gateway-pre-build-output-substitution).
 
 ### Optional original derivation history
 

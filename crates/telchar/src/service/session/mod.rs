@@ -525,83 +525,108 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                     target_count = request.targets().len(),
                     "stored derivation build requested"
                 );
-                let (admitted, graph_realizations, original_derivations) =
-                    match crate::service::activity::run("load-derivation", || {
-                        BuildRequest::load_stored_builds_with_output_realization(
-                            &derivation_paths,
-                            store_export,
-                            graph_roots.as_mut(),
-                            backend_targets,
-                            stored_build_limits,
-                            &mut |path| {
-                                crate::persistence::provisional_output(database, path)
-                                    .map_err(io::Error::other)
-                            },
-                            retain_original_derivations,
-                            output_substitution,
-                            &mut |paths| {
-                                crate::service::activity::run("substitute-dependency", || {
-                                    disk_reserve
-                                        .admit_build(disk_probe, &store_directory)
-                                        .map_err(|error| {
-                                            io::Error::other(disk_reserve_error(error))
-                                        })?;
-                                    match store_substitution.realize_outputs(paths) {
-                                        Ok(realized) => Ok(realized),
-                                        Err(error) => {
+                let mut substitution_counts = [0_usize; 4]; // attempted, hit, miss, error paths
+                let mut substitution_elapsed = Duration::ZERO;
+                let loaded = crate::service::activity::run("load-derivation", || {
+                    BuildRequest::load_stored_builds_with_output_realization(
+                        &derivation_paths,
+                        store_export,
+                        graph_roots.as_mut(),
+                        backend_targets,
+                        stored_build_limits,
+                        &mut |path| {
+                            crate::persistence::provisional_output(database, path)
+                                .map_err(io::Error::other)
+                        },
+                        retain_original_derivations,
+                        output_substitution,
+                        &mut |paths| {
+                            crate::service::activity::run("substitute-dependency", || {
+                                disk_reserve
+                                    .admit_build(disk_probe, &store_directory)
+                                    .map_err(|error| io::Error::other(disk_reserve_error(error)))?;
+                                substitution_counts[0] += paths.len();
+                                let started = std::time::Instant::now();
+                                let (realized, failure) = match store_substitution
+                                    .realize_outputs(paths)
+                                {
+                                    Ok(realized) => (realized.valid, realized.failure),
+                                    Err(error) => (std::collections::BTreeSet::new(), Some(error)),
+                                };
+                                substitution_elapsed += started.elapsed();
+                                substitution_counts[1] += realized.len();
+                                match failure {
+                                    None => {
+                                        substitution_counts[2] +=
+                                            paths.len().saturating_sub(realized.len());
+                                    }
+                                    Some(error) => {
+                                        if substitution_counts[3] == 0 {
                                             tracing::warn!(
                                                 event = "gateway.stored_graph.substitution_failed",
                                                 error_kind = ?error.kind(),
-                                                paths = paths.len(),
-                                                "selected dependency output substitution batch failed; retaining execution branches"
+                                                failure_phase = crate::store::export::dependency_realization_failure_phase(&error)
+                                                    .map(nix_worker_protocol::BuildPathsFailurePhase::as_str),
+                                                "selected dependency output substitution failed; retaining execution branches"
                                             );
-                                            Ok(Default::default())
                                         }
+                                        substitution_counts[3] +=
+                                            paths.len().saturating_sub(realized.len());
                                     }
-                                })
-                            },
-                        )
-                    }) {
-                        Ok(admitted) => admitted,
-                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                            return reject(
-                                &mut output,
-                                "unsupported-build-paths-with-results",
-                                "unsupported BuildPathsWithResults request",
-                            );
-                        }
-                        Err(error) => {
-                            let dependency_result =
-                                crate::build::stored_load_dependency_result(&error);
-                            let dependency_target = dependency_result
+                                }
+                                Ok(realized)
+                            })
+                        },
+                    )
+                });
+                tracing::info!(
+                    event = "gateway.stored_graph.substitution_completed",
+                    attempted = substitution_counts[0],
+                    hits = substitution_counts[1],
+                    misses = substitution_counts[2],
+                    errors = substitution_counts[3],
+                    elapsed_ms = substitution_elapsed.as_millis() as u64,
+                    "selected dependency output substitution completed"
+                );
+                let (admitted, graph_realizations, original_derivations) = match loaded {
+                    Ok(admitted) => admitted,
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                        return reject(
+                            &mut output,
+                            "unsupported-build-paths-with-results",
+                            "unsupported BuildPathsWithResults request",
+                        );
+                    }
+                    Err(error) => {
+                        let dependency_result = crate::build::stored_load_dependency_result(&error);
+                        let dependency_target = dependency_result
+                            .as_ref()
+                            .map(|result| String::from_utf8_lossy(&result.target).into_owned())
+                            .unwrap_or_else(|| "none".to_owned());
+                        tracing::error!(
+                            event = "gateway.stored_build.failed",
+                            phase = crate::build::stored_load_failure_phase(&error)
+                                .map(crate::build::StoredLoadFailurePhase::as_str)
+                                .unwrap_or("unknown"),
+                            dependency_phase = crate::build::stored_load_dependency_phase(&error)
+                                .map(nix_worker_protocol::BuildPathsFailurePhase::as_str)
+                                .unwrap_or("none"),
+                            dependency_target,
+                            dependency_status =
+                                dependency_result.as_ref().map(|result| result.status),
+                            dependency_category = dependency_result
                                 .as_ref()
-                                .map(|result| String::from_utf8_lossy(&result.target).into_owned())
-                                .unwrap_or_else(|| "none".to_owned());
-                            tracing::error!(
-                                event = "gateway.stored_build.failed",
-                                phase = crate::build::stored_load_failure_phase(&error)
-                                    .map(crate::build::StoredLoadFailurePhase::as_str)
-                                    .unwrap_or("unknown"),
-                                dependency_phase =
-                                    crate::build::stored_load_dependency_phase(&error)
-                                        .map(nix_worker_protocol::BuildPathsFailurePhase::as_str)
-                                        .unwrap_or("none"),
-                                dependency_target,
-                                dependency_status =
-                                    dependency_result.as_ref().map(|result| result.status),
-                                dependency_category = dependency_result
-                                    .as_ref()
-                                    .map(|result| result.category)
-                                    .unwrap_or("none"),
-                                "stored build request loading failed"
-                            );
-                            return reject(
-                                &mut output,
-                                "invalid-build-paths-with-results",
-                                "invalid BuildPathsWithResults request",
-                            );
-                        }
-                    };
+                                .map(|result| result.category)
+                                .unwrap_or("none"),
+                            "stored build request loading failed"
+                        );
+                        return reject(
+                            &mut output,
+                            "invalid-build-paths-with-results",
+                            "invalid BuildPathsWithResults request",
+                        );
+                    }
+                };
                 for target in request.targets() {
                     let path = target.split(|byte| *byte == b'!').next().unwrap_or(target);
                     if let Some(outputs) = graph_realizations.get(path)
@@ -1997,11 +2022,20 @@ fn substitute_build_outputs(
 ) -> Option<crate::backend::BuildResult> {
     for (_, path) in expected_outputs {
         if let Err(error) = store.ensure_path(path) {
-            tracing::info!(
-                event = "worker.build_derivation.substitution_missed",
-                reason = execution_error_reason(&error),
-                "BuildDerivation output substitution did not complete"
-            );
+            if error.kind() == io::ErrorKind::NotFound {
+                tracing::trace!(
+                    event = "worker.build_derivation.substitution_missed",
+                    "BuildDerivation output is not available from substituters"
+                );
+            } else {
+                tracing::warn!(
+                    event = "worker.build_derivation.substitution_failed",
+                    error_kind = ?error.kind(),
+                    failure_phase = crate::store::export::dependency_realization_failure_phase(&error)
+                        .map(nix_worker_protocol::BuildPathsFailurePhase::as_str),
+                    "BuildDerivation output substitution failed; falling back to execution"
+                );
+            }
             return None;
         }
     }

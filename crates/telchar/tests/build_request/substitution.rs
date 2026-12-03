@@ -37,12 +37,19 @@ impl TemporaryRoots for Roots {
         Ok(())
     }
 }
-fn realize_each(mut realize: impl FnMut(&[u8]) -> io::Result<bool>) -> impl FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> {
-    move |paths| paths.iter().filter_map(|path| match realize(path) {
-        Ok(true) => Some(Ok(path.clone())),
-        Ok(false) => None,
-        Err(error) => Some(Err(error)),
-    }).collect()
+fn realize_each(
+    mut realize: impl FnMut(&[u8]) -> io::Result<bool>,
+) -> impl FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> {
+    move |paths| {
+        paths
+            .iter()
+            .filter_map(|path| match realize(path) {
+                Ok(true) => Some(Ok(path.clone())),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
 }
 
 fn output(index: usize) -> String {
@@ -341,17 +348,28 @@ fn wide_cold_graph_batches_selected_output_realization() {
             calls += 1;
             assert!(candidates.len() <= 1024);
             for candidate in candidates {
-                assert!(fetched.insert(candidate.clone()), "selected paths deduplicate");
+                assert!(
+                    fetched.insert(candidate.clone()),
+                    "selected paths deduplicate"
+                );
             }
             Ok(BTreeSet::new())
         },
     )
     .unwrap();
-    eprintln!("wide cold graph: nodes={} calls={calls} paths={} elapsed_ms={}", builds.len(), fetched.len(), started.elapsed().as_millis());
+    eprintln!(
+        "wide cold graph: nodes={} calls={calls} paths={} elapsed_ms={}",
+        builds.len(),
+        fetched.len(),
+        started.elapsed().as_millis()
+    );
     assert_eq!(builds.len(), 5_000);
     assert_eq!(realizations.len(), 5_000);
     assert_eq!(fetched.len(), 4_999);
-    assert!(calls <= 5, "wide selected frontier must use bounded native batches, got {calls} calls");
+    assert!(
+        calls <= 5,
+        "wide selected frontier must use bounded native batches, got {calls} calls"
+    );
 }
 
 #[test]
@@ -362,7 +380,9 @@ fn measures_wide_graph_realization_with_simulated_cache_latency() {
         let mut fixture = graph(5_000, false);
         if mostly_valid {
             for index in 1..4_951 {
-                fixture.0.insert(PathBuf::from(output(index)), regular_nar(b"present"));
+                fixture
+                    .0
+                    .insert(PathBuf::from(output(index)), regular_nar(b"present"));
             }
         }
         let mut calls = 0;
@@ -381,11 +401,126 @@ fn measures_wide_graph_realization_with_simulated_cache_latency() {
                 calls += 1;
                 paths += candidates.len();
                 let mutex = Mutex::new(());
-                let _wait = std::sync::Condvar::new().wait_timeout(mutex.lock().unwrap(), Duration::from_millis(1)).unwrap();
+                let _wait = std::sync::Condvar::new()
+                    .wait_timeout(mutex.lock().unwrap(), Duration::from_millis(1))
+                    .unwrap();
                 Ok(BTreeSet::new())
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(builds.len(), if mostly_valid { 50 } else { 5_000 });
-        eprintln!("simulated_cache_round_trip_ms=1 mostly_valid={mostly_valid} nodes=5000 calls={calls} selected_paths={paths} peak_concurrency=1 elapsed_ms={}", started.elapsed().as_millis());
+        eprintln!(
+            "simulated_cache_round_trip_ms=1 mostly_valid={mostly_valid} nodes=5000 calls={calls} selected_paths={paths} peak_concurrency=1 elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
     }
+}
+
+#[test]
+fn wide_cold_graph_uses_five_native_cache_connections() {
+    use nix_worker_protocol::{CLIENT_WORKER_MAGIC, SERVER_WORKER_MAGIC, STDERR_LAST};
+    use std::io::{Read, Write};
+    use telchar::store::substitution::{GatewayStoreSubstitution, StoreSubstitutionBackend};
+    fn integer(input: &mut impl Read) -> u64 {
+        let mut bytes = [0; 8];
+        input.read_exact(&mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    }
+    fn number(output: &mut impl Write, value: u64) {
+        output.write_all(&value.to_le_bytes()).unwrap();
+    }
+    fn string(output: &mut impl Write, bytes: &[u8]) {
+        number(output, bytes.len() as u64);
+        output.write_all(bytes).unwrap();
+        output
+            .write_all(&vec![0; (8 - bytes.len() % 8) % 8])
+            .unwrap();
+    }
+    fn paths(input: &mut impl Read) -> Vec<Vec<u8>> {
+        (0..integer(input))
+            .map(|_| {
+                let length = integer(input) as usize;
+                let mut bytes = vec![0; length];
+                input.read_exact(&mut bytes).unwrap();
+                input
+                    .read_exact(&mut vec![0; (8 - length % 8) % 8])
+                    .unwrap();
+                bytes
+            })
+            .collect()
+    }
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("cache.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut queried = BTreeSet::new();
+        let mut handshakes = 0;
+        while queried.len() < 4_999 {
+            let (mut stream, _) = listener.accept().unwrap();
+            handshakes += 1;
+            assert_eq!(integer(&mut stream), CLIENT_WORKER_MAGIC);
+            let version = integer(&mut stream);
+            number(&mut stream, SERVER_WORKER_MAGIC);
+            number(&mut stream, version);
+            stream.flush().unwrap();
+            assert_eq!(integer(&mut stream), 0);
+            number(&mut stream, 0);
+            stream.flush().unwrap();
+            assert_eq!(integer(&mut stream), 0);
+            assert_eq!(integer(&mut stream), 0);
+            string(&mut stream, b"2.34.8");
+            number(&mut stream, 1);
+            number(&mut stream, STDERR_LAST);
+            stream.flush().unwrap();
+            assert_eq!(integer(&mut stream), 40);
+            let batch = paths(&mut stream);
+            assert!((1..=1024).contains(&batch.len()));
+            assert!(batch.iter().all(|path| queried.insert(path.clone())));
+            number(&mut stream, STDERR_LAST);
+            number(&mut stream, 0);
+            number(&mut stream, 0);
+            number(&mut stream, batch.len() as u64);
+            for path in &batch {
+                string(&mut stream, path);
+            }
+            number(&mut stream, 0);
+            number(&mut stream, 0);
+            stream.flush().unwrap();
+            assert_eq!(integer(&mut stream), 31);
+            assert_eq!(paths(&mut stream), batch);
+            assert_eq!(integer(&mut stream), 0);
+            number(&mut stream, STDERR_LAST);
+            number(&mut stream, 0);
+            stream.flush().unwrap();
+        }
+        (handshakes, queried.len())
+    });
+    let endpoint =
+        telchar::store::GatewayStoreEndpoint::parse(&format!("unix://{}", socket.display()))
+            .unwrap();
+    let mut substitution = GatewayStoreSubstitution::new(endpoint);
+    let started = std::time::Instant::now();
+    let (builds, _, _) = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut graph(5_000, false),
+        &mut Roots::default(),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |paths| {
+            substitution.realize_outputs(paths).map(|result| {
+                assert!(result.failure.is_none());
+                result.valid
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(builds.len(), 5_000);
+    assert_eq!(server.join().unwrap(), (5, 4_999));
+    eprintln!(
+        "native wide cold graph: nodes=5000 handshakes=5 selected_paths=4999 peak_connections=1 elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
 }

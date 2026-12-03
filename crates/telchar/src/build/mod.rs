@@ -219,6 +219,8 @@ fn load_cached_derivation(
 pub type StoredRealizations =
     std::collections::BTreeMap<Vec<u8>, Vec<nix_worker_protocol::BuildOutput>>;
 
+type RealizeSelectedOutputs<'a> = dyn FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> + 'a;
+
 struct StoredBuilds<'a, B: ?Sized> {
     backend: &'a mut B,
     roots: &'a mut dyn crate::store::export::TemporaryRoots,
@@ -237,7 +239,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     builds: Vec<BuildRequest>,
     provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
     output_substitution: crate::service::config::OutputSubstitution,
-    realize_outputs: &'a mut dyn FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>>,
+    realize_outputs: &'a mut RealizeSelectedOutputs<'a>,
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
@@ -550,14 +552,21 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 std::str::from_utf8(path)
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
             );
-            let contents = self.derivations.get(input_path).ok_or_else(unsupported_request)?;
+            let contents = self
+                .derivations
+                .get(input_path)
+                .ok_or_else(unsupported_request)?;
             let input = derivation::parse(contents)?;
             for name in names {
-                let (_, output, _, _) = input.outputs.iter()
+                let (_, output, _, _) = input
+                    .outputs
+                    .iter()
                     .find(|(candidate, _, _, _)| candidate == name)
                     .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
-                if self.valid_outputs.contains(output) || self.pending_outputs.contains(output)
-                    || selected.contains_key(output) {
+                if self.valid_outputs.contains(output)
+                    || self.pending_outputs.contains(output)
+                    || selected.contains_key(output)
+                {
                     continue;
                 }
                 if (self.provisional_output)(output)? {
@@ -569,7 +578,9 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     self.pending_outputs.insert(output.clone());
                     continue;
                 }
-                let authority = producer.output_authorities().iter()
+                let authority = producer
+                    .output_authorities()
+                    .iter()
                     .find(|authority| authority.name() == name)
                     .ok_or_else(unsupported_request)?;
                 // Retain on the graph connection before the substitution connection can close.
@@ -581,18 +592,29 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         for batch in paths.chunks(1024) {
             let realized = (self.realize_outputs)(batch)?;
             if !realized.is_subset(&batch.iter().cloned().collect()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData,
-                    "substituted output set was not requested"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "substituted output set was not requested",
+                ));
             }
             // A substitution reply is not authority to prune. Check fresh registration,
             // provisional state, and the selected output's content address independently.
-            let valid = self.backend.query_valid_paths(&realized.iter().cloned().collect::<Vec<_>>())?;
+            let valid = self
+                .backend
+                .query_valid_paths(&realized.iter().cloned().collect::<Vec<_>>())?;
             for output in batch {
-                if realized.contains(output) && valid.contains(output)
-                    && !(self.provisional_output)(output)? {
+                if realized.contains(output)
+                    && valid.contains(output)
+                    && !(self.provisional_output)(output)?
+                {
                     crate::store::export::validate_store_output_content(
-                        std::path::Path::new(std::str::from_utf8(output).map_err(io::Error::other)?),
-                        selected.get(output).ok_or_else(unsupported_request)?.as_deref(),
+                        std::path::Path::new(
+                            std::str::from_utf8(output).map_err(io::Error::other)?,
+                        ),
+                        selected
+                            .get(output)
+                            .ok_or_else(unsupported_request)?
+                            .as_deref(),
                         self.backend,
                     )?;
                     self.valid_outputs.insert(output.clone());
@@ -853,7 +875,7 @@ impl BuildRequest {
         provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
         capture_originals: bool,
         output_substitution: crate::service::config::OutputSubstitution,
-        realize_outputs: &mut dyn FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>>,
+        realize_outputs: &mut RealizeSelectedOutputs<'_>,
     ) -> io::Result<(Vec<Self>, StoredRealizations, OriginalDerivations)> {
         let mut loader = StoredBuilds {
             backend,
