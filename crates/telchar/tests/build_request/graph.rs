@@ -5,8 +5,8 @@ use super::*;
 use telchar::store::export::{StoreExportBackend, StoreExportRequest, TemporaryRoots};
 use telchar::store::promotion::RegisteredPathInfo;
 
-struct Store(
-    BTreeMap<PathBuf, Vec<u8>>,
+pub(super) struct Store(
+    pub(super) BTreeMap<PathBuf, Vec<u8>>,
     usize,
     usize,
     usize,
@@ -84,11 +84,11 @@ impl TemporaryRoots for Roots {
     }
 }
 
-fn path(index: usize) -> String {
+pub(super) fn path(index: usize) -> String {
     format!("/nix/store/11111111111111111111111111111111-node-{index}.drv")
 }
 
-fn graph(count: usize, chain: bool) -> Store {
+pub(super) fn graph(count: usize, chain: bool) -> Store {
     let mut paths = BTreeMap::new();
     for index in 0..count {
         let inputs = if chain {

@@ -236,6 +236,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     completed: BTreeSet<Vec<u8>>,
     builds: Vec<BuildRequest>,
     provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    realize_output: &'a mut dyn FnMut(&BuildRequest, &[u8]) -> io::Result<bool>,
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
@@ -728,6 +729,7 @@ impl BuildRequest {
             checked_outputs: BTreeSet::new(),
             pruned: BTreeSet::new(),
             provisional_output: &mut |_| Ok(false),
+            realize_output: &mut |_, _| Ok(false),
         }
         .load(derivation_paths)
     }
@@ -762,6 +764,31 @@ impl BuildRequest {
         provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
         capture_originals: bool,
     ) -> io::Result<(Vec<Self>, StoredRealizations, OriginalDerivations)> {
+        Self::load_stored_builds_with_output_realization(
+            derivation_paths,
+            backend,
+            roots,
+            backends,
+            limits,
+            provisional_output,
+            capture_originals,
+            &mut |_, _| Ok(false),
+        )
+    }
+
+    /// Realizes selected dependency outputs before expanding their execution prerequisites.
+    /// A successful realization still requires fresh validity and content validation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_stored_builds_with_output_realization(
+        derivation_paths: &[std::path::PathBuf],
+        backend: &mut (impl crate::store::export::StoreExportBackend + ?Sized),
+        roots: &mut dyn crate::store::export::TemporaryRoots,
+        backends: &[BackendTarget],
+        limits: StoredBuildLimits,
+        provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+        capture_originals: bool,
+        realize_output: &mut dyn FnMut(&BuildRequest, &[u8]) -> io::Result<bool>,
+    ) -> io::Result<(Vec<Self>, StoredRealizations, OriginalDerivations)> {
         let mut loader = StoredBuilds {
             backend,
             roots,
@@ -779,6 +806,7 @@ impl BuildRequest {
             checked_outputs: BTreeSet::new(),
             pruned: BTreeSet::new(),
             provisional_output,
+            realize_output,
         };
         let builds = loader.load(derivation_paths)?;
         let mut realizations = std::collections::BTreeMap::new();

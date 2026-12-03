@@ -14,6 +14,8 @@ use telchar::build::BuildRequest;
 
 #[path = "build_request/graph.rs"]
 mod graph;
+#[path = "build_request/substitution.rs"]
+mod substitution;
 
 #[allow(dead_code)]
 #[path = "../../../tests/telemetry/collector.rs"]
