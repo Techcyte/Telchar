@@ -88,6 +88,58 @@ fn dependency_realization(
 }
 
 #[test]
+fn dependency_realization_is_rooted_before_gc_handoff() {
+    struct SharedRoots(Arc<Mutex<BTreeSet<Vec<u8>>>>);
+    impl TemporaryRoots for SharedRoots {
+        fn retain(&mut self, path: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().insert(path.to_vec());
+            Ok(())
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(graph(3, true)));
+    let retained = Arc::new(Mutex::new(BTreeSet::new()));
+    let mut rooted_at_realization = false;
+    let (builds, _, _) = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut SharedStore(shared.clone()),
+        &mut SharedRoots(retained.clone()),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |candidate| {
+            if candidate != output(1).as_bytes() {
+                return Ok(false);
+            }
+            let candidate_path = PathBuf::from(std::str::from_utf8(candidate).unwrap());
+            let mut store = shared.lock().unwrap();
+            store
+                .0
+                .insert(candidate_path.clone(), regular_nar(b"cached"));
+            // Model GC after the substitution connection closes, before validity checking.
+            rooted_at_realization = retained.lock().unwrap().contains(candidate);
+            if !rooted_at_realization {
+                store.0.remove(&candidate_path);
+            }
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert!(
+        rooted_at_realization,
+        "realization must inherit the graph's temporary root"
+    );
+    assert_eq!(
+        builds.len(),
+        1,
+        "GC handoff must not expand cached prerequisites"
+    );
+    assert!(shared.lock().unwrap().0.contains_key(Path::new(&output(1))));
+}
+
+#[test]
 fn substituted_dependency_prunes_build_only_ancestor() {
     let (builds, fetched, roots) =
         dependency_realization(OutputSubstitution::ForceOn, false, true, false);
@@ -138,7 +190,10 @@ fn missing_dependency_still_admits_build_only_ancestor() {
             .collect::<Vec<_>>(),
         vec![path(2).as_bytes(), path(1).as_bytes(), path(0).as_bytes()]
     );
-    assert!(!roots.0.contains(output(1).as_bytes()));
+    assert!(
+        roots.0.contains(output(1).as_bytes()),
+        "attempted fetch remains protected for the graph lifetime even on a miss"
+    );
 }
 
 #[test]

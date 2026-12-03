@@ -588,10 +588,15 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     &contents,
                     self.backends,
                 )?;
-                let realized = self.output_substitution.allows_fetch(&producer)?
-                    && (self.realize_output)(output)?;
+                let realized = if self.output_substitution.allows_fetch(&producer)? {
+                    // Protect the output across the substitution connection's GC handoff.
+                    self.roots.retain(output)?;
+                    (self.realize_output)(output)?
+                } else {
+                    false
+                };
                 // EnsurePath success alone is not authority to prune an execution branch.
-                // Recheck provisional state and registration before retaining and validating.
+                // Recheck provisional state and registration before validating.
                 if realized
                     && !(self.provisional_output)(output)?
                     && self
@@ -599,7 +604,6 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                         .query_valid_paths(std::slice::from_ref(output))?
                         .contains(output)
                 {
-                    self.roots.retain(output)?;
                     let authority = producer
                         .output_authorities()
                         .iter()
