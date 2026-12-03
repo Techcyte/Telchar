@@ -87,10 +87,11 @@ hook exhaustion does not turn a successful build into failure.
 
 ## Inspect admitted graph limits
 
-Default graph bounds: 4,096 distinct visited derivations, depth 128 and 64 MiB
-unique exported derivation text. This example keeps depth capped at 128; do not
-raise it for a larger graph. Product configuration permits higher depth with a
-startup warning, but recursive traversal can exhaust the daemon's stack.
+Default graph bounds: 50,000 distinct visited derivations, depth 256 and 512 MiB
+unique exported derivation text. Traversal and output hashing use explicit stacks.
+`stored_build_read_workers` bounds parallel gateway reads (default 8, range 1–64).
+Graph limits and reader count require daemon restart; size memory and store
+capacity for the admitted graph. Example-specific explicit limits still apply.
 
 Read structured INFO event `gateway.stored_graph.admitted`: `nodes` is distinct
 visited derivations, `depth` is peak active dependency depth, and

@@ -298,6 +298,48 @@ fn dependency_failures_follow_input_order_before_later_read_errors() {
 }
 
 #[test]
+fn selected_output_failure_precedes_later_byte_limit() {
+    for workers in [1, 8] {
+        let mut store = graph(3, false);
+        let output = "/nix/store/11111111111111111111111111111111-node-1";
+        let contents = format!(
+            "Derive([(\"other\",\"{output}\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"other\",\"{output}\")])"
+        );
+        store
+            .0
+            .insert(PathBuf::from(path(1)), regular_nar(contents.as_bytes()));
+        let root_bytes = telchar::store::nar::read_regular_nar(
+            store.0[&PathBuf::from(path(0))].as_slice(),
+            1048576,
+        )
+        .unwrap()
+        .len();
+        let limits = telchar::build::StoredBuildLimits::new(
+            50_000,
+            256,
+            (root_bytes + contents.len()) as u64,
+        )
+        .unwrap()
+        .with_read_workers(workers)
+        .unwrap();
+        let error = BuildRequest::load_stored_builds(
+            Path::new(&path(0)),
+            &mut store,
+            &mut Roots,
+            &backends("x86_64-linux", &[]),
+            limits,
+        )
+        .map(|builds| builds.len())
+        .expect_err("selected output rejected");
+        assert_eq!(
+            telchar::build::stored_load_failure_phase(&error),
+            Some(telchar::build::StoredLoadFailurePhase::SelectedOutput),
+            "workers={workers}"
+        );
+    }
+}
+
+#[test]
 fn shared_pending_output_is_checked_once_per_load() {
     let mut store = graph(3, false);
     let output = "/nix/store/11111111111111111111111111111111-node-1";
