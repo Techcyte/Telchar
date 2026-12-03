@@ -37,6 +37,14 @@ impl TemporaryRoots for Roots {
         Ok(())
     }
 }
+fn realize_each(mut realize: impl FnMut(&[u8]) -> io::Result<bool>) -> impl FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> {
+    move |paths| paths.iter().filter_map(|path| match realize(path) {
+        Ok(true) => Some(Ok(path.clone())),
+        Ok(false) => None,
+        Err(error) => Some(Err(error)),
+    }).collect()
+}
+
 fn output(index: usize) -> String {
     path(index).trim_end_matches(".drv").to_owned()
 }
@@ -70,7 +78,7 @@ fn dependency_realization(
         &mut |candidate| Ok(provisional && candidate == output(1).as_bytes()),
         false,
         policy,
-        &mut |candidate| {
+        &mut realize_each(|candidate| {
             fetched.push(candidate.to_vec());
             if hit && candidate == output(1).as_bytes() {
                 shared
@@ -82,7 +90,7 @@ fn dependency_realization(
             } else {
                 Ok(false)
             }
-        },
+        }),
     )
     .unwrap();
     assert_eq!(
@@ -115,7 +123,7 @@ fn dependency_realization_is_rooted_before_gc_handoff() {
         &mut |_| Ok(false),
         false,
         OutputSubstitution::ForceOn,
-        &mut |candidate| {
+        &mut realize_each(|candidate| {
             if candidate != output(1).as_bytes() {
                 return Ok(false);
             }
@@ -130,7 +138,7 @@ fn dependency_realization_is_rooted_before_gc_handoff() {
                 store.0.remove(&candidate_path);
             }
             Ok(true)
-        },
+        }),
     )
     .unwrap();
     assert!(
@@ -234,14 +242,14 @@ fn selected_output_realization_does_not_fetch_unselected_outputs() {
         &mut |_| Ok(false),
         false,
         OutputSubstitution::ForceOn,
-        &mut |candidate| {
+        &mut realize_each(|candidate| {
             fetched.push(candidate.to_vec());
             shared.lock().unwrap().0.insert(
                 PathBuf::from(std::str::from_utf8(candidate).unwrap()),
                 regular_nar(b"selected"),
             );
             Ok(true)
-        },
+        }),
     )
     .unwrap();
     assert_eq!(builds.len(), 1);
@@ -263,7 +271,7 @@ fn realization_requires_registration_and_nonprovisional_recheck() {
             &mut |candidate| Ok(became_provisional.get() && candidate == output(1).as_bytes()),
             false,
             OutputSubstitution::ForceOn,
-            &mut |candidate| {
+            &mut realize_each(|candidate| {
                 if candidate == output(1).as_bytes() && registered {
                     shared
                         .lock()
@@ -273,7 +281,7 @@ fn realization_requires_registration_and_nonprovisional_recheck() {
                     became_provisional.set(true);
                 }
                 Ok(true)
-            },
+            }),
         )
         .unwrap();
         assert_eq!(builds.len(), 3);
@@ -301,14 +309,14 @@ fn substituted_fixed_output_with_wrong_content_fails_closed() {
         &mut |_| Ok(false),
         false,
         OutputSubstitution::ForceOn,
-        &mut |_| {
+        &mut realize_each(|_| {
             shared
                 .lock()
                 .unwrap()
                 .0
                 .insert(PathBuf::from(&selected), regular_nar(b"wrong content"));
             Ok(true)
-        },
+        }),
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -329,10 +337,13 @@ fn wide_cold_graph_batches_selected_output_realization() {
         &mut |_| Ok(false),
         false,
         OutputSubstitution::ForceOn,
-        &mut |candidate| {
+        &mut |candidates| {
             calls += 1;
-            assert!(fetched.insert(candidate.to_vec()), "selected paths deduplicate");
-            Ok(false)
+            assert!(candidates.len() <= 1024);
+            for candidate in candidates {
+                assert!(fetched.insert(candidate.clone()), "selected paths deduplicate");
+            }
+            Ok(BTreeSet::new())
         },
     )
     .unwrap();
@@ -366,12 +377,12 @@ fn measures_wide_graph_realization_with_simulated_cache_latency() {
             &mut |_| Ok(false),
             false,
             OutputSubstitution::ForceOn,
-            &mut |_| {
+            &mut |candidates| {
                 calls += 1;
-                paths += 1;
+                paths += candidates.len();
                 let mutex = Mutex::new(());
                 let _wait = std::sync::Condvar::new().wait_timeout(mutex.lock().unwrap(), Duration::from_millis(1)).unwrap();
-                Ok(false)
+                Ok(BTreeSet::new())
             },
         ).unwrap();
         assert_eq!(builds.len(), if mostly_valid { 50 } else { 5_000 });

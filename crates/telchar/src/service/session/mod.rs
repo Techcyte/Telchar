@@ -539,22 +539,23 @@ fn run_worker_session(context: SessionContext<'_>) -> io::Result<()> {
                             },
                             retain_original_derivations,
                             output_substitution,
-                            &mut |path| {
+                            &mut |paths| {
                                 crate::service::activity::run("substitute-dependency", || {
                                     disk_reserve
                                         .admit_build(disk_probe, &store_directory)
                                         .map_err(|error| {
                                             io::Error::other(disk_reserve_error(error))
                                         })?;
-                                    match store_substitution.ensure_path(path) {
-                                        Ok(()) => Ok(true),
+                                    match store_substitution.realize_outputs(paths) {
+                                        Ok(realized) => Ok(realized),
                                         Err(error) => {
-                                            tracing::debug!(
-                                                event = "gateway.stored_graph.substitution_missed",
-                                                reason = execution_error_reason(&error),
-                                                "selected dependency output substitution missed"
+                                            tracing::warn!(
+                                                event = "gateway.stored_graph.substitution_failed",
+                                                error_kind = ?error.kind(),
+                                                paths = paths.len(),
+                                                "selected dependency output substitution batch failed; retaining execution branches"
                                             );
-                                            Ok(false)
+                                            Ok(Default::default())
                                         }
                                     }
                                 })

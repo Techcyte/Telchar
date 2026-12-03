@@ -237,7 +237,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     builds: Vec<BuildRequest>,
     provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
     output_substitution: crate::service::config::OutputSubstitution,
-    realize_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
+    realize_outputs: &'a mut dyn FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>>,
 }
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
@@ -531,6 +531,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 elapsed_us = querying.elapsed().as_micros() as u64
             );
         }
+        self.realize_frontier(inputs)?;
         tracing::debug!(
             event = "gateway.stored_graph.frontier_checked",
             dependencies = inputs.len(),
@@ -539,6 +540,67 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             pending = self.pending_outputs.len(),
             valid = self.valid_outputs.len()
         );
+        Ok(())
+    }
+
+    fn realize_frontier(&mut self, inputs: &StoredInputs) -> io::Result<()> {
+        let mut selected = std::collections::BTreeMap::new();
+        for (path, names) in inputs {
+            let input_path = std::path::Path::new(
+                std::str::from_utf8(path)
+                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
+            );
+            let contents = self.derivations.get(input_path).ok_or_else(unsupported_request)?;
+            let input = derivation::parse(contents)?;
+            for name in names {
+                let (_, output, _, _) = input.outputs.iter()
+                    .find(|(candidate, _, _, _)| candidate == name)
+                    .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
+                if self.valid_outputs.contains(output) || self.pending_outputs.contains(output)
+                    || selected.contains_key(output) {
+                    continue;
+                }
+                if (self.provisional_output)(output)? {
+                    self.pending_outputs.insert(output.clone());
+                    continue;
+                }
+                let producer = BuildRequest::from_stored_derivation(path, contents, self.backends)?;
+                if !self.output_substitution.allows_fetch(&producer)? {
+                    self.pending_outputs.insert(output.clone());
+                    continue;
+                }
+                let authority = producer.output_authorities().iter()
+                    .find(|authority| authority.name() == name)
+                    .ok_or_else(unsupported_request)?;
+                // Retain on the graph connection before the substitution connection can close.
+                self.roots.retain(output)?;
+                selected.insert(output.clone(), authority.expected_content_address());
+            }
+        }
+        let paths = selected.keys().cloned().collect::<Vec<_>>();
+        for batch in paths.chunks(1024) {
+            let realized = (self.realize_outputs)(batch)?;
+            if !realized.is_subset(&batch.iter().cloned().collect()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    "substituted output set was not requested"));
+            }
+            // A substitution reply is not authority to prune. Check fresh registration,
+            // provisional state, and the selected output's content address independently.
+            let valid = self.backend.query_valid_paths(&realized.iter().cloned().collect::<Vec<_>>())?;
+            for output in batch {
+                if realized.contains(output) && valid.contains(output)
+                    && !(self.provisional_output)(output)? {
+                    crate::store::export::validate_store_output_content(
+                        std::path::Path::new(std::str::from_utf8(output).map_err(io::Error::other)?),
+                        selected.get(output).ok_or_else(unsupported_request)?.as_deref(),
+                        self.backend,
+                    )?;
+                    self.valid_outputs.insert(output.clone());
+                } else {
+                    self.pending_outputs.insert(output.clone());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -583,44 +645,8 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 continue;
             }
             if !self.valid_outputs.contains(output) {
-                let producer = BuildRequest::from_stored_derivation(
-                    input_path.as_os_str().as_encoded_bytes(),
-                    &contents,
-                    self.backends,
-                )?;
-                let realized = if self.output_substitution.allows_fetch(&producer)? {
-                    // Protect the output across the substitution connection's GC handoff.
-                    self.roots.retain(output)?;
-                    (self.realize_output)(output)?
-                } else {
-                    false
-                };
-                // EnsurePath success alone is not authority to prune an execution branch.
-                // Recheck provisional state and registration before validating.
-                if realized
-                    && !(self.provisional_output)(output)?
-                    && self
-                        .backend
-                        .query_valid_paths(std::slice::from_ref(output))?
-                        .contains(output)
-                {
-                    let authority = producer
-                        .output_authorities()
-                        .iter()
-                        .find(|authority| authority.name() == name)
-                        .ok_or_else(unsupported_request)?;
-                    crate::store::export::validate_store_output_content(
-                        std::path::Path::new(
-                            std::str::from_utf8(output).map_err(io::Error::other)?,
-                        ),
-                        authority.expected_content_address().as_deref(),
-                        self.backend,
-                    )?;
-                    self.valid_outputs.insert(output.clone());
-                } else {
-                    self.pending_outputs.insert(output.clone());
-                    missing = true;
-                }
+                self.pending_outputs.insert(output.clone());
+                missing = true;
             }
         }
         self.dependency_decisions[usize::from(!missing)] += 1;
@@ -767,7 +793,7 @@ impl BuildRequest {
             pruned: BTreeSet::new(),
             provisional_output: &mut |_| Ok(false),
             output_substitution: crate::service::config::OutputSubstitution::ForceOff,
-            realize_output: &mut |_| Ok(false),
+            realize_outputs: &mut |_| Ok(BTreeSet::new()),
         }
         .load(derivation_paths)
     }
@@ -811,7 +837,7 @@ impl BuildRequest {
             provisional_output,
             capture_originals,
             crate::service::config::OutputSubstitution::ForceOff,
-            &mut |_| Ok(false),
+            &mut |_| Ok(BTreeSet::new()),
         )
     }
 
@@ -827,7 +853,7 @@ impl BuildRequest {
         provisional_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
         capture_originals: bool,
         output_substitution: crate::service::config::OutputSubstitution,
-        realize_output: &mut dyn FnMut(&[u8]) -> io::Result<bool>,
+        realize_outputs: &mut dyn FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>>,
     ) -> io::Result<(Vec<Self>, StoredRealizations, OriginalDerivations)> {
         let mut loader = StoredBuilds {
             backend,
@@ -847,7 +873,7 @@ impl BuildRequest {
             pruned: BTreeSet::new(),
             provisional_output,
             output_substitution,
-            realize_output,
+            realize_outputs,
         };
         let builds = loader.load(derivation_paths)?;
         let mut realizations = std::collections::BTreeMap::new();
