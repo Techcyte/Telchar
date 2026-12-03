@@ -123,6 +123,7 @@ struct ConfiguredBackendsInner {
     nomad_obligations:
         Arc<std::sync::Mutex<std::collections::BTreeMap<i64, crate::backend::BackendPermit>>>,
     nomad_cleanup_cursor: Arc<std::sync::Mutex<Option<i64>>>,
+    adopted_nomad_executions: Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
     producer_eligibility: Arc<RwLock<ProducerEligibility>>,
     permit_wait: std::time::Duration,
     gateway_store: Option<GatewayStoreEndpoint>,
@@ -353,6 +354,7 @@ impl ConfiguredBackends {
                     std::collections::BTreeMap::new(),
                 )),
                 nomad_cleanup_cursor: Arc::new(std::sync::Mutex::new(None)),
+                adopted_nomad_executions: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
 
                 permit_wait: config.backend_permit_wait(),
                 gateway_store,
@@ -410,6 +412,7 @@ impl ConfiguredBackends {
         inner.object_admission = current.inner.object_admission.clone();
         inner.nomad_obligations = Arc::clone(&current.inner.nomad_obligations);
         inner.nomad_cleanup_cursor = Arc::clone(&current.inner.nomad_cleanup_cursor);
+        inner.adopted_nomad_executions = Arc::clone(&current.inner.adopted_nomad_executions);
         inner.uncertain_nomad_permits = Arc::clone(&current.inner.uncertain_nomad_permits);
         Ok(replacement)
     }
@@ -533,6 +536,7 @@ impl ConfiguredBackends {
         &self,
         database: &crate::persistence::Database,
     ) -> io::Result<()> {
+        database.wait_for_ownership()?;
         let mut cursor = self
             .inner
             .nomad_cleanup_cursor
@@ -568,6 +572,52 @@ impl ConfiguredBackends {
             let attempt = crate::persistence::read_shared_build_attempt_by_id(database, attempt_id)
                 .map_err(|error| io::Error::other(error.to_string()))?
                 .ok_or_else(|| io::Error::other("obligated Nomad attempt is missing"))?;
+            let identity = (
+                attempt.derivation_path.clone(),
+                attempt.backend_name.clone(),
+                attempt.backend_execution_id.clone().ok_or_else(|| {
+                    io::Error::other("obligated Nomad execution identity is missing")
+                })?,
+            );
+            if self
+                .inner
+                .adopted_nomad_executions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&identity)
+            {
+                let build =
+                    crate::persistence::read_shared_build(database, &attempt.derivation_path)
+                        .map_err(io::Error::other)?;
+                let current = crate::persistence::read_shared_build_attempt(
+                    database,
+                    &attempt.derivation_path,
+                )
+                .map_err(io::Error::other)?;
+                // Retained capacity is also a liability for live adopted work, not
+                // a cancellation request. Only protect its exact current identity.
+                if current
+                    .as_ref()
+                    .is_some_and(|current| current.attempt_id == attempt_id)
+                    && build.as_ref().is_some_and(|build| {
+                        matches!(
+                            build.state,
+                            crate::persistence::SharedBuildState::Running
+                                | crate::persistence::SharedBuildState::Collecting
+                                | crate::persistence::SharedBuildState::Provisional
+                        ) && build.backend_name == attempt.backend_name
+                            && build.backend_kind == attempt.backend_kind
+                            && build.backend_execution_id == attempt.backend_execution_id
+                    })
+                {
+                    continue;
+                }
+                self.inner
+                    .adopted_nomad_executions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&identity);
+            }
             let backend = attempt.backend_name;
             let job = attempt
                 .backend_execution_id
@@ -578,6 +628,7 @@ impl ConfiguredBackends {
                 .iter()
                 .find(|config| config.target().name() == backend)
                 .ok_or_else(|| io::Error::other("obligated Nomad backend is not configured"))?;
+            database.wait_for_ownership()?;
             let cleanup = crate::nomad::backend::NomadClient::new(config.clone())?
                 .execution_cleanup_before(&job, deadline);
             let complete = match cleanup {
@@ -601,6 +652,11 @@ impl ConfiguredBackends {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&attempt_id);
+                self.inner
+                    .adopted_nomad_executions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&identity);
             }
         }
         Ok(())
@@ -745,7 +801,25 @@ impl crate::shared_build::recovery::RecoveryBackend for ConfiguredBackends {
             .backend_execution_id
             .as_deref()
             .ok_or_else(|| io::Error::other("Nomad execution identity is unavailable"))?;
-        match crate::nomad::backend::NomadClient::new(config.clone())?.status(execution_id)? {
+        let state =
+            crate::nomad::backend::NomadClient::new(config.clone())?.status(execution_id)?;
+        if matches!(
+            state,
+            crate::nomad::backend::NomadExecutionState::Pending
+                | crate::nomad::backend::NomadExecutionState::Placed
+                | crate::nomad::backend::NomadExecutionState::Succeeded
+        ) {
+            self.inner
+                .adopted_nomad_executions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((
+                    build.derivation_path.clone(),
+                    build.backend_name.clone(),
+                    execution_id.to_owned(),
+                ));
+        }
+        match state {
             crate::nomad::backend::NomadExecutionState::Pending
             | crate::nomad::backend::NomadExecutionState::Placed => {
                 Ok(crate::shared_build::recovery::AdoptedExecution::Monitoring)
