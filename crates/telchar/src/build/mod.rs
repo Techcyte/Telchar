@@ -20,6 +20,7 @@ pub struct StoredBuildLimits {
     maximum_nodes: usize,
     maximum_depth: usize,
     maximum_bytes: u64,
+    read_workers: usize,
 }
 
 impl StoredBuildLimits {
@@ -34,7 +35,23 @@ impl StoredBuildLimits {
             maximum_nodes,
             maximum_depth,
             maximum_bytes,
+            read_workers: 8,
         })
+    }
+
+    pub fn with_read_workers(mut self, read_workers: usize) -> io::Result<Self> {
+        if read_workers == 0 || read_workers > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stored graph read workers must be between 1 and 64",
+            ));
+        }
+        self.read_workers = read_workers;
+        Ok(self)
+    }
+
+    pub fn read_workers(self) -> usize {
+        self.read_workers
     }
 
     pub fn maximum_nodes(self) -> usize {
@@ -54,6 +71,7 @@ impl Default for StoredBuildLimits {
             maximum_nodes: 50_000,
             maximum_depth: 256,
             maximum_bytes: 512 * 1024 * 1024,
+            read_workers: 8,
         }
     }
 }
@@ -449,6 +467,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             self.backends,
             &mut self.remaining_bytes,
             &mut self.derivations,
+            self.limits.read_workers,
         )?;
         self.check_frontier(&inputs)?;
         Ok(Some((request, inputs, started)))
@@ -643,6 +662,7 @@ impl BuildRequest {
             backends,
             &mut (64 * 1024 * 1024),
             &mut Default::default(),
+            StoredBuildLimits::default().read_workers,
         )
         .map(|(request, _)| request)
     }
@@ -801,6 +821,7 @@ impl BuildRequest {
         backends: &[BackendTarget],
         remaining_bytes: &mut u64,
         derivations: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        read_workers: usize,
     ) -> io::Result<(Self, StoredInputs)> {
         let contents =
             load_cached_derivation(derivation_path, backend, remaining_bytes, derivations)
@@ -827,6 +848,41 @@ impl BuildRequest {
         request
             .input_sources
             .retain(|path| !input_derivations.contains(path.as_slice()));
+        let paths = stored
+            .input_derivations
+            .iter()
+            .map(|(path, _)| {
+                std::str::from_utf8(path)
+                    .map(std::path::PathBuf::from)
+                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut seen = BTreeSet::new();
+        let paths = paths
+            .into_iter()
+            .filter(|path| !derivations.contains_key(path) && seen.insert(path.clone()))
+            .collect::<Vec<_>>();
+        for batch in paths.chunks(read_workers) {
+            let started = std::time::Instant::now();
+            let results = backend.read_derivations(batch)?;
+            for (path, contents) in batch.iter().zip(results) {
+                let contents = contents
+                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyExport))?;
+                *remaining_bytes = remaining_bytes
+                    .checked_sub(contents.len() as u64)
+                    .ok_or_else(|| {
+                        stored_load_error(StoredLoadFailurePhase::DerivationByteLimit)
+                    })?;
+                derivations.insert(path.clone(), contents);
+            }
+            tracing::debug!(
+                event = "gateway.stored_graph.read_batch",
+                paths = batch.len(),
+                workers = read_workers,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                remaining_bytes = *remaining_bytes
+            );
+        }
         for (input_derivation, output_names) in &stored.input_derivations {
             let input_path = std::path::Path::new(
                 std::str::from_utf8(input_derivation)

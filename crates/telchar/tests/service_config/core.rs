@@ -53,6 +53,25 @@ fn stored_build_limits_are_validated_and_require_restart() {
         fs::write(&path, format!("route_trivial_local = false\n{field} = 0\n")).unwrap();
         assert!(load(&environment).is_err());
     }
+    assert_eq!(default.stored_build_limits().read_workers(), 8);
+    for workers in [1, 16, 64] {
+        fs::write(
+            &path,
+            format!("route_trivial_local = false\nstored_build_read_workers = {workers}\n"),
+        )
+        .unwrap();
+        let configured = load(&environment).unwrap();
+        assert_eq!(configured.stored_build_limits().read_workers(), workers);
+        assert!(default.validate_static_ssh_reload(&configured).is_err());
+    }
+    for workers in [0, 65] {
+        fs::write(
+            &path,
+            format!("route_trivial_local = false\nstored_build_read_workers = {workers}\n"),
+        )
+        .unwrap();
+        assert!(load(&environment).is_err());
+    }
     assert_eq!(default.stored_build_limits().maximum_depth(), 256);
     for depth in [129, 4096, 1_000_000] {
         fs::write(

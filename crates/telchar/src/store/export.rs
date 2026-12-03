@@ -97,6 +97,12 @@ pub trait StoreExportBackend: Send {
         ))
     }
     fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo>;
+    fn read_derivations(&mut self, paths: &[PathBuf]) -> io::Result<Vec<io::Result<Vec<u8>>>> {
+        Ok(paths
+            .iter()
+            .map(|path| load_stored_derivation(path, 16 * 1024 * 1024, self))
+            .collect())
+    }
     fn query_valid_paths(
         &mut self,
         paths: &[Vec<u8>],
@@ -177,6 +183,7 @@ pub fn backend_from_environment() -> io::Result<Box<dyn StoreExportBackend>> {
 pub struct GatewayStoreExportBackend {
     endpoint: GatewayStoreEndpoint,
     connection: Option<GatewayStoreConnection>,
+    readers: Vec<GatewayStoreExportBackend>,
 }
 
 impl GatewayStoreExportBackend {
@@ -184,6 +191,7 @@ impl GatewayStoreExportBackend {
         Self {
             endpoint,
             connection: None,
+            readers: Vec::new(),
         }
     }
 
@@ -210,6 +218,38 @@ impl GatewayStoreExportBackend {
 }
 
 impl StoreExportBackend for GatewayStoreExportBackend {
+    fn read_derivations(&mut self, paths: &[PathBuf]) -> io::Result<Vec<io::Result<Vec<u8>>>> {
+        while self.readers.len() < paths.len() {
+            self.readers.push(Self::new(self.endpoint.clone()));
+        }
+        let span = tracing::Span::current();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(paths.len());
+            for (path, backend) in paths.iter().zip(&mut self.readers) {
+                let span = span.clone();
+                handles.push(scope.spawn(move || {
+                    let _entered = span.enter();
+                    let started = std::time::Instant::now();
+                    let result = load_stored_derivation(path, 16 * 1024 * 1024, backend);
+                    tracing::debug!(
+                        event = "gateway.stored_graph.read_worker_completed",
+                        elapsed_us = started.elapsed().as_micros() as u64,
+                        success = result.is_ok()
+                    );
+                    result
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| io::Error::other("stored graph read worker panicked"))
+                })
+                .collect()
+        })
+    }
+
     fn query_valid_paths(
         &mut self,
         paths: &[Vec<u8>],

@@ -22,6 +22,7 @@ pub(super) struct RawServiceConfig {
     pub(super) maximum_stored_build_nodes: Option<usize>,
     pub(super) maximum_stored_build_depth: Option<usize>,
     pub(super) maximum_stored_build_bytes: Option<u64>,
+    pub(super) stored_build_read_workers: Option<usize>,
     pub(super) output_hook: Option<OutputHookSection>,
     pub(super) post_build_hook: Option<PostBuildHookSection>,
     pub(super) audit: Option<AuditSection>,

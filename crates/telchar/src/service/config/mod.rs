@@ -655,6 +655,10 @@ impl ServiceConfig {
                 .unwrap_or(defaults.maximum_depth()),
             raw.maximum_stored_build_bytes
                 .unwrap_or(defaults.maximum_bytes()),
+        )?
+        .with_read_workers(
+            raw.stored_build_read_workers
+                .unwrap_or(defaults.read_workers()),
         )?;
 
         let mut hook_delivery_policy = crate::service::hook_delivery::HookDeliveryPolicy::default();
