@@ -14,6 +14,12 @@ impl StoreExportBackend for SharedStore {
     fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo> {
         self.0.lock().unwrap().query_path_info(path)
     }
+    fn query_valid_paths(&mut self, paths: &[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> {
+        self.0.lock().unwrap().query_valid_paths(paths)
+    }
+    fn read_derivations(&mut self, paths: &[PathBuf]) -> io::Result<Vec<io::Result<Vec<u8>>>> {
+        self.0.lock().unwrap().read_derivations(paths)
+    }
     fn export_nar(
         &mut self,
         request: &StoreExportRequest,
@@ -306,4 +312,69 @@ fn substituted_fixed_output_with_wrong_content_fails_closed() {
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn wide_cold_graph_batches_selected_output_realization() {
+    let shared = Arc::new(Mutex::new(graph(5_000, false)));
+    let mut calls = 0;
+    let mut fetched = BTreeSet::new();
+    let started = std::time::Instant::now();
+    let (builds, realizations, _) = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut SharedStore(shared),
+        &mut Roots::default(),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |candidate| {
+            calls += 1;
+            assert!(fetched.insert(candidate.to_vec()), "selected paths deduplicate");
+            Ok(false)
+        },
+    )
+    .unwrap();
+    eprintln!("wide cold graph: nodes={} calls={calls} paths={} elapsed_ms={}", builds.len(), fetched.len(), started.elapsed().as_millis());
+    assert_eq!(builds.len(), 5_000);
+    assert_eq!(realizations.len(), 5_000);
+    assert_eq!(fetched.len(), 4_999);
+    assert!(calls <= 5, "wide selected frontier must use bounded native batches, got {calls} calls");
+}
+
+#[test]
+fn measures_wide_graph_realization_with_simulated_cache_latency() {
+    // The wait models a 1ms cache round trip, not Nix or production latency.
+    // Timing is diagnostic only; operation-count tests enforce the contract.
+    for mostly_valid in [false, true] {
+        let mut fixture = graph(5_000, false);
+        if mostly_valid {
+            for index in 1..4_951 {
+                fixture.0.insert(PathBuf::from(output(index)), regular_nar(b"present"));
+            }
+        }
+        let mut calls = 0;
+        let mut paths = 0;
+        let started = std::time::Instant::now();
+        let (builds, _, _) = BuildRequest::load_stored_builds_with_output_realization(
+            &[PathBuf::from(path(0))],
+            &mut fixture,
+            &mut Roots::default(),
+            &backends("x86_64-linux", &[]),
+            Default::default(),
+            &mut |_| Ok(false),
+            false,
+            OutputSubstitution::ForceOn,
+            &mut |_| {
+                calls += 1;
+                paths += 1;
+                let mutex = Mutex::new(());
+                let _wait = std::sync::Condvar::new().wait_timeout(mutex.lock().unwrap(), Duration::from_millis(1)).unwrap();
+                Ok(false)
+            },
+        ).unwrap();
+        assert_eq!(builds.len(), if mostly_valid { 50 } else { 5_000 });
+        eprintln!("simulated_cache_round_trip_ms=1 mostly_valid={mostly_valid} nodes=5000 calls={calls} selected_paths={paths} peak_concurrency=1 elapsed_ms={}", started.elapsed().as_millis());
+    }
 }
