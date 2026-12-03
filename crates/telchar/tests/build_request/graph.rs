@@ -5,7 +5,14 @@ use super::*;
 use telchar::store::export::{StoreExportBackend, StoreExportRequest, TemporaryRoots};
 use telchar::store::promotion::RegisteredPathInfo;
 
-struct Store(BTreeMap<PathBuf, Vec<u8>>, usize, usize, usize, Vec<usize>);
+struct Store(
+    BTreeMap<PathBuf, Vec<u8>>,
+    usize,
+    usize,
+    usize,
+    Vec<usize>,
+    bool,
+);
 
 impl StoreExportBackend for Store {
     fn store_uri(&self) -> &str {
@@ -48,6 +55,11 @@ impl StoreExportBackend for Store {
         self.4.push(paths.len());
         Ok(paths
             .iter()
+            .take(if self.5 {
+                paths.len().saturating_sub(1)
+            } else {
+                paths.len()
+            })
             .map(|path| {
                 telchar::store::export::load_stored_derivation(path, 16 * 1024 * 1024, self)
             })
@@ -101,7 +113,7 @@ fn graph(count: usize, chain: bool) -> Store {
         );
         paths.insert(PathBuf::from(path(index)), regular_nar(contents.as_bytes()));
     }
-    Store(paths, 0, 0, 0, Vec::new())
+    Store(paths, 0, 0, 0, Vec::new(), false)
 }
 
 fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
@@ -255,6 +267,19 @@ fn dependency_read_batches_obey_configured_worker_count() {
     .unwrap();
     assert_eq!(builds.len(), 20);
     assert_eq!(store.4, vec![3, 3, 3, 3, 3, 3, 1]);
+}
+
+#[test]
+fn rejects_incomplete_dependency_read_batch() {
+    let mut store = graph(4, false);
+    store.5 = true;
+    let error = load(&mut store)
+        .map(|builds| builds.len())
+        .expect_err("incomplete batch cannot admit graph");
+    assert_eq!(
+        telchar::build::stored_load_failure_phase(&error),
+        Some(telchar::build::StoredLoadFailurePhase::DependencyExport)
+    );
 }
 
 #[test]

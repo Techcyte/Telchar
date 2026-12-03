@@ -43,6 +43,94 @@ fn parallel_derivation_readers_reuse_and_discard_their_own_streams() {
 }
 
 #[test]
+fn derivation_readers_start_transport_requests_concurrently() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let daemon = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("readers.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint =
+        super::GatewayStoreEndpoint::parse(&format!("unix://{}", socket.display())).unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let mut releases = Vec::new();
+    let mut gates = Vec::new();
+    for _ in 0..3 {
+        let (tx, rx) = mpsc::channel();
+        releases.push(tx);
+        gates.push(rx);
+    }
+    let proxy = std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for gate in gates {
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("proxy accept: {error}"),
+                    }
+                };
+                let daemon = daemon.clone();
+                let started = started_tx.clone();
+                scope.spawn(move || {
+                    let mut client = stream;
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut first = [0];
+                    client.read_exact(&mut first).unwrap();
+                    started.send(()).unwrap();
+                    gate.recv().unwrap();
+                    let mut upstream = UnixStream::connect(daemon).unwrap();
+                    upstream.write_all(&first).unwrap();
+                    let mut client_read = client.try_clone().unwrap();
+                    let mut upstream_write = upstream.try_clone().unwrap();
+                    std::thread::scope(|scope| {
+                        scope.spawn(move || {
+                            let result = std::io::copy(&mut client_read, &mut upstream_write);
+                            upstream_write.shutdown(Shutdown::Write).unwrap();
+                            result.unwrap();
+                        });
+                        std::io::copy(&mut upstream, &mut client).unwrap();
+                    });
+                });
+            }
+        });
+    });
+    let paths =
+        vec![std::path::PathBuf::from("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-absent.drv"); 3];
+    let load = std::thread::spawn(move || {
+        let mut backend = super::GatewayStoreExportBackend::new(endpoint);
+        backend.read_derivations(&paths).unwrap()
+    });
+    let mut started = 0;
+    for _ in 0..3 {
+        if started_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            break;
+        }
+        started += 1;
+    }
+    for release in releases {
+        let _ = release.send(());
+    }
+    let results = load.join().unwrap();
+    proxy.join().unwrap();
+    assert_eq!(started, 3, "all requests start before any daemon response");
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(Result::is_err));
+}
+
+#[test]
 fn absent_path_preserves_consumed_daemon_connection() {
     let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").expect("isolated canonical daemon socket");
     let endpoint = super::GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();
