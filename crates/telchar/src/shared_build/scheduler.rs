@@ -373,13 +373,7 @@ impl SharedBuildScheduler {
             65_536,
         )
         .map_err(shared_build_error)?;
-        let paths = state
-            .registrations
-            .values()
-            .map(|node| node.derivation_path.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let (paths, _path_visits) = registration_paths(&state.registrations);
         let mut active = BTreeSet::new();
         let mut positions = BTreeMap::new();
         for batch in paths.chunks(256) {
@@ -685,6 +679,20 @@ impl SharedBuildScheduler {
     }
 }
 
+fn registration_paths(registrations: &BTreeMap<u64, RequestNode>) -> (Vec<&str>, usize) {
+    let mut visits = 0;
+    let paths = registrations
+        .values()
+        .map(|node| {
+            visits += 1;
+            node.derivation_path.as_str()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    (paths, visits)
+}
+
 fn debug_decisions(state: &mut SchedulerState, decisions: [usize; 4]) {
     if tracing::enabled!(tracing::Level::DEBUG) && state.reported_decisions != Some(decisions) {
         tracing::debug!(
@@ -953,5 +961,58 @@ mod locality_tests {
             choose_locality_node(&[(1, false), (8, true)], true, 3),
             (0, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn selection_path_preparation_visits_distinct_paths_not_duplicate_registrations() {
+        let mut registrations = BTreeMap::new();
+        for id in 0..2048 {
+            registrations.insert(id, RequestNode {
+                request_id: "request".into(),
+                derivation_path: format!("path-{}", id % 4),
+                priority: id as usize,
+            });
+        }
+        let (paths, visits) = registration_paths(&registrations);
+        assert_eq!(paths, ["path-0", "path-1", "path-2", "path-3"]);
+        assert!(visits > 0);
+        assert!(visits <= paths.len(), "path preparation visits={visits}");
+    }
+
+    #[test]
+    #[ignore = "manual registration selection-path preparation benchmark"]
+    fn registration_selection_scale() {
+        use std::hint::black_box;
+        for count in [4096, 8192, 16384] {
+            for distinct in [4, count] {
+                let started = Instant::now();
+                let mut registrations = BTreeMap::new();
+                for id in 0..count {
+                    registrations.insert(id as u64, RequestNode {
+                        request_id: format!("request-{}", id % 16),
+                        derivation_path: format!("/nix/store/{:032x}-input.drv", id % distinct),
+                        priority: id % 8,
+                    });
+                }
+                let register = started.elapsed();
+                let started = Instant::now();
+                for _ in 0..100 {
+                    black_box(registration_paths(black_box(&registrations)));
+                }
+                let selection = started.elapsed();
+                let started = Instant::now();
+                for id in 0..count as u64 {
+                    if let Some(node) = registrations.remove(&id) {
+                        black_box(registrations.values().any(|other| other.request_id == node.request_id));
+                    }
+                }
+                eprintln!("registration_scale count={count} distinct={distinct} iterations=100 register_us={} selection_paths_us={} teardown_us={}", register.as_micros(), selection.as_micros(), started.elapsed().as_micros());
+            }
+        }
     }
 }
