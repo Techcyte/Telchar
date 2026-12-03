@@ -60,6 +60,53 @@ fn real_query_trace_reports_daemon_phases_without_paths() {
 }
 
 #[test]
+#[ignore = "local daemon/PostgreSQL phase benchmark; requires disposable canonical store"]
+fn measures_graph_lookup_phases() {
+    use telchar::store::export::{GatewayStoreExportBackend, StoreExportBackend};
+    let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
+    let endpoint = GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();
+    let fixture = telchar_test_support::postgres::PostgresFixture::start();
+    telchar::persistence::migrate(fixture.url()).unwrap();
+    let database = telchar::persistence::Database::connect(fixture.url()).unwrap();
+    let count = 2_500;
+    for reconnect in [true, false] {
+        let mut backend = GatewayStoreExportBackend::new(endpoint.clone());
+        let started = std::time::Instant::now();
+        for index in 0..count {
+            if reconnect {
+                backend.discard_connection();
+            }
+            let path = format!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-phase-{index}");
+            let error = backend
+                .query_path_info(std::path::Path::new(&path))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+        eprintln!(
+            "phase=absent-output count={count} reconnect={reconnect} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+    let started = std::time::Instant::now();
+    for index in 0..count {
+        let path = format!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-phase-{index}");
+        assert!(!telchar::persistence::provisional_output(&database, path.as_bytes()).unwrap());
+    }
+    eprintln!(
+        "phase=provisional-output count={count} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    let started = std::time::Instant::now();
+    for _ in 0..count {
+        let _connection = database.connection().unwrap();
+    }
+    eprintln!(
+        "phase=pool-checkout-validation count={count} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
+#[test]
 fn repeated_absent_outputs_are_queried_as_a_set() {
     let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
     let endpoint = GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();

@@ -92,8 +92,7 @@ fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
 #[test]
 #[ignore = "local graph-loading benchmark; run explicitly with --ignored --nocapture"]
 fn measures_shared_graph_loading() {
-    let count = 2_500;
-    for valid_percent in [0, 90] {
+    for (count, valid_percent) in [(2_500, 0), (2_500, 90), (25_000, 0), (25_000, 90)] {
         let mut store = graph(count, false);
         let shared = format!("(\"{}\",[\"out\"])", path(count - 1));
         for index in 1..count - 1 {
@@ -115,7 +114,7 @@ fn measures_shared_graph_loading() {
             &mut store,
             &mut Roots,
             &backends("x86_64-linux", &[]),
-            Default::default(),
+            telchar::build::StoredBuildLimits::new(50_000, 10_000, 512 * 1024 * 1024).unwrap(),
             &mut |_| {
                 provisional_queries += 1;
                 Ok(false)
