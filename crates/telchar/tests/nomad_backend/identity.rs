@@ -15,6 +15,65 @@ fn cleanup_requires_stopped_job_and_every_allocation_terminal() {
 }
 
 #[test]
+fn stopped_job_is_failed_even_after_its_version_advances_past_allocations() {
+    for allocations in [
+        r#"[]"#,
+        r#"[{"ID":"allocation-1","JobVersion":0,"ClientStatus":"complete","DesiredStatus":"stop","TaskStates":{"build":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":137}]}}}]"#,
+        r#"[{"ID":"allocation-1","JobVersion":1,"ClientStatus":"complete"}]"#,
+        r#"[{"ID":"allocation-1","JobVersion":0,"ClientStatus":"running"}]"#,
+    ] {
+        monitor_execution_state(true, allocations, NomadExecutionState::Failed);
+    }
+}
+
+#[test]
+fn live_job_without_current_allocations_stays_pending() {
+    monitor_execution_state(false, "[]", NomadExecutionState::Pending);
+    monitor_execution_state(
+        false,
+        r#"[{"ID":"allocation-1","JobVersion":0,"ClientStatus":"complete"}]"#,
+        NomadExecutionState::Pending,
+    );
+    monitor_execution_state(
+        false,
+        r#"[{"ID":"allocation-1","JobVersion":1,"ClientStatus":"complete"}]"#,
+        NomadExecutionState::Succeeded,
+    );
+}
+
+fn monitor_execution_state(stopped: bool, allocations: &str, expected: NomadExecutionState) {
+    let root = fixture_root();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = load_nomad_config(
+        &root,
+        &format!("http://{}", listener.local_addr().unwrap()),
+        None,
+    );
+    let allocations = allocations.to_owned();
+    let server = thread::spawn(move || {
+        let (mut request, _) = listener.accept().unwrap();
+        assert!(read_http_request(&mut request).starts_with("GET /v1/job/job-state?"));
+        write_json_response(
+            &mut request,
+            200,
+            &format!(
+                r#"{{"ID":"job-state","Namespace":"telchar","Type":"batch","Stop":{stopped},"Status":"dead","Version":1,"Meta":{{"telchar_backend":"nomad-test","telchar_system":"x86_64-linux"}}}}"#
+            ),
+        );
+        let (mut request, _) = listener.accept().unwrap();
+        assert!(read_http_request(&mut request).starts_with("GET /v1/job/job-state/allocations?"));
+        write_json_response(&mut request, 200, &allocations);
+    });
+    let state = NomadClient::new(config)
+        .unwrap()
+        .status("job-state")
+        .unwrap();
+    server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(state, expected);
+}
+
+#[test]
 fn cleanup_requests_share_one_deadline() {
     let root = fixture_root();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

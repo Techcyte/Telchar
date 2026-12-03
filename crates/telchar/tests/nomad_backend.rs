@@ -38,6 +38,8 @@ mod client;
 mod execution;
 #[path = "nomad_backend/identity.rs"]
 mod identity;
+#[path = "nomad_backend/recovery.rs"]
+mod recovery;
 #[path = "nomad_backend/rendering.rs"]
 mod rendering;
 #[path = "nomad_backend/sidecars.rs"]
