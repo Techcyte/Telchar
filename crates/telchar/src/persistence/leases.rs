@@ -699,23 +699,7 @@ pub(crate) struct AbandonedRequestLeaseBatch {
     pub progressed_requests: usize,
 }
 
-pub(crate) fn release_abandoned_request_leases_batch(
-    database: &(impl DatabaseSource + ?Sized),
-    maximum_leases: usize,
-) -> Result<AbandonedRequestLeaseBatch, StoreLeaseError> {
-    let _database_operation =
-        telemetry::DatabaseOperation::start(stringify!(release_abandoned_request_leases));
-    if !database.is_configured() || maximum_leases == 0 {
-        return Err(StoreLeaseError(StoreLeaseFailure::Configuration));
-    }
-    let mut client =
-        connect(database).map_err(|_| StoreLeaseError(StoreLeaseFailure::Connection))?;
-    let mut transaction = client
-        .transaction()
-        .map_err(|_| StoreLeaseError(StoreLeaseFailure::Connection))?;
-    let abandoned = transaction
-        .query(
-            "SELECT ra.session_id, ra.request_id, ra.state
+const ABANDONED_REQUEST_LEASE_CANDIDATES_SQL: &str = "SELECT ra.session_id, ra.request_id, ra.state
              FROM request_attachments ra
              JOIN protocol_sessions ps USING (session_id)
              WHERE ps.state = 'closed'
@@ -733,7 +717,25 @@ pub(crate) fn release_abandoned_request_leases_batch(
                  WHERE request.request_id = ra.request_id AND obligation.resolved_at IS NULL
              )
              ORDER BY ra.request_id
-             LIMIT $1 FOR UPDATE OF ra SKIP LOCKED",
+             LIMIT $1 FOR UPDATE OF ra SKIP LOCKED";
+
+pub(crate) fn release_abandoned_request_leases_batch(
+    database: &(impl DatabaseSource + ?Sized),
+    maximum_leases: usize,
+) -> Result<AbandonedRequestLeaseBatch, StoreLeaseError> {
+    let _database_operation =
+        telemetry::DatabaseOperation::start(stringify!(release_abandoned_request_leases));
+    if !database.is_configured() || maximum_leases == 0 {
+        return Err(StoreLeaseError(StoreLeaseFailure::Configuration));
+    }
+    let mut client =
+        connect(database).map_err(|_| StoreLeaseError(StoreLeaseFailure::Connection))?;
+    let mut transaction = client
+        .transaction()
+        .map_err(|_| StoreLeaseError(StoreLeaseFailure::Connection))?;
+    let abandoned = transaction
+        .query(
+            ABANDONED_REQUEST_LEASE_CANDIDATES_SQL,
             &[&(maximum_leases.min(256) as i64)],
         )
         .map_err(|_| StoreLeaseError(StoreLeaseFailure::Query))?;
@@ -1531,3 +1533,7 @@ fn decode_store_lease(row: &Row) -> Result<StoreLeaseRecord, StoreLeaseFailure> 
         nar_size,
     })
 }
+
+#[cfg(test)]
+#[path = "leases/tests.rs"]
+mod tests;
