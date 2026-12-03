@@ -1098,23 +1098,47 @@ fn validate_output_authority(
     Ok(())
 }
 
-fn summarize_requested_inputs(
-    manifest_paths: &[PathManifestEntry],
+#[derive(Debug)]
+struct RequestedInputs<'a> {
+    entries: Vec<&'a PathManifestEntry>,
+    summary: InputTransferSummary,
+    manifest_visits: usize,
+}
+
+fn select_requested_inputs<'a>(
+    manifest_paths: &'a [PathManifestEntry],
     requested: &PathSet,
-) -> io::Result<InputTransferSummary> {
+) -> io::Result<RequestedInputs<'a>> {
+    let span = tracing::debug_span!(
+        "nomad.gateway.select_inputs",
+        manifest_path_count = manifest_paths.len(),
+        requested_path_count = requested.paths.len()
+    );
+    let _entered = span.enter();
+    let mut by_path = std::collections::BTreeMap::new();
+    let mut manifest_visits = 0;
+    for entry in manifest_paths {
+        manifest_visits += 1;
+        by_path.entry(entry.path.as_str()).or_insert(entry);
+    }
     let mut nar_bytes = 0_u64;
+    let mut entries = Vec::with_capacity(requested.paths.len());
     for requested_path in &requested.paths {
-        let entry = manifest_paths
-            .iter()
-            .find(|entry| &entry.path == requested_path)
+        let entry = *by_path
+            .get(requested_path.as_str())
             .ok_or_else(|| io::Error::other("Nomad input request is not admitted"))?;
         nar_bytes = nar_bytes
             .checked_add(entry.nar_size)
             .ok_or_else(|| io::Error::other("Nomad input transfer size overflows"))?;
+        entries.push(entry);
     }
-    Ok(InputTransferSummary {
-        path_count: requested.paths.len(),
-        nar_bytes,
+    Ok(RequestedInputs {
+        entries,
+        summary: InputTransferSummary {
+            path_count: requested.paths.len(),
+            nar_bytes,
+        },
+        manifest_visits,
     })
 }
 
@@ -1133,7 +1157,13 @@ fn stream_requested_inputs<S: io::Read + io::Write>(
     let (connection_deadline, object_admission) = admission;
     let span = tracing::info_span!("nomad.gateway.export_inputs");
     let _entered = span.enter();
-    let summary = summarize_requested_inputs(&manifest.paths, requested)?;
+    let selected = select_requested_inputs(&manifest.paths, requested)?;
+    let summary = &selected.summary;
+    tracing::debug!(
+        event = "nomad.callback.input_selection.completed",
+        manifest_visits = selected.manifest_visits,
+        requested_path_count = summary.path_count
+    );
     let started = Instant::now();
     tracing::info!(
         event = "nomad.callback.input_transfer.started",
@@ -1143,14 +1173,9 @@ fn stream_requested_inputs<S: io::Read + io::Write>(
         "Nomad callback input transfer started"
     );
     let mut store = GatewayStoreConnection::connect(gateway_store)?;
-    for requested_path in &requested.paths {
+    for entry in selected.entries {
         let _permit = object_admission.admit_outbound()?;
         ensure_before(connection_deadline, "Nomad transfer setup timed out")?;
-        let entry = manifest
-            .paths
-            .iter()
-            .find(|entry| &entry.path == requested_path)
-            .ok_or_else(|| io::Error::other("Nomad input request is not admitted"))?;
         let started = Instant::now();
         crate::service::metrics::transfer_started("outbound", "build_input", "nomad_callback");
         let result = (|| {
@@ -1596,7 +1621,7 @@ impl Drop for ConnectionPermit {
 mod tests {
     use super::{
         InputTransferSummary, OutputCollectionDeadline, ensure_before, phase_deadline,
-        publish_live_log, summarize_requested_inputs, take_chunk,
+        publish_live_log, select_requested_inputs, take_chunk,
     };
     use crate::nomad::protocol::{PathManifestEntry, PathSet};
     use std::fmt;
@@ -2490,6 +2515,98 @@ maximum_diagnostic_bytes = 1024
         assert_eq!(error.to_string(), "Nomad output collection timed out");
     }
 
+    fn input_entries(count: usize) -> Vec<PathManifestEntry> {
+        (0..count)
+            .map(|index| PathManifestEntry {
+                signatures: Vec::new(),
+                path: format!("/nix/store/{index:032x}-input"),
+                nar_hash: "sha256:00".to_owned(),
+                nar_size: index as u64 + 1,
+                references: Vec::new(),
+                deriver: None,
+                content_address: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn input_selection_preserves_request_order_and_rejects_unadmitted_paths() {
+        let manifest = input_entries(8);
+        let mut requested = PathSet {
+            paths: [7, 0, 3].map(|index| manifest[index].path.clone()).to_vec(),
+        };
+        let selected = select_requested_inputs(&manifest, &requested).unwrap();
+        assert_eq!(
+            selected
+                .entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<Vec<_>>(),
+            requested.paths.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            selected.summary,
+            InputTransferSummary {
+                path_count: 3,
+                nar_bytes: 13
+            }
+        );
+        requested
+            .paths
+            .push("/nix/store/99999999999999999999999999999999-unadmitted".to_owned());
+        assert_eq!(
+            select_requested_inputs(&manifest, &requested)
+                .unwrap_err()
+                .to_string(),
+            "Nomad input request is not admitted"
+        );
+    }
+
+    #[test]
+    fn input_selection_work_is_bounded() {
+        let manifest = input_entries(256);
+        let requested = PathSet {
+            paths: manifest
+                .iter()
+                .rev()
+                .map(|entry| entry.path.clone())
+                .collect(),
+        };
+        let selected = select_requested_inputs(&manifest, &requested).unwrap();
+        assert_eq!(selected.summary.path_count, manifest.len());
+        assert!(
+            selected.manifest_visits <= 3 * manifest.len(),
+            "manifest_visits={}",
+            selected.manifest_visits
+        );
+    }
+
+    #[test]
+    #[ignore = "manual input manifest selection benchmark"]
+    fn input_selection_scale() {
+        for count in [4_096, 8_192, 16_384] {
+            let manifest = input_entries(count);
+            let requested = PathSet {
+                paths: manifest
+                    .iter()
+                    .rev()
+                    .map(|entry| entry.path.clone())
+                    .collect(),
+            };
+            let started = Instant::now();
+            let selected =
+                select_requested_inputs(std::hint::black_box(&manifest), &requested).unwrap();
+            eprintln!(
+                "input_selection entries={count} elapsed_us={} manifest_visits={}",
+                started.elapsed().as_micros(),
+                selected.manifest_visits
+            );
+            assert_eq!(selected.summary.path_count, count);
+            assert_eq!(selected.summary.nar_bytes, (count * (count + 1) / 2) as u64);
+            std::hint::black_box(selected);
+        }
+    }
+
     #[test]
     fn input_transfer_summary_counts_only_requested_paths() {
         let manifest_paths = vec![
@@ -2517,7 +2634,9 @@ maximum_diagnostic_bytes = 1024
         };
 
         assert_eq!(
-            summarize_requested_inputs(&manifest_paths, &requested).expect("summary computes"),
+            select_requested_inputs(&manifest_paths, &requested)
+                .expect("summary computes")
+                .summary,
             InputTransferSummary {
                 path_count: 1,
                 nar_bytes: 250,
@@ -2554,7 +2673,7 @@ maximum_diagnostic_bytes = 1024
                 .collect(),
         };
 
-        let error = summarize_requested_inputs(&manifest_paths, &requested)
+        let error = select_requested_inputs(&manifest_paths, &requested)
             .expect_err("overflow must fail closed");
 
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
