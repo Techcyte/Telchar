@@ -27,8 +27,7 @@ struct SchedulerState {
     last_examined_subject: Option<String>,
     next_examination: Instant,
     next_registration: u64,
-    registrations: BTreeMap<u64, RequestNode>,
-    request_fifo: BTreeMap<String, i64>,
+    registrations: RequestNodeRegistry,
     next_preparation: u64,
     preparing: BTreeMap<u64, ReadyCohort>,
     reported_decisions: Option<[usize; 4]>,
@@ -79,6 +78,95 @@ struct RequestNode {
     priority: usize,
 }
 
+/// Registration-only indexes. Durable states and queue positions must be refreshed
+/// for every selection, including paths owned by other quota subjects.
+#[derive(Default)]
+struct RequestNodeRegistry {
+    nodes: BTreeMap<u64, RequestNode>,
+    paths: BTreeMap<String, RegisteredPath>,
+    requests: BTreeMap<String, RegisteredRequest>,
+}
+
+#[derive(Default)]
+struct RegisteredPath {
+    priorities: BTreeMap<usize, usize>,
+    requests: BTreeMap<String, usize>,
+}
+
+#[derive(Default)]
+struct RegisteredRequest {
+    ids: BTreeSet<u64>,
+    fifo: Option<i64>,
+}
+
+impl RequestNodeRegistry {
+    fn insert(&mut self, id: u64, node: RequestNode) {
+        let path = self.paths.entry(node.derivation_path.clone()).or_default();
+        *path.priorities.entry(node.priority).or_default() += 1;
+        *path.requests.entry(node.request_id.clone()).or_default() += 1;
+        self.requests
+            .entry(node.request_id.clone())
+            .or_default()
+            .ids
+            .insert(id);
+        self.nodes.insert(id, node);
+    }
+
+    /// Return the request only when its final registration disappears.
+    fn remove(&mut self, id: u64) -> Option<String> {
+        let node = self.nodes.remove(&id)?;
+        let path = self.paths.get_mut(&node.derivation_path).unwrap();
+        let count = path.priorities.get_mut(&node.priority).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            path.priorities.remove(&node.priority);
+        }
+        let count = path.requests.get_mut(&node.request_id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            path.requests.remove(&node.request_id);
+        }
+        if path.requests.is_empty() {
+            self.paths.remove(&node.derivation_path);
+        }
+        let request = self.requests.get_mut(&node.request_id).unwrap();
+        request.ids.remove(&id);
+        if request.ids.is_empty() {
+            self.requests.remove(&node.request_id);
+            Some(node.request_id)
+        } else {
+            None
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    fn refresh(
+        &mut self,
+        active: &BTreeSet<String>,
+        positions: &BTreeMap<String, i64>,
+    ) -> (BTreeMap<String, usize>, usize) {
+        let mut running = BTreeMap::new();
+        let mut request_path_visits = 0;
+        for (path, registration) in &self.paths {
+            for request_id in registration.requests.keys() {
+                request_path_visits += 1;
+                let request = self.requests.get_mut(request_id).unwrap();
+                if let Some(position) = positions.get(path) {
+                    request.fifo =
+                        Some(request.fifo.map_or(*position, |first| first.min(*position)));
+                }
+                if active.contains(path) {
+                    *running.entry(request_id.clone()).or_default() += 1;
+                }
+            }
+        }
+        (running, request_path_visits)
+    }
+}
+
 /// Keeps a graph request's need for a node visible until that request ends.
 /// Register every needed node before starting workers, including coalesced followers.
 /// Registration does not make a node ready: only durable queued nodes may start.
@@ -95,16 +183,10 @@ impl Drop for RequestNodeRegistration<'_> {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(node) = state.registrations.remove(&self.id)
-            && !state
-                .registrations
-                .values()
-                .any(|other| other.request_id == node.request_id)
-        {
-            state.request_fifo.remove(&node.request_id);
+        if let Some(request_id) = state.registrations.remove(self.id) {
             state
                 .locality_bypasses
-                .retain(|(_, requests), _| requests.as_deref() != Some(node.request_id.as_str()));
+                .retain(|(_, requests), _| requests.as_deref() != Some(request_id.as_str()));
         }
         state.next_examination = Instant::now();
         self.scheduler.changed.notify_all();
@@ -151,8 +233,7 @@ impl SharedBuildScheduler {
                 last_admitted_subject,
                 next_examination: Instant::now(),
                 next_registration: 0,
-                registrations: BTreeMap::new(),
-                request_fifo: BTreeMap::new(),
+                registrations: RequestNodeRegistry::default(),
                 next_preparation: 0,
                 preparing: BTreeMap::new(),
                 reported_decisions: None,
@@ -373,7 +454,15 @@ impl SharedBuildScheduler {
             65_536,
         )
         .map_err(shared_build_error)?;
-        let (paths, _path_visits) = registration_paths(&state.registrations);
+        let span = tracing::debug_span!(
+            "shared_build.scheduler.registration_selection",
+            registration_count = state.registrations.nodes.len(),
+            distinct_path_count = state.registrations.paths.len(),
+            request_count = state.registrations.requests.len()
+        );
+        let _entered = span.enter();
+        let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+        let (paths, path_visits) = registration_paths(&state.registrations);
         let mut active = BTreeSet::new();
         let mut positions = BTreeMap::new();
         for batch in paths.chunks(256) {
@@ -390,33 +479,15 @@ impl SharedBuildScheduler {
                 positions.insert(path, position);
             }
         }
-        let mut running: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut priorities: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut requests_by_path: BTreeMap<&str, Vec<(&str, u64)>> = BTreeMap::new();
-        let mut request_order: BTreeMap<&str, u64> = BTreeMap::new();
-        for (id, node) in &state.registrations {
-            request_order.entry(&node.request_id).or_insert(*id);
-            if let Some(position) = positions.get(&node.derivation_path) {
-                state
-                    .request_fifo
-                    .entry(node.request_id.clone())
-                    .and_modify(|first| *first = (*first).min(*position))
-                    .or_insert(*position);
-            }
-            if active.contains(&node.derivation_path) {
-                running
-                    .entry(&node.request_id)
-                    .or_default()
-                    .insert(&node.derivation_path);
-            }
-            priorities
-                .entry(&node.derivation_path)
-                .and_modify(|priority| *priority = (*priority).max(node.priority))
-                .or_insert(node.priority);
-            requests_by_path
-                .entry(&node.derivation_path)
-                .or_default()
-                .push((&node.request_id, *id));
+        let (running, request_path_visits) = state.registrations.refresh(&active, &positions);
+        if let Some(started) = started {
+            tracing::debug!(
+                event = "shared_build.scheduler.registration_selection.refreshed",
+                path_visits,
+                request_path_visits,
+                refreshed_path_count = positions.len(),
+                duration_us = started.elapsed().as_micros() as u64
+            );
         }
         let blocked = state
             .preparing
@@ -432,24 +503,20 @@ impl SharedBuildScheduler {
                     && !excluded.contains(&entry.derivation_path)
             })
             .map(|entry| {
-                let priority = priorities
-                    .get(entry.derivation_path.as_str())
-                    .copied()
-                    .unwrap_or(0);
-                let request_rank = requests_by_path
-                    .get(entry.derivation_path.as_str())
-                    .and_then(|requests| {
-                        requests
-                            .iter()
-                            .map(|(request, id)| {
+                let registration = state.registrations.paths.get(&entry.derivation_path);
+                let priority = registration
+                    .and_then(|path| path.priorities.last_key_value())
+                    .map_or(0, |(priority, _)| *priority);
+                let request_rank = registration
+                    .and_then(|path| {
+                        path.requests
+                            .keys()
+                            .map(|request_id| {
+                                let request = &state.registrations.requests[request_id];
                                 (
-                                    running.get(request).map_or(0, BTreeSet::len),
-                                    state
-                                        .request_fifo
-                                        .get(*request)
-                                        .copied()
-                                        .unwrap_or(entry.queue_position),
-                                    request_order.get(request).copied().unwrap_or(*id),
+                                    running.get(request_id).copied().unwrap_or(0),
+                                    request.fifo.unwrap_or(entry.queue_position),
+                                    *request.ids.first().unwrap(),
                                 )
                             })
                             .min()
@@ -479,10 +546,11 @@ impl SharedBuildScheduler {
             ranked.retain(|(_, rank, _)| *rank == tier_rank);
             ranked.sort_by(|a, b| a.0.derivation_path.cmp(&b.0.derivation_path));
         }
-        let request = request_order
-            .iter()
-            .find(|(_, id)| **id == tier_rank.2)
-            .map(|(request, _)| (*request).to_owned());
+        let request = state
+            .registrations
+            .nodes
+            .get(&tier_rank.2)
+            .map(|node| node.request_id.clone());
         let tier = (first.quota_subject.clone(), request);
         let bypasses = state
             .locality_bypasses
@@ -679,16 +747,15 @@ impl SharedBuildScheduler {
     }
 }
 
-fn registration_paths(registrations: &BTreeMap<u64, RequestNode>) -> (Vec<&str>, usize) {
+fn registration_paths(registrations: &RequestNodeRegistry) -> (Vec<&str>, usize) {
     let mut visits = 0;
     let paths = registrations
-        .values()
-        .map(|node| {
+        .paths
+        .keys()
+        .map(|path| {
             visits += 1;
-            node.derivation_path.as_str()
+            path.as_str()
         })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
     (paths, visits)
 }
@@ -970,18 +1037,261 @@ mod registration_tests {
 
     #[test]
     fn selection_path_preparation_visits_distinct_paths_not_duplicate_registrations() {
-        let mut registrations = BTreeMap::new();
+        let mut registrations = RequestNodeRegistry::default();
         for id in 0..2048 {
-            registrations.insert(id, RequestNode {
-                request_id: "request".into(),
-                derivation_path: format!("path-{}", id % 4),
-                priority: id as usize,
-            });
+            registrations.insert(
+                id,
+                RequestNode {
+                    request_id: "request".into(),
+                    derivation_path: format!("path-{}", id % 4),
+                    priority: id as usize,
+                },
+            );
         }
         let (paths, visits) = registration_paths(&registrations);
         assert_eq!(paths, ["path-0", "path-1", "path-2", "path-3"]);
         assert!(visits > 0);
         assert!(visits <= paths.len(), "path preparation visits={visits}");
+        let (running, visits) = registrations.refresh(
+            &BTreeSet::from(["path-0".into()]),
+            &BTreeMap::from([("path-0".into(), 1)]),
+        );
+        assert_eq!(running, BTreeMap::from([("request".into(), 1)]));
+        assert_eq!(visits, 4);
+    }
+
+    #[test]
+    fn registration_indexes_match_live_nodes_through_interleaved_removals() {
+        let mut registry = RequestNodeRegistry::default();
+        let check = |registry: &RequestNodeRegistry| {
+            type PathCounts<'a> = (BTreeMap<usize, usize>, BTreeMap<&'a str, usize>);
+            let mut paths: BTreeMap<&str, PathCounts<'_>> = BTreeMap::new();
+            let mut requests: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+            for (id, node) in &registry.nodes {
+                let (priorities, needing) = paths.entry(&node.derivation_path).or_default();
+                *priorities.entry(node.priority).or_default() += 1;
+                *needing.entry(&node.request_id).or_default() += 1;
+                requests.entry(&node.request_id).or_default().insert(*id);
+            }
+            assert_eq!(registry.paths.len(), paths.len());
+            assert_eq!(registry.requests.len(), requests.len());
+            for (path, (priorities, needing)) in paths {
+                assert_eq!(registry.paths[path].priorities, priorities);
+                assert_eq!(
+                    registry.paths[path]
+                        .requests
+                        .iter()
+                        .map(|(r, c)| (r.as_str(), *c))
+                        .collect::<BTreeMap<_, _>>(),
+                    needing
+                );
+            }
+            for (request, ids) in requests {
+                assert_eq!(registry.requests[request].ids, ids);
+            }
+        };
+        for id in 0..128 {
+            registry.insert(
+                id,
+                RequestNode {
+                    request_id: format!("request-{}", id % 7),
+                    derivation_path: format!("path-{}", id % 11),
+                    priority: id as usize % 5,
+                },
+            );
+            check(&registry);
+        }
+        // A permutation drops early IDs, later IDs and duplicate maxima first.
+        for step in 0..128 {
+            registry.remove((step * 37) % 128);
+            check(&registry);
+        }
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn refresh_counts_distinct_live_paths_and_retains_fifo_until_last_registration() {
+        let mut registry = RequestNodeRegistry::default();
+        for (id, request, path, priority) in [
+            (0, "older", "shared", 9),
+            (1, "newer", "shared", 3),
+            (2, "older", "shared", 9),
+            (3, "older", "next", 1),
+        ] {
+            registry.insert(
+                id,
+                RequestNode {
+                    request_id: request.into(),
+                    derivation_path: path.into(),
+                    priority,
+                },
+            );
+        }
+        let active = BTreeSet::from(["shared".into()]);
+        let positions = BTreeMap::from([("shared".into(), 1), ("next".into(), 5)]);
+        assert_eq!(
+            registry.refresh(&active, &positions).0,
+            BTreeMap::from([("older".into(), 1), ("newer".into(), 1)])
+        );
+        assert_eq!(registry.requests["older"].fifo, Some(1));
+        assert_eq!(registry.remove(0), None);
+        assert_eq!(registry.requests["older"].ids.first(), Some(&2));
+        assert_eq!(
+            registry.paths["shared"].priorities.last_key_value(),
+            Some((&9, &1))
+        );
+        assert_eq!(registry.remove(2), None);
+        assert_eq!(
+            registry.paths["shared"].priorities.last_key_value(),
+            Some((&3, &1))
+        );
+        assert_eq!(registry.requests["older"].ids.first(), Some(&3));
+        // Fresh states replace running counts, but an observed FIFO survives
+        // removal/completion of the request's formerly oldest path.
+        assert!(
+            registry
+                .refresh(&BTreeSet::new(), &BTreeMap::from([("next".into(), 8)]))
+                .0
+                .is_empty()
+        );
+        assert_eq!(registry.requests["older"].fifo, Some(1));
+        assert_eq!(registry.remove(3).as_deref(), Some("older"));
+        registry.insert(
+            4,
+            RequestNode {
+                request_id: "older".into(),
+                derivation_path: "next".into(),
+                priority: 0,
+            },
+        );
+        assert_eq!(registry.requests["older"].fifo, None);
+        registry.refresh(&BTreeSet::new(), &BTreeMap::from([("next".into(), 10)]));
+        assert_eq!(registry.requests["older"].fifo, Some(10));
+    }
+
+    #[test]
+    fn selection_refreshes_cross_subject_running_and_collecting_states_every_time() {
+        let fixture = telchar_test_support::postgres::PostgresFixture::start();
+        persistence::migrate(fixture.url()).unwrap();
+        let scheduler =
+            SharedBuildScheduler::new(Database::connect(fixture.url()).unwrap(), |_| {
+                SchedulingLimits::new(16, 1).unwrap()
+            })
+            .unwrap();
+        let shared = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-shared.drv";
+        let older = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-older.drv";
+        let newer = "/nix/store/cccccccccccccccccccccccccccccccc-newer.drv";
+        let _shared = scheduler.register_request_node("older", shared, 1).unwrap();
+        let _duplicate = scheduler.register_request_node("older", shared, 9).unwrap();
+        let _older = scheduler.register_request_node("older", older, 99).unwrap();
+        let _newer = scheduler.register_request_node("newer", newer, 1).unwrap();
+        for (index, path) in [shared, older, newer].iter().enumerate() {
+            persistence::claim_shared_build(
+                fixture.url(),
+                path,
+                &[index as u8; 32],
+                "local",
+                crate::backend::BackendKind::Local,
+                crate::backend::BackendKind::Local.capabilities(),
+                None,
+                &["/nix/store/dddddddddddddddddddddddddddddddd-output"],
+            )
+            .unwrap();
+            persistence::enqueue_shared_build(
+                fixture.url(),
+                path,
+                if *path == shared { "producer" } else { "alice" },
+                16,
+            )
+            .unwrap();
+        }
+        let mut state = scheduler.state.lock().unwrap();
+        let first =
+            persistence::read_subject_queued_shared_builds(&scheduler.database, "alice", 16)
+                .unwrap()
+                .remove(0);
+        let select = |state: &mut SchedulerState| {
+            scheduler
+                .select_subject_node(state, first.clone(), &BTreeSet::new())
+                .unwrap()
+                .unwrap()
+                .entry
+                .derivation_path
+        };
+        assert_eq!(select(&mut state), older);
+        persistence::start_queued_shared_build(fixture.url(), shared, 1).unwrap();
+        assert_eq!(select(&mut state), newer);
+        persistence::collect_shared_build(fixture.url(), shared).unwrap();
+        assert_eq!(select(&mut state), newer);
+        persistence::complete_shared_build_failure(
+            fixture.url(),
+            shared,
+            "fixture",
+            &serde_json::json!({}),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(select(&mut state), older);
+    }
+
+    #[test]
+    fn dropping_last_registration_cleans_only_its_request_locality_tiers() {
+        let fixture = telchar_test_support::postgres::PostgresFixture::start();
+        persistence::migrate(fixture.url()).unwrap();
+        let scheduler =
+            SharedBuildScheduler::new(Database::connect(fixture.url()).unwrap(), |_| {
+                SchedulingLimits::new(16, 1).unwrap()
+            })
+            .unwrap();
+        let first = scheduler
+            .register_request_node("request", "path", 9)
+            .unwrap();
+        let duplicate = scheduler
+            .register_request_node("request", "path", 9)
+            .unwrap();
+        {
+            let mut state = scheduler.state.lock().unwrap();
+            for tier in [
+                ("a", Some("request")),
+                ("b", Some("request")),
+                ("a", Some("other")),
+                ("a", None),
+            ] {
+                state.locality_bypasses.insert(
+                    (tier.0.into(), tier.1.map(str::to_owned)),
+                    LocalityBypasses {
+                        count: 2,
+                        oldest_path: "path".into(),
+                    },
+                );
+            }
+            state
+                .registrations
+                .requests
+                .get_mut("request")
+                .unwrap()
+                .fifo = Some(7);
+        }
+        drop(first);
+        {
+            let state = scheduler.state.lock().unwrap();
+            assert_eq!(state.locality_bypasses.len(), 4);
+            assert_eq!(state.registrations.requests["request"].fifo, Some(7));
+            assert_eq!(
+                state.registrations.requests["request"].ids.first(),
+                Some(&duplicate.id)
+            );
+        }
+        drop(duplicate);
+        let state = scheduler.state.lock().unwrap();
+        assert_eq!(state.locality_bypasses.len(), 2);
+        assert!(
+            state
+                .locality_bypasses
+                .contains_key(&("a".into(), Some("other".into())))
+        );
+        assert!(state.locality_bypasses.contains_key(&("a".into(), None)));
+        assert!(state.registrations.requests.is_empty());
     }
 
     #[test]
@@ -991,13 +1301,16 @@ mod registration_tests {
         for count in [4096, 8192, 16384] {
             for distinct in [4, count] {
                 let started = Instant::now();
-                let mut registrations = BTreeMap::new();
+                let mut registrations = RequestNodeRegistry::default();
                 for id in 0..count {
-                    registrations.insert(id as u64, RequestNode {
-                        request_id: format!("request-{}", id % 16),
-                        derivation_path: format!("/nix/store/{:032x}-input.drv", id % distinct),
-                        priority: id % 8,
-                    });
+                    registrations.insert(
+                        id as u64,
+                        RequestNode {
+                            request_id: format!("request-{}", id % 16),
+                            derivation_path: format!("/nix/store/{:032x}-input.drv", id % distinct),
+                            priority: id % 8,
+                        },
+                    );
                 }
                 let register = started.elapsed();
                 let started = Instant::now();
@@ -1007,11 +1320,14 @@ mod registration_tests {
                 let selection = started.elapsed();
                 let started = Instant::now();
                 for id in 0..count as u64 {
-                    if let Some(node) = registrations.remove(&id) {
-                        black_box(registrations.values().any(|other| other.request_id == node.request_id));
-                    }
+                    black_box(registrations.remove(id));
                 }
-                eprintln!("registration_scale count={count} distinct={distinct} iterations=100 register_us={} selection_paths_us={} teardown_us={}", register.as_micros(), selection.as_micros(), started.elapsed().as_micros());
+                eprintln!(
+                    "registration_scale count={count} distinct={distinct} iterations=100 register_us={} selection_paths_us={} teardown_us={}",
+                    register.as_micros(),
+                    selection.as_micros(),
+                    started.elapsed().as_micros()
+                );
             }
         }
     }
