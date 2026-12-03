@@ -5,7 +5,7 @@ use super::*;
 use telchar::store::export::{StoreExportBackend, StoreExportRequest, TemporaryRoots};
 use telchar::store::promotion::RegisteredPathInfo;
 
-struct Store(BTreeMap<PathBuf, Vec<u8>>);
+struct Store(BTreeMap<PathBuf, Vec<u8>>, usize, usize);
 
 impl StoreExportBackend for Store {
     fn store_uri(&self) -> &str {
@@ -13,6 +13,7 @@ impl StoreExportBackend for Store {
     }
 
     fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo> {
+        self.1 += 1;
         let nar = self
             .0
             .get(path)
@@ -34,6 +35,7 @@ impl StoreExportBackend for Store {
         _: u64,
         sink: &mut dyn io::Write,
     ) -> io::Result<()> {
+        self.2 += 1;
         sink.write_all(self.0.get(&request.path).unwrap())
     }
 }
@@ -74,7 +76,7 @@ fn graph(count: usize, chain: bool) -> Store {
         );
         paths.insert(PathBuf::from(path(index)), regular_nar(contents.as_bytes()));
     }
-    Store(paths)
+    Store(paths, 0, 0)
 }
 
 fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
@@ -85,6 +87,104 @@ fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
         &backends("x86_64-linux", &[]),
         Default::default(),
     )
+}
+
+#[test]
+#[ignore = "local graph-loading benchmark; run explicitly with --ignored --nocapture"]
+fn measures_shared_graph_loading() {
+    let count = 2_500;
+    for valid_percent in [0, 90] {
+        let mut store = graph(count, false);
+        let shared = format!("(\"{}\",[\"out\"])", path(count - 1));
+        for index in 1..count - 1 {
+            let output = format!("/nix/store/11111111111111111111111111111111-node-{index}");
+            let contents = format!(
+                "Derive([(\"out\",\"{output}\",\"\",\"\")],[{shared}],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])"
+            );
+            store
+                .0
+                .insert(PathBuf::from(path(index)), regular_nar(contents.as_bytes()));
+            if index <= (count - 1) * valid_percent / 100 {
+                store.0.insert(PathBuf::from(output), regular_nar(b"valid"));
+            }
+        }
+        let mut provisional_queries = 0;
+        let started = std::time::Instant::now();
+        let (builds, _) = BuildRequest::load_stored_builds_with_realizations(
+            &[PathBuf::from(path(0))],
+            &mut store,
+            &mut Roots,
+            &backends("x86_64-linux", &[]),
+            Default::default(),
+            &mut |_| {
+                provisional_queries += 1;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        eprintln!(
+            "graph nodes={count} edges={} valid_percent={valid_percent} builds={} elapsed_ms={} metadata_queries={} derivation_exports={} provisional_queries={provisional_queries}",
+            2 * count - 3,
+            builds.len(),
+            started.elapsed().as_millis(),
+            store.1,
+            store.2,
+        );
+    }
+}
+
+#[test]
+fn admits_large_shared_graph_with_default_limits() {
+    let count = 25_000;
+    let mut store = graph(count, false);
+    let shared = format!("(\"{}\",[\"out\"])", path(count - 1));
+    for index in 1..count - 1 {
+        let output = format!("/nix/store/11111111111111111111111111111111-node-{index}");
+        let contents = format!(
+            "Derive([(\"out\",\"{output}\",\"\",\"\")],[{shared}],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])"
+        );
+        store
+            .0
+            .insert(PathBuf::from(path(index)), regular_nar(contents.as_bytes()));
+    }
+    let started = std::time::Instant::now();
+    let builds = load(&mut store).unwrap();
+    eprintln!(
+        "large shared graph: nodes={count} elapsed={:?}",
+        started.elapsed()
+    );
+    let expected = std::iter::once(count - 1)
+        .chain(1..count - 1)
+        .chain(std::iter::once(0))
+        .map(path)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|path| path.as_bytes())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn admits_deep_graph_with_default_limits() {
+    let count = 5_000;
+    let builds = load(&mut graph(count, true)).unwrap();
+    let expected = (0..count).rev().map(path).collect::<Vec<_>>();
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|path| path.as_bytes())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

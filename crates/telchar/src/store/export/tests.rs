@@ -6,6 +6,44 @@ use std::net::Shutdown;
 use std::path::Path;
 
 #[test]
+fn absent_path_preserves_consumed_daemon_connection() {
+    let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").expect("isolated canonical daemon socket");
+    let endpoint = super::GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();
+    let mut backend = super::GatewayStoreExportBackend::new(endpoint);
+    backend
+        .with_connection(|connection| connection.query_missing(&[]))
+        .unwrap();
+    let handle = backend
+        .connection
+        .as_ref()
+        .unwrap()
+        .shutdown_handle()
+        .unwrap();
+    let error = backend
+        .query_path_info(Path::new(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-absent",
+        ))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        backend.connection.is_some(),
+        "consumed absent response retains stream"
+    );
+    handle.shutdown(Shutdown::Both).unwrap();
+    backend
+        .with_connection(|connection| connection.query_missing(&[]))
+        .expect_err("next operation uses the retained socket rather than reconnecting");
+    assert!(
+        backend.connection.is_none(),
+        "broken transport discards stream"
+    );
+    backend
+        .with_connection(|connection| connection.query_missing(&[]))
+        .expect("operation after transport failure reconnects");
+    drop(backend);
+}
+
+#[test]
 fn failed_export_operation_discards_stream_without_replay() {
     for _ in 0..20 {
         let fixture = NixFixture::create().expect("fixture creates");
@@ -44,11 +82,11 @@ fn failed_export_operation_discards_stream_without_replay() {
             .expect_err("unregistered path fails metadata query");
         assert!(
             backend.connection.is_none(),
-            "metadata failure discards stream"
+            "rejected noncanonical store path discards stream"
         );
         backend
             .with_connection(|connection| connection.query_missing(&[]))
-            .expect("query after metadata failure reconnects");
+            .expect("query after rejected store path reconnects");
         drop(handle);
         drop(backend);
         daemon.stop().expect("daemon stops");

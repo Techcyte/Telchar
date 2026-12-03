@@ -211,30 +211,34 @@ impl StoreExportBackend for GatewayStoreExportBackend {
 
     fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo> {
         let started = std::time::Instant::now();
-        let result = self.with_connection(|connection| {
-            let info = connection
-                .query_path_info(path.as_os_str().as_encoded_bytes())?
-                .ok_or_else(|| {
+        let result = self
+            .with_connection(|connection| {
+                connection.query_path_info(path.as_os_str().as_encoded_bytes())
+            })
+            .and_then(|info| {
+                let info = info.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "registered path omitted")
                 })?;
-            Ok(RegisteredPathInfo {
-                signatures: info.signatures().to_vec(),
-                path: path.to_path_buf(),
-                nar_hash: parse_sha256_hex(info.nar_hash_hex())?,
-                nar_size: info.nar_size(),
-                references: info
-                    .references()
-                    .iter()
-                    .map(|reference| PathBuf::from(String::from_utf8_lossy(reference).into_owned()))
-                    .collect(),
-                deriver: info
-                    .deriver()
-                    .map(|deriver| PathBuf::from(String::from_utf8_lossy(deriver).into_owned())),
-                content_address: info
-                    .content_address()
-                    .map(|address| String::from_utf8_lossy(address).into_owned()),
-            })
-        });
+                Ok(RegisteredPathInfo {
+                    signatures: info.signatures().to_vec(),
+                    path: path.to_path_buf(),
+                    nar_hash: parse_sha256_hex(info.nar_hash_hex())?,
+                    nar_size: info.nar_size(),
+                    references: info
+                        .references()
+                        .iter()
+                        .map(|reference| {
+                            PathBuf::from(String::from_utf8_lossy(reference).into_owned())
+                        })
+                        .collect(),
+                    deriver: info.deriver().map(|deriver| {
+                        PathBuf::from(String::from_utf8_lossy(deriver).into_owned())
+                    }),
+                    content_address: info
+                        .content_address()
+                        .map(|address| String::from_utf8_lossy(address).into_owned()),
+                })
+            });
         tracing::debug!(
             event = "store.export.query_path_info.completed",
             elapsed_us = started.elapsed().as_micros() as u64,
