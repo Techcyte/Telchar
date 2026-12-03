@@ -61,15 +61,33 @@ fn hook_delivery_preparation_failure_terminalizes_collecting_build() {
 
 #[test]
 fn failed_hook_delivery_resumes_after_daemon_is_killed() {
-    hook_delivery_after_restart(false);
+    hook_delivery_after_restart(false, false);
 }
 
 #[test]
 fn disabling_hook_on_restart_releases_pending_hook_delivery() {
-    hook_delivery_after_restart(true);
+    hook_delivery_after_restart(true, false);
 }
 
-fn hook_delivery_after_restart(disable_hook: bool) {
+#[test]
+fn disabled_hook_restart_waits_for_durable_root_cleanup() {
+    hook_delivery_after_restart(true, true);
+}
+
+fn restart_cleanup_pending(
+    database: &telchar::persistence::Database,
+    disable_hook: bool,
+    hook_root_paths: &[PathBuf],
+) -> bool {
+    telchar::persistence::post_build_hooks_backlog(database).unwrap().0 != 0
+        || (disable_hook && hook_root_paths.iter().any(|path| match fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("cannot inspect hook root {path:?}: {error}"),
+        }))
+}
+
+fn hook_delivery_after_restart(disable_hook: bool, gate_release: bool) {
     use telchar::{backend::BackendKind, persistence as db};
     let directory = tempfile::tempdir().unwrap();
     let attempted = directory.path().join("attempted");
@@ -162,6 +180,12 @@ fn hook_delivery_after_restart(disable_hook: bool) {
             .tempfile_in(fixture.root.join("gc-roots"))
             .unwrap()
     });
+    let mut gate_client = fixture.database.connect();
+    let mut release_gate = gate_release.then(|| gate_client.transaction().unwrap());
+    let gate_pid: i32 = if let Some(transaction) = release_gate.as_mut() {
+        transaction.query("SELECT * FROM post_build_hook_roots FOR UPDATE", &[]).unwrap();
+        transaction.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0)
+    } else { 0 };
     fixture.daemon = Command::new(env!("CARGO_BIN_EXE_telchar"))
         .args([
             "daemon",
@@ -184,16 +208,30 @@ fn hook_delivery_after_restart(disable_hook: bool) {
         .stderr(fs::File::create(fixture.root.join("daemon.stderr")).unwrap())
         .spawn()
         .unwrap();
+    let pending_during_release = release_gate.take().map(|transaction| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut observer = fixture.database.connect();
+        loop {
+            let blocked: bool = observer.query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                &[&gate_pid],
+            ).unwrap().get(0);
+            if blocked { break; }
+            assert!(Instant::now() < deadline, "daemon did not reach gated root release");
+            thread::yield_now();
+        }
+        let snapshot: String = observer.query_one(
+            "SELECT json_build_object('roots', (SELECT json_agg(row_to_json(r)) FROM post_build_hook_roots r),
+              'outbox', (SELECT json_agg(row_to_json(o)) FROM post_build_hooks_outbox o))::text", &[],
+        ).unwrap().get(0);
+        let pending = restart_cleanup_pending(&database, disable_hook, &hook_root_paths);
+        eprintln!("gated_cleanup pending={pending} owned_symlinks_present={} snapshot={snapshot}",
+            hook_root_paths.iter().any(|path| fs::symlink_metadata(path).is_ok()));
+        transaction.rollback().unwrap();
+        pending
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while db::post_build_hooks_backlog(&database).unwrap().0 != 0
-        || (disable_hook
-            && hook_root_paths
-                .iter()
-                .any(|path| match fs::symlink_metadata(path) {
-                    Ok(_) => true,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(error) => panic!("cannot inspect hook root {path:?}: {error}"),
-                }))
+    while restart_cleanup_pending(&database, disable_hook, &hook_root_paths)
     {
         assert!(
             fixture.daemon.try_wait().unwrap().is_none(),
@@ -259,4 +297,7 @@ fn hook_delivery_after_restart(disable_hook: bool) {
     );
     let stderr = fixture.finish();
     assert!(!stderr.contains("ERROR"), "{stderr}");
+    if let Some(pending) = pending_during_release {
+        assert!(pending, "restart completion must include durable root cleanup, not only unlink");
+    }
 }
