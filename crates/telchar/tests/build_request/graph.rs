@@ -5,7 +5,7 @@ use super::*;
 use telchar::store::export::{StoreExportBackend, StoreExportRequest, TemporaryRoots};
 use telchar::store::promotion::RegisteredPathInfo;
 
-struct Store(BTreeMap<PathBuf, Vec<u8>>, usize, usize);
+struct Store(BTreeMap<PathBuf, Vec<u8>>, usize, usize, usize);
 
 impl StoreExportBackend for Store {
     fn store_uri(&self) -> &str {
@@ -27,6 +27,21 @@ impl StoreExportBackend for Store {
             deriver: None,
             content_address: None,
         })
+    }
+
+    fn query_valid_paths(
+        &mut self,
+        paths: &[Vec<u8>],
+    ) -> io::Result<std::collections::BTreeSet<Vec<u8>>> {
+        self.3 += 1;
+        Ok(paths
+            .iter()
+            .filter(|path| {
+                self.0
+                    .contains_key(Path::new(std::str::from_utf8(path).unwrap()))
+            })
+            .cloned()
+            .collect())
     }
 
     fn export_nar(
@@ -76,7 +91,7 @@ fn graph(count: usize, chain: bool) -> Store {
         );
         paths.insert(PathBuf::from(path(index)), regular_nar(contents.as_bytes()));
     }
-    Store(paths, 0, 0)
+    Store(paths, 0, 0, 0)
 }
 
 fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
@@ -213,6 +228,19 @@ fn rejects_dependency_cycle_before_returning_graph() {
         telchar::build::stored_load_failure_phase(&error),
         Some(telchar::build::StoredLoadFailurePhase::DependencyCycle)
     );
+}
+
+#[test]
+fn wide_valid_frontier_is_batched_without_loading_descendants() {
+    let mut store = graph(2_500, false);
+    for index in 1..2_500 {
+        let output = format!("/nix/store/11111111111111111111111111111111-node-{index}");
+        store.0.insert(PathBuf::from(output), regular_nar(b"valid"));
+    }
+    let builds = load(&mut store).unwrap();
+    assert_eq!(builds.len(), 1);
+    assert_eq!(store.3, 3);
+    assert_eq!(store.2, 2_500);
 }
 
 #[test]

@@ -97,6 +97,23 @@ pub trait StoreExportBackend: Send {
         ))
     }
     fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo>;
+    fn query_valid_paths(
+        &mut self,
+        paths: &[Vec<u8>],
+    ) -> io::Result<std::collections::BTreeSet<Vec<u8>>> {
+        let mut valid = std::collections::BTreeSet::new();
+        for path in paths {
+            let decoded = Path::new(std::str::from_utf8(path).map_err(io::Error::other)?);
+            match self.query_path_info(decoded) {
+                Ok(_) => {
+                    valid.insert(path.clone());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(valid)
+    }
     fn export_nar(
         &mut self,
         request: &StoreExportRequest,
@@ -193,6 +210,14 @@ impl GatewayStoreExportBackend {
 }
 
 impl StoreExportBackend for GatewayStoreExportBackend {
+    fn query_valid_paths(
+        &mut self,
+        paths: &[Vec<u8>],
+    ) -> io::Result<std::collections::BTreeSet<Vec<u8>>> {
+        self.with_connection(|connection| connection.query_valid_paths(paths, false))
+            .map(|paths| paths.into_iter().collect())
+    }
+
     fn temporary_roots(&self) -> io::Result<Box<dyn TemporaryRoots>> {
         Ok(Box::new(GatewayStoreConnection::connect(&self.endpoint)?))
     }

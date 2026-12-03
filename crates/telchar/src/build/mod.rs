@@ -210,6 +210,8 @@ struct StoredBuilds<'a, B: ?Sized> {
     peak_depth: usize,
     dependency_decisions: [usize; 2],
     pending_outputs: BTreeSet<Vec<u8>>,
+    valid_outputs: BTreeSet<Vec<u8>>,
+    checked_outputs: BTreeSet<Vec<u8>>,
     derivations: std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
@@ -448,7 +450,58 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             &mut self.remaining_bytes,
             &mut self.derivations,
         )?;
+        self.check_frontier(&inputs)?;
         Ok(Some((request, inputs, started)))
+    }
+
+    fn check_frontier(&mut self, inputs: &StoredInputs) -> io::Result<()> {
+        let started = std::time::Instant::now();
+        let mut outputs = BTreeSet::new();
+        for (path, names) in inputs {
+            let path = std::path::Path::new(
+                std::str::from_utf8(path)
+                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
+            );
+            let contents = self.derivations.get(path).ok_or_else(unsupported_request)?;
+            let stored = derivation::parse(contents)?;
+            for name in names {
+                let (_, output, _, _) = stored
+                    .outputs
+                    .iter()
+                    .find(|(candidate, _, _, _)| candidate == name)
+                    .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
+                if !self.checked_outputs.contains(output) {
+                    outputs.insert(output.clone());
+                }
+            }
+        }
+        let outputs = outputs.into_iter().collect::<Vec<_>>();
+        for batch in outputs.chunks(1024) {
+            let querying = std::time::Instant::now();
+            let valid = self.backend.query_valid_paths(batch)?;
+            for output in batch {
+                if valid.contains(output) {
+                    self.roots.retain(output)?;
+                    self.valid_outputs.insert(output.clone());
+                }
+                self.checked_outputs.insert(output.clone());
+            }
+            tracing::debug!(
+                event = "gateway.stored_graph.validity_batch",
+                paths = batch.len(),
+                valid = valid.len(),
+                elapsed_us = querying.elapsed().as_micros() as u64
+            );
+        }
+        tracing::debug!(
+            event = "gateway.stored_graph.frontier_checked",
+            dependencies = inputs.len(),
+            unique_queries = outputs.len(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            pending = self.pending_outputs.len(),
+            valid = self.valid_outputs.len()
+        );
+        Ok(())
     }
 
     fn dependency_missing(
@@ -491,21 +544,9 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 missing = true;
                 continue;
             }
-            let output_path = output;
-            let output = std::path::Path::new(
-                std::str::from_utf8(output_path)
-                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?,
-            );
-            let validity_started = std::time::Instant::now();
-            let validity = self.backend.query_path_info(output);
-            tracing::debug!(event = "gateway.stored_graph.validity_checked", elapsed_us = validity_started.elapsed().as_micros() as u64, valid = validity.is_ok(), failure_kind = ?validity.as_ref().err().map(io::Error::kind));
-            match validity {
-                Ok(_) => self.roots.retain(output.as_os_str().as_encoded_bytes())?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    self.pending_outputs.insert(output_path.clone());
-                    missing = true;
-                }
-                Err(error) => return Err(error),
+            if !self.valid_outputs.contains(output) {
+                self.pending_outputs.insert(output.clone());
+                missing = true;
             }
         }
         self.dependency_decisions[usize::from(!missing)] += 1;
@@ -642,6 +683,8 @@ impl BuildRequest {
             builds: Vec::new(),
             dependency_decisions: [0; 2],
             pending_outputs: BTreeSet::new(),
+            valid_outputs: BTreeSet::new(),
+            checked_outputs: BTreeSet::new(),
             provisional_output: &mut |_| Ok(false),
         }
         .load(derivation_paths)
@@ -690,6 +733,8 @@ impl BuildRequest {
             builds: Vec::new(),
             dependency_decisions: [0; 2],
             pending_outputs: BTreeSet::new(),
+            valid_outputs: BTreeSet::new(),
+            checked_outputs: BTreeSet::new(),
             provisional_output,
         };
         let builds = loader.load(derivation_paths)?;
