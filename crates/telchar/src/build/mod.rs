@@ -228,6 +228,8 @@ struct MissingDependencies {
     edges: Vec<BTreeSet<usize>>,
     components: Vec<usize>,
     sizes: Vec<usize>,
+    #[cfg(test)]
+    validation_visits: usize,
 }
 
 impl MissingDependencies {
@@ -265,6 +267,8 @@ impl MissingDependencies {
             let mut stack = vec![child];
             let mut seen = BTreeSet::new();
             while let Some(node) = stack.pop() {
+                #[cfg(test)]
+                { self.validation_visits += 1; }
                 if node == parent {
                     return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
                 }
@@ -281,6 +285,35 @@ impl MissingDependencies {
         }
         self.edges[parent].insert(child);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod missing_dependencies_tests {
+    use super::MissingDependencies;
+    use std::path::PathBuf;
+
+    #[test]
+    fn shared_subgraph_validation_work_is_linear_per_frontier() {
+        let mut graph = MissingDependencies::default();
+        let tree_nodes = 255;
+        let fans = 255;
+        let path = |index| PathBuf::from(format!("node-{index}"));
+        for node in 1..=tree_nodes + fans {
+            graph.insert(&path(0), &path(node)).unwrap();
+        }
+        assert_eq!(graph.validation_visits, 0, "tree edges need no scan");
+        // Children before parents leaves a complete shared tree for every fan-in.
+        for node in (1..=tree_nodes).rev() {
+            for child in [node * 2, node * 2 + 1] {
+                if child <= tree_nodes { graph.insert(&path(node), &path(child)).unwrap(); }
+            }
+        }
+        for fan in tree_nodes + 1..=tree_nodes + fans {
+            graph.insert(&path(fan), &path(1)).unwrap();
+        }
+        assert!(graph.validation_visits <= tree_nodes + fans + 1,
+            "shared frontier repeated node visits: {} for {} nodes", graph.validation_visits, tree_nodes + fans + 1);
     }
 }
 

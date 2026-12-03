@@ -729,3 +729,52 @@ fn known_cycle_stops_unrelated_frontier_expansion_but_cached_edges_prune_cycles(
         }
     }
 }
+
+#[test]
+fn wrong_content_summary_identifies_output_producer_not_last_input() {
+    const CHILD: &str = "TELCHAR_OUTPUT_PROVENANCE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "substitution::wrong_content_summary_identifies_output_producer_not_last_input", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.0.lock().unwrap().extend_from_slice(bytes); Ok(bytes.len()) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    for batch_failure in [false, true] {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = Capture(bytes.clone());
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_max_level(tracing::Level::INFO).with_writer(move || writer.clone()).finish();
+        let mut fixture = graph(3, false);
+        for index in [1, 2] {
+            let selected = output(index);
+            fixture.0.insert(PathBuf::from(path(index)), regular_nar(format!(
+                "Derive([(\"out\",\"{selected}\",\"sha256\",\"{}\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{selected}\")])", "00".repeat(32)).as_bytes()));
+        }
+        let shared = Arc::new(Mutex::new(fixture));
+        tracing::subscriber::with_default(subscriber, || {
+            let error = BuildRequest::load_stored_builds_with_output_realization(
+                &[PathBuf::from(path(0))], &mut SharedStore(shared.clone()), &mut Roots::default(),
+                &backends("x86_64-linux", &[]), Default::default(), &mut |_| Ok(false), false,
+                OutputSubstitution::ForceOn, &mut |paths| {
+                    if batch_failure { return Err(io::Error::other("batch transport failed")); }
+                    for output in paths { shared.lock().unwrap().0.insert(PathBuf::from(std::str::from_utf8(output).unwrap()), regular_nar(b"wrong content")); }
+                    Ok(paths.iter().cloned().collect())
+                },
+            ).unwrap_err();
+            if !batch_failure { assert_eq!(error.kind(), io::ErrorKind::InvalidData); }
+        });
+        let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let summaries = logs.lines().filter(|line| line.contains("event=\"gateway.stored_graph.failed\"")).collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 1, "{logs}");
+        let expected = if batch_failure { "unknown-output-batch".to_owned() } else { path(1) };
+        assert!(summaries[0].contains(&format!("derivation_path={expected}")), "{}", summaries[0]);
+        assert!(!summaries[0].contains(&format!("derivation_path={}", path(2))), "{}", summaries[0]);
+    }
+}
