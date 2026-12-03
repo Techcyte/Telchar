@@ -494,18 +494,13 @@ impl SharedBuildScheduler {
             .locality_bypasses
             .get(&tier)
             .map_or(0, |bypasses| bypasses.count);
-        let candidates = ranked
-            .iter()
-            .map(|(entry, _, priority)| {
-                (
-                    *priority,
-                    state
-                        .affinities
-                        .values()
-                        .any(|(path, available)| path == &entry.derivation_path && available()),
-                )
-            })
-            .collect::<Vec<_>>();
+        let candidates = locality_candidates(
+            ranked
+                .iter()
+                .map(|(entry, _, priority)| (entry.derivation_path.as_str(), *priority)),
+            &state.affinities,
+        )
+        .0;
         let (mut index, boosted) = choose_locality_node(&candidates, !unregistered, bypasses);
         if bypasses >= 3 {
             index = (0..ranked.len())
@@ -713,6 +708,47 @@ fn shared_build_error(error: persistence::SharedBuildError) -> io::Error {
     io::Error::new(kind, "shared build scheduling failed")
 }
 
+fn locality_candidates<'a>(
+    candidates: impl Iterator<Item = (&'a str, usize)>,
+    affinities: &BTreeMap<u64, (String, ProducerAvailability)>,
+) -> (Vec<(usize, bool)>, u64) {
+    let span = tracing::debug_span!(
+        "shared_build.scheduler.locality",
+        affinity_count = affinities.len()
+    );
+    let _entered = span.enter();
+    let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+    let mut by_path = BTreeMap::<&str, Vec<&ProducerAvailability>>::new();
+    let mut hint_visits = 0_u64;
+    for (path, available) in affinities.values() {
+        hint_visits += 1;
+        by_path.entry(path).or_default().push(available);
+    }
+    let candidates = candidates
+        .map(|(path, priority)| {
+            (
+                priority,
+                by_path.get(path).is_some_and(|hints| {
+                    hints.iter().any(|available| {
+                        hint_visits += 1;
+                        available()
+                    })
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Some(started) = started {
+        tracing::debug!(
+            event = "shared_build.scheduler.locality.completed",
+            candidate_count = candidates.len(),
+            affinity_count = affinities.len(),
+            hint_visits,
+            duration_us = started.elapsed().as_micros() as u64
+        );
+    }
+    (candidates, hint_visits)
+}
+
 fn choose_locality_node(
     candidates: &[(usize, bool)],
     registered: bool,
@@ -743,6 +779,102 @@ fn choose_locality_node(
 #[cfg(test)]
 mod locality_tests {
     use super::*;
+
+    #[test]
+    fn producer_availability_preserves_candidate_order_and_live_hint_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ready = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut affinities = BTreeMap::new();
+        for (id, path, result) in [
+            (0, "second", false),
+            (1, "second", true),
+            (2, "second", true),
+            (3, "other", true),
+        ] {
+            let calls = calls.clone();
+            let ready = ready.clone();
+            let available: ProducerAvailability = Box::new(move || {
+                calls.lock().unwrap().push(id);
+                result && ready.load(Ordering::Relaxed)
+            });
+            affinities.insert(id, (path.to_owned(), available));
+        }
+        let candidates = [("first", 8), ("second", 9)];
+        assert_eq!(
+            locality_candidates(candidates.into_iter(), &affinities).0,
+            [(8, false), (9, false)]
+        );
+        assert_eq!(*calls.lock().unwrap(), [0, 1, 2]);
+        calls.lock().unwrap().clear();
+        ready.store(true, Ordering::Relaxed);
+        assert_eq!(
+            locality_candidates(candidates.into_iter(), &affinities).0,
+            [(8, false), (9, true)]
+        );
+        assert_eq!(*calls.lock().unwrap(), [0, 1]);
+        affinities.remove(&1);
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            locality_candidates(candidates.into_iter(), &affinities).0,
+            [(8, false), (9, true)]
+        );
+        assert_eq!(*calls.lock().unwrap(), [0, 2]);
+    }
+
+    #[test]
+    fn producer_availability_work_is_bounded() {
+        let paths = (0..256)
+            .map(|index| format!("path-{index}"))
+            .collect::<Vec<_>>();
+        let affinities = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let available: ProducerAvailability = Box::new(|| false);
+                (index as u64, (path.clone(), available))
+            })
+            .collect();
+        let (candidates, visits) =
+            locality_candidates(paths.iter().map(|path| (path.as_str(), 1)), &affinities);
+        assert!(candidates.iter().all(|candidate| *candidate == (1, false)));
+        assert!(visits > 0, "selection must report measured work");
+        assert!(visits <= 3 * paths.len() as u64, "hint_visits={visits}");
+    }
+
+    #[test]
+    #[ignore = "manual producer-affinity selection benchmark"]
+    fn producer_availability_scale() {
+        use std::hint::black_box;
+        for count in [4_096, 8_192, 16_384] {
+            let paths = (0..count)
+                .map(|index| format!("/nix/store/{index:032x}-input.drv"))
+                .collect::<Vec<_>>();
+            let affinities = paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let available: ProducerAvailability = Box::new(|| false);
+                    (index as u64, (path.clone(), available))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let started = Instant::now();
+            let (candidates, _) = locality_candidates(
+                paths.iter().map(|path| (path.as_str(), 1)),
+                black_box(&affinities),
+            );
+            let elapsed = started.elapsed();
+            assert_eq!(candidates.len(), count);
+            assert!(candidates.iter().all(|candidate| *candidate == (1, false)));
+            assert_eq!(choose_locality_node(&candidates, true, 0), (0, false));
+            eprintln!(
+                "producer_availability candidates={count} hints={count} elapsed_us={}",
+                elapsed.as_micros()
+            );
+            black_box(candidates);
+        }
+    }
 
     #[test]
     fn cancelled_unregistered_baselines_release_bypass_state_on_next_examination() {
