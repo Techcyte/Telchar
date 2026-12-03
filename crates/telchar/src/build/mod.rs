@@ -173,7 +173,9 @@ fn load_derivation(
     backend: &mut (impl crate::store::export::StoreExportBackend + ?Sized),
     remaining_bytes: &mut u64,
 ) -> io::Result<Vec<u8>> {
+    let started = std::time::Instant::now();
     let contents = crate::store::export::load_stored_derivation(path, 16 * 1024 * 1024, backend)?;
+    tracing::debug!(event = "gateway.stored_graph.derivation_read", derivation_path = %path.display(), elapsed_us = started.elapsed().as_micros() as u64, bytes = contents.len(), remaining_bytes = *remaining_bytes);
     *remaining_bytes = remaining_bytes.checked_sub(contents.len() as u64).ok_or_else(|| {
         tracing::warn!(event = "gateway.stored_graph.rejected", phase = "derivation-byte-limit", derivation_path = %path.display(), remaining_bytes = *remaining_bytes, derivation_bytes = contents.len(), "stored derivation byte budget exceeded");
         stored_load_error(StoredLoadFailurePhase::DerivationByteLimit)
@@ -188,6 +190,7 @@ fn load_cached_derivation(
     derivations: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
 ) -> io::Result<Vec<u8>> {
     if let Some(contents) = derivations.get(path) {
+        tracing::debug!(event = "gateway.stored_graph.derivation_cache_hit", derivation_path = %path.display(), bytes = contents.len(), cached_derivations = derivations.len());
         return Ok(contents.clone());
     }
     let contents = load_derivation(path, backend, remaining_bytes)?;
@@ -215,6 +218,9 @@ struct StoredBuilds<'a, B: ?Sized> {
 
 impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
     fn load(&mut self, paths: &[std::path::PathBuf]) -> io::Result<Vec<BuildRequest>> {
+        let started = std::time::Instant::now();
+        let span = tracing::debug_span!("gateway.stored_graph.load", target_count = paths.len());
+        let _entered = span.enter();
         for path in paths {
             self.visit(path).inspect_err(|error| {
             tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes = self.completed.len() + self.visiting.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
@@ -223,6 +229,11 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         }
         tracing::debug!(
             event = "gateway.stored_graph.dependencies",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            nodes = self.completed.len(),
+            cached_derivations = self.derivations.len(),
+            depth = self.peak_depth,
+            derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes,
             selected_outputs_pending_count = self.dependency_decisions[0],
             selected_outputs_present_count = self.dependency_decisions[1],
             reason = "selected-output-validity-or-provisional-status"
@@ -235,6 +246,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         path: &std::path::Path,
         mask: bool,
         visiting: &mut BTreeSet<std::path::PathBuf>,
+        known: &mut BTreeSet<std::path::PathBuf>,
         hashes: &mut std::collections::BTreeMap<
             (std::path::PathBuf, bool),
             std::collections::BTreeMap<Vec<u8>, String>,
@@ -242,8 +254,10 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
     ) -> io::Result<std::collections::BTreeMap<Vec<u8>, String>> {
         let key = (path.to_path_buf(), mask);
         if let Some(hashes) = hashes.get(&key) {
+            tracing::debug!(event = "gateway.stored_graph.hash_cache_hit", derivation_path = %path.display(), mask_outputs = mask);
             return Ok(hashes.clone());
         }
+        let started = std::time::Instant::now();
         if visiting.contains(path) {
             return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
         }
@@ -253,14 +267,8 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             ));
         }
         visiting.insert(path.to_path_buf());
-        if hashes
-            .keys()
-            .map(|(known, _)| known)
-            .chain(visiting.iter())
-            .collect::<BTreeSet<_>>()
-            .len()
-            > self.limits.maximum_nodes
-        {
+        known.insert(path.to_path_buf());
+        if known.len() > self.limits.maximum_nodes {
             return Err(stored_load_error(
                 StoredLoadFailurePhase::DependencyNodeLimit,
             ));
@@ -284,7 +292,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             for (input, names) in &stored.input_derivations {
                 let input_path =
                     std::path::Path::new(std::str::from_utf8(input).map_err(io::Error::other)?);
-                let child = self.output_hashes(input_path, false, visiting, hashes)?;
+                let child = self.output_hashes(input_path, false, visiting, known, hashes)?;
                 let contents = self.derivations.get(input_path).unwrap();
                 let fixed = derivation::parse(contents)?
                     .outputs
@@ -309,6 +317,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 .collect()
         };
         visiting.remove(path);
+        tracing::debug!(event = "gateway.stored_graph.hash_completed", derivation_path = %path.display(), mask_outputs = mask, elapsed_us = started.elapsed().as_micros() as u64, known_derivations = known.len(), cached_hashes = hashes.len(), dependency_count = stored.input_derivations.len());
         hashes.insert(key, result.clone());
         Ok(result)
     }
@@ -316,8 +325,10 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
     fn visit(&mut self, path: &std::path::Path) -> io::Result<()> {
         let key = path.as_os_str().as_encoded_bytes().to_vec();
         if self.completed.contains(&key) {
+            tracing::debug!(event = "gateway.stored_graph.visit_deduplicated", derivation_path = %path.display());
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let nodes = self.completed.len() + self.visiting.len();
         let depth = self.visiting.len();
         let failure = if self.visiting.contains(&key) {
@@ -365,7 +376,14 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     .iter()
                     .find(|(candidate, _, _, _)| candidate == &name)
                     .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
-                if (self.provisional_output)(output)? {
+                let provisional_started = std::time::Instant::now();
+                let provisional = (self.provisional_output)(output)?;
+                tracing::debug!(
+                    event = "gateway.stored_graph.provisional_checked",
+                    elapsed_us = provisional_started.elapsed().as_micros() as u64,
+                    provisional
+                );
+                if provisional {
                     missing = true;
                     continue;
                 }
@@ -373,7 +391,10 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     std::str::from_utf8(output)
                         .map_err(|_| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?,
                 );
-                match self.backend.query_path_info(output) {
+                let validity_started = std::time::Instant::now();
+                let validity = self.backend.query_path_info(output);
+                tracing::debug!(event = "gateway.stored_graph.validity_checked", elapsed_us = validity_started.elapsed().as_micros() as u64, valid = validity.is_ok(), failure_kind = ?validity.as_ref().err().map(io::Error::kind));
+                match validity {
                     Ok(_) => self.roots.retain(output.as_os_str().as_encoded_bytes())?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
                     Err(error) => return Err(error),
@@ -386,6 +407,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         }
         self.visiting.remove(&key);
         self.completed.insert(key);
+        tracing::debug!(event = "gateway.stored_graph.visit_completed", derivation_path = %path.display(), elapsed_us = started.elapsed().as_micros() as u64, completed = self.completed.len(), active_depth = self.visiting.len(), input_count = request.input_sources.len());
         self.builds.push(request);
         Ok(())
     }
@@ -571,12 +593,18 @@ impl BuildRequest {
         let builds = loader.load(derivation_paths)?;
         let mut realizations = std::collections::BTreeMap::new();
         let mut hashes = std::collections::BTreeMap::new();
+        let mut known = BTreeSet::new();
+        let hashing_started = std::time::Instant::now();
+        tracing::debug!(
+            event = "gateway.stored_graph.realizations_started",
+            nodes = builds.len()
+        );
         for build in &builds {
             let path = std::path::Path::new(
                 std::str::from_utf8(build.derivation_path()).map_err(io::Error::other)?,
             );
             let output_hashes =
-                loader.output_hashes(path, true, &mut BTreeSet::new(), &mut hashes)?;
+                loader.output_hashes(path, true, &mut BTreeSet::new(), &mut known, &mut hashes)?;
             let outputs = build
                 .expected_outputs()
                 .iter()
@@ -595,6 +623,13 @@ impl BuildRequest {
                 .collect::<io::Result<Vec<_>>>()?;
             realizations.insert(build.derivation_path().to_vec(), outputs);
         }
+        tracing::debug!(
+            event = "gateway.stored_graph.realizations_completed",
+            elapsed_ms = hashing_started.elapsed().as_millis() as u64,
+            nodes = builds.len(),
+            known_derivations = known.len(),
+            cached_hashes = hashes.len()
+        );
         let originals = if capture_originals {
             builds
                 .iter()
@@ -637,12 +672,14 @@ impl BuildRequest {
         })?;
         let stored = derivation::parse(&contents)
             .map_err(|_| stored_load_error(StoredLoadFailurePhase::RootParse))?;
-        request.input_sources.retain(|path| {
-            !stored
-                .input_derivations
-                .iter()
-                .any(|(derivation, _)| derivation == path)
-        });
+        let input_derivations = stored
+            .input_derivations
+            .iter()
+            .map(|(path, _)| path.as_slice())
+            .collect::<BTreeSet<_>>();
+        request
+            .input_sources
+            .retain(|path| !input_derivations.contains(path.as_slice()));
         for (input_derivation, output_names) in &stored.input_derivations {
             let input_path = std::path::Path::new(
                 std::str::from_utf8(input_derivation)
@@ -666,9 +703,7 @@ impl BuildRequest {
                     .find(|(name, _, _, _)| name == output_name)
                     .map(|(_, path, _, _)| path.clone())
                     .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
-                if !request.input_sources.contains(&output_path) {
-                    request.input_sources.push(output_path);
-                }
+                request.input_sources.push(output_path);
             }
         }
         request.input_sources.sort();

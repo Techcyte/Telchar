@@ -748,11 +748,14 @@ pub fn provisional_output(
     database: &(impl DatabaseSource + ?Sized),
     path: &[u8],
 ) -> Result<bool, SharedBuildError> {
+    let started = std::time::Instant::now();
     let path = std::str::from_utf8(path)
         .map_err(|_| SharedBuildError(SharedBuildFailure::Configuration))?;
     let mut client =
         connect(database).map_err(|_| SharedBuildError(SharedBuildFailure::Connection))?;
-    client
+    let checkout_elapsed_us = started.elapsed().as_micros() as u64;
+    let queried = std::time::Instant::now();
+    let result = client
         .query_one(
             "SELECT EXISTS (
              SELECT 1 FROM shared_builds b
@@ -764,7 +767,16 @@ pub fn provisional_output(
             &[&path],
         )
         .map(|row| row.get(0))
-        .map_err(|_| SharedBuildError(SharedBuildFailure::Query))
+        .map_err(|_| SharedBuildError(SharedBuildFailure::Query));
+    tracing::debug!(
+        event = "database.provisional_output.checked",
+        checkout_elapsed_us,
+        query_elapsed_us = queried.elapsed().as_micros() as u64,
+        elapsed_us = started.elapsed().as_micros() as u64,
+        success = result.is_ok(),
+        provisional = result.as_ref().ok().copied()
+    );
+    result
 }
 
 pub fn read_shared_build(
