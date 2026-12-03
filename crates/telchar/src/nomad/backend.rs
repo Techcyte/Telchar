@@ -504,7 +504,12 @@ impl NomadClient {
             .iter()
             .filter(|allocation| allocation.job_version == job.version)
             .collect::<Vec<_>>();
-        let state = if current_allocations.is_empty() {
+        // Stopping increments the job version without creating new allocations.
+        // A stopped job cannot prove build success, even when a killed allocation
+        // reports complete. Recovery still checks validated gateway outputs first.
+        let state = if job.stopped {
+            NomadExecutionState::Failed
+        } else if current_allocations.is_empty() {
             NomadExecutionState::Pending
         } else if current_allocations
             .iter()
