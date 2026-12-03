@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -235,11 +235,9 @@ fn write_worker_string(output: &mut Vec<u8>, value: &[u8]) {
 }
 
 fn fixture_root() -> std::path::PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("telchar-nomad-backend-{nonce}"));
-    fs::create_dir(&root).expect("fixture creates");
-    root
+    tempfile::Builder::new()
+        .prefix("telchar-nomad-backend-")
+        .tempdir()
+        .expect("fixture creates")
+        .keep()
 }
