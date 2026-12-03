@@ -237,6 +237,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
     builds: Vec<BuildRequest>,
+    prepared: std::collections::BTreeMap<std::path::PathBuf, (BuildRequest, StoredInputs)>,
     provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
     output_substitution: crate::service::config::OutputSubstitution,
     realize_outputs: &'a mut RealizeSelectedOutputs<'a>,
@@ -247,6 +248,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         let started = std::time::Instant::now();
         let span = tracing::debug_span!("gateway.stored_graph.load", target_count = paths.len());
         let _entered = span.enter();
+        self.prepare_frontiers(paths)?;
         for path in paths {
             self.visit(path).inspect_err(|error| {
             tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes = self.completed.len() + self.visiting.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
@@ -414,6 +416,60 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             .ok_or_else(unsupported_request)
     }
 
+    fn prepare_frontiers(&mut self, paths: &[std::path::PathBuf]) -> io::Result<()> {
+        if self.output_substitution == crate::service::config::OutputSubstitution::ForceOff {
+            return Ok(());
+        }
+        let mut frontier = paths.to_vec();
+        let mut depth = 0;
+        while !frontier.is_empty() {
+            if depth >= self.limits.maximum_depth {
+                return Err(stored_load_error(
+                    StoredLoadFailurePhase::DependencyDepthLimit,
+                ));
+            }
+            depth += 1;
+            let mut inputs = Vec::new();
+            for path in frontier {
+                if self.prepared.contains_key(&path) {
+                    continue;
+                }
+                if self.prepared.len() >= self.limits.maximum_nodes {
+                    return Err(stored_load_error(
+                        StoredLoadFailurePhase::DependencyNodeLimit,
+                    ));
+                }
+                self.roots.retain(path.as_os_str().as_encoded_bytes())?;
+                let (request, dependencies) = BuildRequest::load_stored_with_inputs(
+                    &path,
+                    self.backend,
+                    self.backends,
+                    &mut self.remaining_bytes,
+                    &mut self.derivations,
+                    self.limits.read_workers,
+                )?;
+                inputs.extend(dependencies.iter().cloned());
+                self.prepared.insert(path, (request, dependencies));
+            }
+            self.check_frontier(&inputs)?;
+            frontier = Vec::new();
+            let mut seen = BTreeSet::new();
+            for (path, names) in inputs {
+                let input_path = std::path::PathBuf::from(
+                    std::str::from_utf8(&path)
+                        .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
+                );
+                if self.dependency_missing(&input_path, names)?
+                    && !self.prepared.contains_key(&input_path)
+                    && seen.insert(input_path.clone())
+                {
+                    frontier.push(input_path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn visit(&mut self, path: &std::path::Path) -> io::Result<()> {
         enum Step {
             Enter(std::path::PathBuf),
@@ -482,15 +538,21 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         self.visiting.insert(key.clone());
         self.peak_depth = self.peak_depth.max(self.visiting.len());
         self.roots.retain(&key)?;
-        let (request, inputs) = BuildRequest::load_stored_with_inputs(
-            path,
-            self.backend,
-            self.backends,
-            &mut self.remaining_bytes,
-            &mut self.derivations,
-            self.limits.read_workers,
-        )?;
-        self.check_frontier(&inputs)?;
+        let (request, inputs) = match self.prepared.remove(path) {
+            Some(prepared) => prepared,
+            None => {
+                let loaded = BuildRequest::load_stored_with_inputs(
+                    path,
+                    self.backend,
+                    self.backends,
+                    &mut self.remaining_bytes,
+                    &mut self.derivations,
+                    self.limits.read_workers,
+                )?;
+                self.check_frontier(&loaded.1)?;
+                loaded
+            }
+        };
         Ok(Some((request, inputs, started)))
     }
 
@@ -589,7 +651,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             }
         }
         let paths = selected.keys().cloned().collect::<Vec<_>>();
-        for batch in paths.chunks(1024) {
+        for batch in paths.chunks(self.limits.read_workers) {
             let realized = (self.realize_outputs)(batch)?;
             if !realized.is_subset(&batch.iter().cloned().collect()) {
                 return Err(io::Error::new(
@@ -808,6 +870,7 @@ impl BuildRequest {
             visiting: BTreeSet::new(),
             completed: BTreeSet::new(),
             builds: Vec::new(),
+            prepared: Default::default(),
             dependency_decisions: [0; 2],
             pending_outputs: BTreeSet::new(),
             valid_outputs: BTreeSet::new(),
@@ -888,6 +951,7 @@ impl BuildRequest {
             visiting: BTreeSet::new(),
             completed: BTreeSet::new(),
             builds: Vec::new(),
+            prepared: Default::default(),
             dependency_decisions: [0; 2],
             pending_outputs: BTreeSet::new(),
             valid_outputs: BTreeSet::new(),

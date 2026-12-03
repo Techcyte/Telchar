@@ -346,7 +346,7 @@ fn wide_cold_graph_batches_selected_output_realization() {
         OutputSubstitution::ForceOn,
         &mut |candidates| {
             calls += 1;
-            assert!(candidates.len() <= 1024);
+            assert!(candidates.len() <= 8);
             for candidate in candidates {
                 assert!(
                     fetched.insert(candidate.clone()),
@@ -367,7 +367,7 @@ fn wide_cold_graph_batches_selected_output_realization() {
     assert_eq!(realizations.len(), 5_000);
     assert_eq!(fetched.len(), 4_999);
     assert!(
-        calls <= 5,
+        calls <= 625,
         "wide selected frontier must use bounded native batches, got {calls} calls"
     );
 }
@@ -417,7 +417,7 @@ fn measures_wide_graph_realization_with_simulated_cache_latency() {
 }
 
 #[test]
-fn wide_cold_graph_uses_five_native_cache_connections() {
+fn wide_cold_graph_bounds_native_cache_connections() {
     use nix_worker_protocol::{CLIENT_WORKER_MAGIC, SERVER_WORKER_MAGIC, STDERR_LAST};
     use std::io::{Read, Write};
     use telchar::store::substitution::{GatewayStoreSubstitution, StoreSubstitutionBackend};
@@ -474,7 +474,7 @@ fn wide_cold_graph_uses_five_native_cache_connections() {
             stream.flush().unwrap();
             assert_eq!(integer(&mut stream), 40);
             let batch = paths(&mut stream);
-            assert!((1..=1024).contains(&batch.len()));
+            assert!((1..=8).contains(&batch.len()));
             assert!(batch.iter().all(|path| queried.insert(path.clone())));
             number(&mut stream, STDERR_LAST);
             number(&mut stream, 0);
@@ -518,9 +518,94 @@ fn wide_cold_graph_uses_five_native_cache_connections() {
     )
     .unwrap();
     assert_eq!(builds.len(), 5_000);
-    assert_eq!(server.join().unwrap(), (5, 4_999));
+    assert_eq!(server.join().unwrap(), (625, 4_999));
     eprintln!(
-        "native wide cold graph: nodes=5000 handshakes=5 selected_paths=4999 peak_connections=1 elapsed_ms={}",
+        "native wide cold graph: nodes=5000 handshakes=625 selected_paths=4999 peak_connections=1 elapsed_ms={}",
         started.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn breadth_cache_preparation_preserves_dfs_order_and_rejects_cycles_and_limits() {
+    use telchar::build::{StoredBuildLimits, StoredLoadFailurePhase, stored_load_failure_phase};
+    let mut fixture = graph(7, false);
+    for (index, children) in [(0, vec![1, 2]), (1, vec![3, 4]), (2, vec![5, 6])] {
+        let inputs = children
+            .iter()
+            .map(|child| format!("(\"{}\",[\"out\"])", path(*child)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let output = output(index);
+        fixture.0.insert(PathBuf::from(path(index)), regular_nar(format!("Derive([(\"out\",\"{output}\",\"\",\"\")],[{inputs}],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])").as_bytes()));
+    }
+    let mut fetched = BTreeSet::new();
+    let (builds, _, _) = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut fixture,
+        &mut Roots::default(),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |paths| {
+            fetched.extend(paths.iter().cloned());
+            Ok(BTreeSet::new())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        builds
+            .iter()
+            .map(|build| build.derivation_path().to_vec())
+            .collect::<Vec<_>>(),
+        [3, 4, 1, 5, 6, 2, 0].map(|index| path(index).into_bytes())
+    );
+    assert_eq!(fetched.len(), 6);
+    for (limits, phase) in [
+        (
+            StoredBuildLimits::new(3, 20, 1_000_000).unwrap(),
+            StoredLoadFailurePhase::DependencyNodeLimit,
+        ),
+        (
+            StoredBuildLimits::new(20, 2, 1_000_000).unwrap(),
+            StoredLoadFailurePhase::DependencyDepthLimit,
+        ),
+        (
+            StoredBuildLimits::new(20, 20, 10).unwrap(),
+            StoredLoadFailurePhase::DerivationByteLimit,
+        ),
+    ] {
+        let error = BuildRequest::load_stored_builds_with_output_realization(
+            &[PathBuf::from(path(0))],
+            &mut fixture,
+            &mut Roots::default(),
+            &backends("x86_64-linux", &[]),
+            limits,
+            &mut |_| Ok(false),
+            false,
+            OutputSubstitution::ForceOn,
+            &mut |_| Ok(BTreeSet::new()),
+        )
+        .unwrap_err();
+        assert_eq!(stored_load_failure_phase(&error), Some(phase));
+    }
+    let output = output(6);
+    fixture.0.insert(PathBuf::from(path(6)), regular_nar(format!("Derive([(\"out\",\"{output}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])", path(0)).as_bytes()));
+    let error = BuildRequest::load_stored_builds_with_output_realization(
+        &[PathBuf::from(path(0))],
+        &mut fixture,
+        &mut Roots::default(),
+        &backends("x86_64-linux", &[]),
+        Default::default(),
+        &mut |_| Ok(false),
+        false,
+        OutputSubstitution::ForceOn,
+        &mut |_| Ok(BTreeSet::new()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        stored_load_failure_phase(&error),
+        Some(StoredLoadFailurePhase::DependencyCycle)
     );
 }
