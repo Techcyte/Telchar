@@ -609,3 +609,46 @@ fn breadth_cache_preparation_preserves_dfs_order_and_rejects_cycles_and_limits()
         Some(StoredLoadFailurePhase::DependencyCycle)
     );
 }
+
+#[test]
+fn known_cycle_stops_unrelated_frontier_expansion_but_cached_edges_prune_cycles() {
+    use telchar::build::{StoredLoadFailurePhase, stored_load_failure_phase};
+    // R -> [A, B], A -> R; B's descendants must not be expanded after A -> R misses.
+    for cached in [false, true] {
+        let mut fixture = graph(63, false);
+        for index in 0..63 {
+            let children = match index {
+                0 => vec![1, 2],
+                1 => vec![0],
+                n if n * 2 + 2 < 63 => vec![n * 2 + 1, n * 2 + 2],
+                _ => vec![],
+            };
+            let inputs = children.iter().map(|child| format!("(\"{}\",[\"out\"])", path(*child))).collect::<Vec<_>>().join(",");
+            let output = output(index);
+            fixture.0.insert(PathBuf::from(path(index)), regular_nar(format!("Derive([(\"out\",\"{output}\",\"\",\"\")],[{inputs}],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])").as_bytes()));
+        }
+        let shared = Arc::new(Mutex::new(fixture));
+        let mut fetched = BTreeSet::new();
+        let mut roots = Roots::default();
+        let result = BuildRequest::load_stored_builds_with_output_realization(
+            &[PathBuf::from(path(0))], &mut SharedStore(shared.clone()), &mut roots,
+            &backends("x86_64-linux", &[]), Default::default(), &mut |_| Ok(false), false,
+            OutputSubstitution::ForceOn, &mut |paths| {
+                fetched.extend(paths.iter().cloned());
+                if cached && paths.contains(&output(1).into_bytes()) {
+                    shared.lock().unwrap().0.insert(PathBuf::from(output(1)), regular_nar(b"cached A"));
+                    Ok(BTreeSet::from([output(1).into_bytes()]))
+                } else { Ok(BTreeSet::new()) }
+            },
+        );
+        if cached {
+            assert!(result.is_ok(), "valid A must prune the cyclic edge: {result:?}");
+            assert!(!fetched.contains(output(0).as_bytes()));
+        } else {
+            assert_eq!(stored_load_failure_phase(&result.unwrap_err()), Some(StoredLoadFailurePhase::DependencyCycle));
+            assert!(fetched.contains(output(0).as_bytes()), "cycle edge was checked");
+            assert!(!fetched.contains(output(11).as_bytes()), "cache probes expanded B after the cycle was known");
+            assert!(!roots.0.contains(path(5).as_bytes()), "B's child was visited after the cycle was known");
+        }
+    }
+}

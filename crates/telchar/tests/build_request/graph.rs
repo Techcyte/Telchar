@@ -779,3 +779,36 @@ fn reports_depth_budget_separately_from_parse_failure() {
         "dependency-depth-limit"
     );
 }
+
+#[test]
+fn preparation_failures_emit_one_detailed_graph_summary() {
+    use telchar::build::{StoredBuildLimits, StoredLoadFailurePhase, stored_load_failure_phase};
+    use telchar::service::config::OutputSubstitution;
+    for (limits, phase, failed_path, nodes, depth) in [
+        (StoredBuildLimits::new(2, 128, 67108864).unwrap(), StoredLoadFailurePhase::DependencyNodeLimit, path(2), 2, 2),
+        (StoredBuildLimits::new(10, 2, 67108864).unwrap(), StoredLoadFailurePhase::DependencyDepthLimit, path(2), 2, 2),
+        (StoredBuildLimits::new(10, 128, 10).unwrap(), StoredLoadFailurePhase::DerivationByteLimit, path(0), 0, 1),
+    ] {
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Capture(bytes.clone());
+        let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO)
+            .without_time().with_ansi(false).with_writer(move || writer.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = BuildRequest::load_stored_builds_with_output_realization(
+                &[PathBuf::from(path(0))], &mut graph(3, true), &mut Roots,
+                &backends("x86_64-linux", &[]), limits, &mut |_| Ok(false), false,
+                OutputSubstitution::ForceOn, &mut |_| Ok(Default::default()),
+            ).unwrap_err();
+            assert_eq!(stored_load_failure_phase(&error), Some(phase));
+        });
+        let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let summaries = logs.lines().filter(|line| line.contains("event=\"gateway.stored_graph.failed\"")).collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 1, "{logs}");
+        for field in [format!("phase=\"{}\"", phase.as_str()), format!("derivation_path={failed_path}"),
+            format!("nodes={nodes}"), format!("depth={depth}"), format!("node_limit={}", limits.maximum_nodes()),
+            format!("depth_limit={}", limits.maximum_depth()), format!("byte_limit={}", limits.maximum_bytes()),
+            "derivation_bytes=".to_owned()] {
+            assert!(summaries[0].contains(&field), "missing {field}: {}", summaries[0]);
+        }
+    }
+}
