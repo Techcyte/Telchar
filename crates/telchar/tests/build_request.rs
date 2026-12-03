@@ -15,6 +15,10 @@ use telchar::build::BuildRequest;
 #[path = "build_request/graph.rs"]
 mod graph;
 
+#[allow(dead_code)]
+#[path = "../../../tests/telemetry/collector.rs"]
+mod collector;
+
 #[test]
 fn admits_stored_request_with_store_builder() {
     let builder = "/nix/store/jnyfsf2mp08d1xyz2m72ic2vz2kcx0sd-bash-5.3p9/bin/bash";

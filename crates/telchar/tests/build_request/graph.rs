@@ -514,6 +514,26 @@ impl io::Write for Capture {
 }
 
 #[test]
+fn graph_loading_exports_duration_without_path_labels() {
+    let name = "graph::graph_loading_exports_duration_without_path_labels";
+    if !telchar_test_support::process::is_child(name) {
+        let collector = collector::start_collector();
+        telchar_test_support::process::assert_success(
+            telchar_test_support::process::command(name)
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint())
+                .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+                .env("RUST_LOG", "info"),
+        );
+        collector.assert_histogram_attributes("telchar.stored_graph.load.duration", &[], 0.0);
+        collector.assert_metric_attributes_are_bounded();
+        return;
+    }
+    let telemetry = telchar_telemetry::Telemetry::initialize("telchar", "test").unwrap();
+    assert_eq!(load(&mut graph(3, true)).unwrap().len(), 3);
+    telemetry.shutdown();
+}
+
+#[test]
 fn graph_summaries_report_consumption_and_limits() {
     const CHILD: &str = "TELCHAR_GRAPH_SUMMARY_TEST";
     if std::env::var_os(CHILD).is_none() {
