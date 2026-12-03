@@ -51,9 +51,9 @@ impl StoredBuildLimits {
 impl Default for StoredBuildLimits {
     fn default() -> Self {
         Self {
-            maximum_nodes: 4096,
-            maximum_depth: 128,
-            maximum_bytes: 64 * 1024 * 1024,
+            maximum_nodes: 50_000,
+            maximum_depth: 256,
+            maximum_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -252,81 +252,174 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             std::collections::BTreeMap<Vec<u8>, String>,
         >,
     ) -> io::Result<std::collections::BTreeMap<Vec<u8>, String>> {
-        let key = (path.to_path_buf(), mask);
-        if let Some(hashes) = hashes.get(&key) {
-            tracing::debug!(event = "gateway.stored_graph.hash_cache_hit", derivation_path = %path.display(), mask_outputs = mask);
-            return Ok(hashes.clone());
+        enum Step {
+            Enter(std::path::PathBuf, bool),
+            Complete(
+                std::path::PathBuf,
+                bool,
+                derivation::StoredDerivation,
+                std::time::Instant,
+            ),
         }
-        let started = std::time::Instant::now();
-        if visiting.contains(path) {
-            return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
-        }
-        if visiting.len() >= self.limits.maximum_depth {
-            return Err(stored_load_error(
-                StoredLoadFailurePhase::DependencyDepthLimit,
-            ));
-        }
-        visiting.insert(path.to_path_buf());
-        known.insert(path.to_path_buf());
-        if known.len() > self.limits.maximum_nodes {
-            return Err(stored_load_error(
-                StoredLoadFailurePhase::DependencyNodeLimit,
-            ));
-        }
-        self.roots.retain(path.as_os_str().as_encoded_bytes())?;
-        let contents = load_cached_derivation(
-            path,
-            self.backend,
-            &mut self.remaining_bytes,
-            &mut self.derivations,
-        )?;
-        let stored = derivation::parse(&contents)?;
-        let result = if stored
-            .outputs
-            .iter()
-            .all(|(_, _, algorithm, _)| !algorithm.is_empty())
-        {
-            outputs::stored_fixed_hashes(&stored)?
-        } else {
-            let mut inputs = std::collections::BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
-            for (input, names) in &stored.input_derivations {
-                let input_path =
-                    std::path::Path::new(std::str::from_utf8(input).map_err(io::Error::other)?);
-                let child = self.output_hashes(input_path, false, visiting, known, hashes)?;
-                let contents = self.derivations.get(input_path).unwrap();
-                let fixed = derivation::parse(contents)?
-                    .outputs
-                    .iter()
-                    .all(|(_, _, algorithm, _)| !algorithm.is_empty());
-                for name in names {
-                    let hash = child
-                        .get(name)
-                        .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
-                    inputs.entry(hash.clone()).or_default().insert(if fixed {
-                        b"out".to_vec()
+        let mut stack = vec![Step::Enter(path.to_path_buf(), mask)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(path, mask) => {
+                    let key = (path.clone(), mask);
+                    if hashes.contains_key(&key) {
+                        tracing::debug!(event = "gateway.stored_graph.hash_cache_hit", derivation_path = %path.display(), mask_outputs = mask);
+                        continue;
+                    }
+                    let started = std::time::Instant::now();
+                    if visiting.contains(&path) {
+                        return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
+                    }
+                    if visiting.len() >= self.limits.maximum_depth {
+                        return Err(stored_load_error(
+                            StoredLoadFailurePhase::DependencyDepthLimit,
+                        ));
+                    }
+                    visiting.insert(path.to_path_buf());
+                    known.insert(path.to_path_buf());
+                    if known.len() > self.limits.maximum_nodes {
+                        return Err(stored_load_error(
+                            StoredLoadFailurePhase::DependencyNodeLimit,
+                        ));
+                    }
+                    self.roots.retain(path.as_os_str().as_encoded_bytes())?;
+                    let contents = load_cached_derivation(
+                        &path,
+                        self.backend,
+                        &mut self.remaining_bytes,
+                        &mut self.derivations,
+                    )?;
+                    let stored = derivation::parse(&contents)?;
+                    let fixed = stored
+                        .outputs
+                        .iter()
+                        .all(|(_, _, algorithm, _)| !algorithm.is_empty());
+                    let children = if fixed {
+                        Vec::new()
                     } else {
-                        name.clone()
-                    });
+                        stored
+                            .input_derivations
+                            .iter()
+                            .map(|(input, _)| {
+                                Ok(std::path::PathBuf::from(
+                                    std::str::from_utf8(input).map_err(io::Error::other)?,
+                                ))
+                            })
+                            .collect::<io::Result<Vec<_>>>()?
+                    };
+                    stack.push(Step::Complete(path, mask, stored, started));
+                    stack.extend(
+                        children
+                            .into_iter()
+                            .rev()
+                            .map(|child| Step::Enter(child, false)),
+                    );
+                }
+                Step::Complete(path, mask, stored, started) => {
+                    let key = (path.clone(), mask);
+                    let result = if stored
+                        .outputs
+                        .iter()
+                        .all(|(_, _, algorithm, _)| !algorithm.is_empty())
+                    {
+                        outputs::stored_fixed_hashes(&stored)?
+                    } else {
+                        let mut inputs =
+                            std::collections::BTreeMap::<String, BTreeSet<Vec<u8>>>::new();
+                        for (input, names) in &stored.input_derivations {
+                            let input_path = std::path::Path::new(
+                                std::str::from_utf8(input).map_err(io::Error::other)?,
+                            );
+                            let child = hashes
+                                .get(&(input_path.to_path_buf(), false))
+                                .ok_or_else(unsupported_request)?;
+                            let contents = self.derivations.get(input_path).unwrap();
+                            let fixed = derivation::parse(contents)?
+                                .outputs
+                                .iter()
+                                .all(|(_, _, algorithm, _)| !algorithm.is_empty());
+                            for name in names {
+                                let hash = child.get(name).ok_or_else(|| {
+                                    stored_load_error(StoredLoadFailurePhase::SelectedOutput)
+                                })?;
+                                inputs.entry(hash.clone()).or_default().insert(if fixed {
+                                    b"out".to_vec()
+                                } else {
+                                    name.clone()
+                                });
+                            }
+                        }
+                        let hash = outputs::hash_hex(&outputs::stored_hash(&stored, &inputs, mask));
+                        stored
+                            .outputs
+                            .iter()
+                            .map(|(name, _, _, _)| (name.clone(), hash.clone()))
+                            .collect()
+                    };
+                    visiting.remove(&path);
+                    tracing::debug!(event = "gateway.stored_graph.hash_completed", derivation_path = %path.display(), mask_outputs = mask, elapsed_us = started.elapsed().as_micros() as u64, known_derivations = known.len(), cached_hashes = hashes.len(), dependency_count = stored.input_derivations.len());
+                    hashes.insert(key, result);
                 }
             }
-            let hash = outputs::hash_hex(&outputs::stored_hash(&stored, &inputs, mask));
-            stored
-                .outputs
-                .iter()
-                .map(|(name, _, _, _)| (name.clone(), hash.clone()))
-                .collect()
-        };
-        visiting.remove(path);
-        tracing::debug!(event = "gateway.stored_graph.hash_completed", derivation_path = %path.display(), mask_outputs = mask, elapsed_us = started.elapsed().as_micros() as u64, known_derivations = known.len(), cached_hashes = hashes.len(), dependency_count = stored.input_derivations.len());
-        hashes.insert(key, result.clone());
-        Ok(result)
+        }
+        hashes
+            .get(&(path.to_path_buf(), mask))
+            .cloned()
+            .ok_or_else(unsupported_request)
     }
 
     fn visit(&mut self, path: &std::path::Path) -> io::Result<()> {
+        enum Step {
+            Enter(std::path::PathBuf),
+            Dependency(Vec<u8>, Vec<Vec<u8>>),
+            Complete(BuildRequest, std::time::Instant),
+        }
+        let mut stack = vec![Step::Enter(path.to_path_buf())];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Complete(request, started) => {
+                    self.visiting.remove(request.derivation_path());
+                    self.completed.insert(request.derivation_path().to_vec());
+                    tracing::debug!(event = "gateway.stored_graph.visit_completed", derivation_path = %String::from_utf8_lossy(request.derivation_path()), elapsed_us = started.elapsed().as_micros() as u64, completed = self.completed.len(), active_depth = self.visiting.len(), input_count = request.input_sources.len());
+                    self.builds.push(request);
+                }
+                Step::Dependency(input_path, output_names) => {
+                    let input_path =
+                        std::path::Path::new(std::str::from_utf8(&input_path).map_err(|_| {
+                            stored_load_error(StoredLoadFailurePhase::DependencyPath)
+                        })?);
+                    if self.dependency_missing(input_path, output_names)? {
+                        stack.push(Step::Enter(input_path.to_path_buf()));
+                    }
+                }
+                Step::Enter(path) => {
+                    if let Some((request, inputs, started)) = self.enter(&path)? {
+                        stack.push(Step::Complete(request, started));
+                        stack.extend(
+                            inputs
+                                .into_iter()
+                                .rev()
+                                .map(|(path, names)| Step::Dependency(path, names)),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enter(
+        &mut self,
+        path: &std::path::Path,
+    ) -> io::Result<Option<(BuildRequest, StoredInputs, std::time::Instant)>> {
         let key = path.as_os_str().as_encoded_bytes().to_vec();
         if self.completed.contains(&key) {
             tracing::debug!(event = "gateway.stored_graph.visit_deduplicated", derivation_path = %path.display());
-            return Ok(());
+            return Ok(None);
         }
         let started = std::time::Instant::now();
         let nodes = self.completed.len() + self.visiting.len();
@@ -354,62 +447,57 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             &mut self.remaining_bytes,
             &mut self.derivations,
         )?;
-        for (input_path, output_names) in inputs {
-            let input_path = std::path::Path::new(
-                std::str::from_utf8(&input_path)
-                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
-            );
-            let contents = load_cached_derivation(
-                input_path,
-                self.backend,
-                &mut self.remaining_bytes,
-                &mut self.derivations,
-            )?;
-            let input = derivation::parse(&contents).map_err(|error| {
+        Ok(Some((request, inputs, started)))
+    }
+
+    fn dependency_missing(
+        &mut self,
+        input_path: &std::path::Path,
+        output_names: Vec<Vec<u8>>,
+    ) -> io::Result<bool> {
+        let contents = load_cached_derivation(
+            input_path,
+            self.backend,
+            &mut self.remaining_bytes,
+            &mut self.derivations,
+        )?;
+        let input = derivation::parse(&contents).map_err(|error| {
                 tracing::warn!(event = "gateway.stored_dependency.rejected", derivation_path = %input_path.display(), diagnostic = %error, "stored dependency parsing failed");
                 stored_load_error(StoredLoadFailurePhase::DependencyParse)
             })?;
-            let mut missing = false;
-            for name in output_names {
-                let (_, output, _, _) = input
-                    .outputs
-                    .iter()
-                    .find(|(candidate, _, _, _)| candidate == &name)
-                    .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
-                let provisional_started = std::time::Instant::now();
-                let provisional = (self.provisional_output)(output)?;
-                tracing::debug!(
-                    event = "gateway.stored_graph.provisional_checked",
-                    elapsed_us = provisional_started.elapsed().as_micros() as u64,
-                    provisional
-                );
-                if provisional {
-                    missing = true;
-                    continue;
-                }
-                let output = std::path::Path::new(
-                    std::str::from_utf8(output)
-                        .map_err(|_| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?,
-                );
-                let validity_started = std::time::Instant::now();
-                let validity = self.backend.query_path_info(output);
-                tracing::debug!(event = "gateway.stored_graph.validity_checked", elapsed_us = validity_started.elapsed().as_micros() as u64, valid = validity.is_ok(), failure_kind = ?validity.as_ref().err().map(io::Error::kind));
-                match validity {
-                    Ok(_) => self.roots.retain(output.as_os_str().as_encoded_bytes())?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
-                    Err(error) => return Err(error),
-                }
+        let mut missing = false;
+        for name in output_names {
+            let (_, output, _, _) = input
+                .outputs
+                .iter()
+                .find(|(candidate, _, _, _)| candidate == &name)
+                .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
+            let provisional_started = std::time::Instant::now();
+            let provisional = (self.provisional_output)(output)?;
+            tracing::debug!(
+                event = "gateway.stored_graph.provisional_checked",
+                elapsed_us = provisional_started.elapsed().as_micros() as u64,
+                provisional
+            );
+            if provisional {
+                missing = true;
+                continue;
             }
-            self.dependency_decisions[usize::from(!missing)] += 1;
-            if missing {
-                self.visit(input_path)?;
+            let output = std::path::Path::new(
+                std::str::from_utf8(output)
+                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?,
+            );
+            let validity_started = std::time::Instant::now();
+            let validity = self.backend.query_path_info(output);
+            tracing::debug!(event = "gateway.stored_graph.validity_checked", elapsed_us = validity_started.elapsed().as_micros() as u64, valid = validity.is_ok(), failure_kind = ?validity.as_ref().err().map(io::Error::kind));
+            match validity {
+                Ok(_) => self.roots.retain(output.as_os_str().as_encoded_bytes())?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
+                Err(error) => return Err(error),
             }
         }
-        self.visiting.remove(&key);
-        self.completed.insert(key);
-        tracing::debug!(event = "gateway.stored_graph.visit_completed", derivation_path = %path.display(), elapsed_us = started.elapsed().as_micros() as u64, completed = self.completed.len(), active_depth = self.visiting.len(), input_count = request.input_sources.len());
-        self.builds.push(request);
-        Ok(())
+        self.dependency_decisions[usize::from(!missing)] += 1;
+        Ok(missing)
     }
 }
 

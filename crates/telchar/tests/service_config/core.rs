@@ -53,7 +53,7 @@ fn stored_build_limits_are_validated_and_require_restart() {
         fs::write(&path, format!("route_trivial_local = false\n{field} = 0\n")).unwrap();
         assert!(load(&environment).is_err());
     }
-    assert_eq!(default.stored_build_limits().maximum_depth(), 128);
+    assert_eq!(default.stored_build_limits().maximum_depth(), 256);
     for depth in [129, 4096, 1_000_000] {
         fs::write(
             &path,

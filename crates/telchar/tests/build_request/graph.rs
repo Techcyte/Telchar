@@ -170,9 +170,18 @@ fn admits_large_shared_graph_with_default_limits() {
 }
 
 #[test]
-fn admits_deep_graph_with_default_limits() {
+fn admits_deep_graph_with_configured_limits() {
     let count = 5_000;
-    let builds = load(&mut graph(count, true)).unwrap();
+    let (builds, realizations) = BuildRequest::load_stored_builds_with_realizations(
+        &[PathBuf::from(path(0))],
+        &mut graph(count, true),
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        telchar::build::StoredBuildLimits::new(50_000, 10_000, 512 * 1024 * 1024).unwrap(),
+        &mut |_| Ok(false),
+    )
+    .unwrap();
+    assert_eq!(realizations.len(), count);
     let expected = (0..count).rev().map(path).collect::<Vec<_>>();
     assert_eq!(
         builds
@@ -183,6 +192,26 @@ fn admits_deep_graph_with_default_limits() {
             .iter()
             .map(|path| path.as_bytes())
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn rejects_dependency_cycle_before_returning_graph() {
+    let mut store = graph(2, true);
+    let output = "/nix/store/11111111111111111111111111111111-node-1";
+    let contents = format!(
+        "Derive([(\"out\",\"{output}\",\"\",\"\")],[(\"{}\",[\"out\"])],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])",
+        path(0)
+    );
+    store
+        .0
+        .insert(PathBuf::from(path(1)), regular_nar(contents.as_bytes()));
+    let error = load(&mut store)
+        .map(|builds| builds.len())
+        .expect_err("cycle rejected");
+    assert_eq!(
+        telchar::build::stored_load_failure_phase(&error),
+        Some(telchar::build::StoredLoadFailurePhase::DependencyCycle)
     );
 }
 
@@ -422,9 +451,9 @@ fn graph_summaries_report_consumption_and_limits() {
         "nodes=3".to_owned(),
         "depth=3".to_owned(),
         format!("derivation_bytes={expected_bytes}"),
-        "node_limit=4096".to_owned(),
-        "depth_limit=128".to_owned(),
-        "byte_limit=67108864".to_owned(),
+        "node_limit=50000".to_owned(),
+        "depth_limit=256".to_owned(),
+        "byte_limit=536870912".to_owned(),
     ] {
         assert!(admitted.contains(&field), "missing {field}: {admitted}");
     }
@@ -454,7 +483,15 @@ fn admits_wide_graph_through_node_budget() {
 
 #[test]
 fn reports_node_budget_separately_from_parse_failure() {
-    let error = load(&mut graph(4097, false)).unwrap_err();
+    let error = BuildRequest::load_stored_builds(
+        Path::new(&path(0)),
+        &mut graph(4097, false),
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        telchar::build::StoredBuildLimits::new(4096, 256, 67108864).unwrap(),
+    )
+    .map(|builds| builds.len())
+    .expect_err("node limit rejects graph");
     assert_eq!(
         telchar::build::stored_load_failure_phase(&error)
             .unwrap()
@@ -490,7 +527,10 @@ fn reports_depth_budget_separately_from_parse_failure() {
             .as_str(),
         "dependency-depth-limit"
     );
-    let error = load(&mut graph(129, true)).unwrap_err();
+    assert_eq!(load(&mut graph(256, true)).unwrap().len(), 256);
+    let error = load(&mut graph(257, true))
+        .map(|builds| builds.len())
+        .expect_err("default depth limit rejects graph");
     assert_eq!(
         telchar::build::stored_load_failure_phase(&error)
             .unwrap()
