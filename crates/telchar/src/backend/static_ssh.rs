@@ -892,26 +892,57 @@ fn order_by_references<T, P: Ord + Clone>(
     references: impl Fn(&T) -> &[P],
     cycle_error: &'static str,
 ) -> io::Result<Vec<T>> {
-    let expected_paths = paths
+    let started = Instant::now();
+    let mut dependents = paths
         .iter()
-        .map(|entry| path(entry).clone())
+        .map(|entry| (path(entry).clone(), Vec::new()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut unresolved = vec![0_usize; paths.len()];
+    let mut reference_count = 0_usize;
+    for (index, entry) in paths.iter().enumerate() {
+        for reference in references(entry) {
+            reference_count += 1;
+            if reference != path(entry)
+                && let Some(dependents) = dependents.get_mut(reference)
+            {
+                dependents.push(index);
+                unresolved[index] += 1;
+            }
+        }
+    }
+    // The smallest original index is exactly the old first eligible pending entry,
+    // including when an earlier referrer becomes ready before an independent path.
+    let mut ready = unresolved
+        .iter()
+        .enumerate()
+        .filter_map(|(index, count)| (*count == 0).then_some(index))
         .collect::<std::collections::BTreeSet<_>>();
-    let mut pending = paths;
+    let mut pending = paths.into_iter().map(Some).collect::<Vec<_>>();
     let mut ordered = Vec::with_capacity(pending.len());
-    let mut imported = std::collections::BTreeSet::new();
-    while !pending.is_empty() {
-        let Some(index) = pending.iter().position(|entry| {
-            references(entry).iter().all(|reference| {
-                reference == path(entry)
-                    || !expected_paths.contains(reference)
-                    || imported.contains(reference)
-            })
-        }) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, cycle_error));
-        };
-        let entry = pending.remove(index);
-        imported.insert(path(&entry).clone());
+    while let Some(index) = ready.pop_first() {
+        let entry = pending[index].take().expect("ready entry is pending");
+        // Only the first import of a path releases its reverse edges. Repeated
+        // references each have a matching count and edge, so they balance too.
+        if let Some(dependents) = dependents.remove(path(&entry)) {
+            for dependent in dependents {
+                unresolved[dependent] -= 1;
+                if unresolved[dependent] == 0 {
+                    ready.insert(dependent);
+                }
+            }
+        }
         ordered.push(entry);
+    }
+    tracing::debug!(
+        event = "backend.static_ssh.references.ordered",
+        path_count = pending.len(),
+        reference_count,
+        ordered_count = ordered.len(),
+        duration_us = started.elapsed().as_micros(),
+        "static SSH reference ordering completed"
+    );
+    if ordered.len() != pending.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, cycle_error));
     }
     Ok(ordered)
 }
@@ -1285,6 +1316,72 @@ mod tests {
             error.to_string(),
             "static SSH build inputs contain a reference cycle"
         );
+    }
+
+    #[test]
+    fn reference_order_uses_first_eligible_original_index() {
+        let paths = vec![
+            (0, vec![0, 2, 2, 99]),
+            (1, vec![3]),
+            (2, vec![]),
+            (3, vec![]),
+        ];
+        let ordered =
+            order_by_references(paths, |entry| &entry.0, |entry| &entry.1, "cycle").unwrap();
+        assert_eq!(
+            ordered.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            [2, 0, 3, 1]
+        );
+    }
+
+    #[test]
+    fn reference_order_releases_duplicate_paths_only_once() {
+        let paths = vec![(0, vec![1, 1]), (1, vec![]), (1, vec![2]), (2, vec![])];
+        let ordered =
+            order_by_references(paths, |entry| &entry.0, |entry| &entry.1, "cycle").unwrap();
+        assert_eq!(
+            ordered.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            [1, 0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn reference_order_visits_each_entry_once_on_reverse_chain() {
+        let count = 5000;
+        let paths = (0..count)
+            .map(|index| {
+                (
+                    index,
+                    if index + 1 < count {
+                        vec![index + 1]
+                    } else {
+                        vec![]
+                    },
+                )
+            })
+            .collect();
+        let visits = std::cell::Cell::new(0_usize);
+        let started = Instant::now();
+        let ordered = order_by_references(
+            paths,
+            |entry| &entry.0,
+            |entry| {
+                visits.set(visits.get() + 1);
+                &entry.1
+            },
+            "cycle",
+        )
+        .unwrap();
+        eprintln!(
+            "reference_order reverse_chain nodes={count} reference_visits={} elapsed_us={}",
+            visits.get(),
+            started.elapsed().as_micros()
+        );
+        assert_eq!(
+            ordered.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            (0..count).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(visits.get(), count, "reference lists must not be rescanned");
     }
 
     #[test]
