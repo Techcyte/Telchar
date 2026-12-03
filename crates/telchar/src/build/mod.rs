@@ -228,8 +228,13 @@ struct MissingDependencies {
     edges: Vec<BTreeSet<usize>>,
     components: Vec<usize>,
     sizes: Vec<usize>,
+    dirty: bool,
     #[cfg(test)]
     validation_visits: usize,
+    #[cfg(test)]
+    validation_edges: usize,
+    #[cfg(test)]
+    validation_passes: usize,
 }
 
 impl MissingDependencies {
@@ -253,29 +258,18 @@ impl MissingDependencies {
         node
     }
 
-    fn insert(&mut self, parent: &std::path::Path, child: &std::path::Path) -> io::Result<()> {
+    fn insert(&mut self, parent: &std::path::Path, child: &std::path::Path) {
         let parent = self.node(parent);
         let child = self.node(child);
         if self.edges[parent].contains(&child) {
-            return Ok(());
+            return;
         }
         let mut parent_component = self.component(parent);
         let mut child_component = self.component(child);
-        // Joining distinct weak components cannot close a directed cycle. This keeps
-        // chains and trees linear without rescanning every prior frontier.
+        // Joining distinct weak components cannot close a directed cycle. Defer
+        // potentially cyclic edges to one shared pass over the resolved frontier.
         if parent_component == child_component {
-            let mut stack = vec![child];
-            let mut seen = BTreeSet::new();
-            while let Some(node) = stack.pop() {
-                #[cfg(test)]
-                { self.validation_visits += 1; }
-                if node == parent {
-                    return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
-                }
-                if seen.insert(node) {
-                    stack.extend(self.edges[node].iter().copied());
-                }
-            }
+            self.dirty = true;
         } else {
             if self.sizes[parent_component] < self.sizes[child_component] {
                 std::mem::swap(&mut parent_component, &mut child_component);
@@ -284,6 +278,57 @@ impl MissingDependencies {
             self.sizes[parent_component] += self.sizes[child_component];
         }
         self.edges[parent].insert(child);
+    }
+
+    fn validate_frontier(&mut self) -> Result<(), std::path::PathBuf> {
+        if !self.dirty {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.validation_passes += 1;
+        }
+        let mut colors = vec![0u8; self.edges.len()];
+        for root in 0..self.edges.len() {
+            if colors[root] != 0 {
+                continue;
+            }
+            colors[root] = 1;
+            #[cfg(test)]
+            {
+                self.validation_visits += 1;
+            }
+            let mut stack = vec![(root, self.edges[root].iter())];
+            while let Some((node, children)) = stack.last_mut() {
+                if let Some(&child) = children.next() {
+                    #[cfg(test)]
+                    {
+                        self.validation_edges += 1;
+                    }
+                    if colors[child] == 1 {
+                        return Err(self
+                            .paths
+                            .iter()
+                            .find(|(_, index)| **index == child)
+                            .expect("cycle node has a path")
+                            .0
+                            .clone());
+                    }
+                    if colors[child] == 0 {
+                        colors[child] = 1;
+                        #[cfg(test)]
+                        {
+                            self.validation_visits += 1;
+                        }
+                        stack.push((child, self.edges[child].iter()));
+                    }
+                } else {
+                    colors[*node] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        self.dirty = false;
         Ok(())
     }
 }
@@ -295,25 +340,64 @@ mod missing_dependencies_tests {
 
     #[test]
     fn shared_subgraph_validation_work_is_linear_per_frontier() {
-        let mut graph = MissingDependencies::default();
-        let tree_nodes = 255;
-        let fans = 255;
-        let path = |index| PathBuf::from(format!("node-{index}"));
-        for node in 1..=tree_nodes + fans {
-            graph.insert(&path(0), &path(node)).unwrap();
-        }
-        assert_eq!(graph.validation_visits, 0, "tree edges need no scan");
-        // Children before parents leaves a complete shared tree for every fan-in.
-        for node in (1..=tree_nodes).rev() {
-            for child in [node * 2, node * 2 + 1] {
-                if child <= tree_nodes { graph.insert(&path(node), &path(child)).unwrap(); }
+        for tree_nodes in [255, 24_999] {
+            let mut graph = MissingDependencies::default();
+            let fans = tree_nodes;
+            let path = |index| PathBuf::from(format!("node-{index}"));
+            for node in 1..=tree_nodes + fans {
+                graph.insert(&path(0), &path(node));
             }
+            graph.validate_frontier().unwrap();
+            assert_eq!(graph.validation_visits, 0, "tree edges need no scan");
+            // Children before parents leaves a complete shared tree for every fan-in.
+            for node in (1..=tree_nodes).rev() {
+                for child in [node * 2, node * 2 + 1] {
+                    if child <= tree_nodes {
+                        graph.insert(&path(node), &path(child));
+                    }
+                }
+            }
+            for fan in tree_nodes + 1..=tree_nodes + fans {
+                graph.insert(&path(fan), &path(1));
+            }
+            graph.validate_frontier().unwrap();
+            assert_eq!(graph.validation_passes, 1);
+            assert_eq!(
+                graph.validation_edges,
+                tree_nodes + fans + tree_nodes - 1 + fans
+            );
+            eprintln!(
+                "shared_frontier nodes={} node_visits={} edge_visits={} passes={}",
+                tree_nodes + fans + 1,
+                graph.validation_visits,
+                graph.validation_edges,
+                graph.validation_passes
+            );
+            assert!(
+                graph.validation_visits <= tree_nodes + fans + 1,
+                "shared frontier repeated node visits: {} for {} nodes",
+                graph.validation_visits,
+                tree_nodes + fans + 1
+            );
+            // No new resolved edges: no redundant second pass.
+            graph.validate_frontier().unwrap();
+            assert_eq!(graph.validation_passes, 1);
         }
-        for fan in tree_nodes + 1..=tree_nodes + fans {
-            graph.insert(&path(fan), &path(1)).unwrap();
+    }
+    #[test]
+    fn chain_frontiers_skip_validation_and_later_cycle_is_detected() {
+        let mut graph = MissingDependencies::default();
+        let path = |index| PathBuf::from(format!("node-{index}"));
+        for node in 0..5000 {
+            graph.insert(&path(node), &path(node + 1));
+            graph.validate_frontier().unwrap();
         }
-        assert!(graph.validation_visits <= tree_nodes + fans + 1,
-            "shared frontier repeated node visits: {} for {} nodes", graph.validation_visits, tree_nodes + fans + 1);
+        assert_eq!(graph.validation_passes, 0);
+        assert_eq!(graph.validation_visits, 0);
+        graph.insert(&path(5000), &path(0));
+        assert_eq!(graph.validate_frontier(), Err(path(0)));
+        assert_eq!(graph.validation_passes, 1);
+        assert_eq!(graph.validation_visits, 5001);
     }
 }
 
@@ -580,11 +664,15 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 self.failure_context =
                     Some((input_path.clone(), self.prepared.len(), self.peak_depth));
                 if self.dependency_missing(&input_path, names)? {
-                    missing.insert(&parent, &input_path)?;
+                    missing.insert(&parent, &input_path);
                     if !self.prepared.contains_key(&input_path) && seen.insert(input_path.clone()) {
                         frontier.push(input_path);
                     }
                 }
+            }
+            if let Err(path) = missing.validate_frontier() {
+                self.failure_context = Some((path, self.prepared.len(), self.peak_depth));
+                return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
             }
         }
         Ok(())
@@ -690,7 +778,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
 
     fn check_frontier(&mut self, inputs: &StoredInputs) -> io::Result<()> {
         let started = std::time::Instant::now();
-        let mut outputs = BTreeSet::new();
+        let mut outputs = std::collections::BTreeMap::new();
         for (path, names) in inputs {
             let path = std::path::Path::new(
                 std::str::from_utf8(path)
@@ -708,15 +796,21 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     .find(|(candidate, _, _, _)| candidate == name)
                     .ok_or_else(|| stored_load_error(StoredLoadFailurePhase::SelectedOutput))?;
                 if !self.checked_outputs.contains(output) {
-                    outputs.insert(output.clone());
+                    outputs.insert(output.clone(), path.to_path_buf());
                 }
             }
         }
-        let outputs = outputs.into_iter().collect::<Vec<_>>();
-        for batch in outputs.chunks(1024) {
+        let paths = outputs.keys().cloned().collect::<Vec<_>>();
+        for batch in paths.chunks(1024) {
+            if let Some((path, _, _)) = &mut self.failure_context {
+                *path = "unknown-output-batch".into();
+            }
             let querying = std::time::Instant::now();
             let valid = self.backend.query_valid_paths(batch)?;
             for output in batch {
+                if let Some((path, _, _)) = &mut self.failure_context {
+                    *path = outputs.get(output).ok_or_else(unsupported_request)?.clone();
+                }
                 if valid.contains(output) {
                     self.roots.retain(output)?;
                     self.valid_outputs.insert(output.clone());
@@ -785,11 +879,21 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     .ok_or_else(unsupported_request)?;
                 // Retain on the graph connection before the substitution connection can close.
                 self.roots.retain(output)?;
-                selected.insert(output.clone(), authority.expected_content_address());
+                selected.insert(
+                    output.clone(),
+                    (
+                        authority.expected_content_address(),
+                        input_path.to_path_buf(),
+                    ),
+                );
             }
         }
         let paths = selected.keys().cloned().collect::<Vec<_>>();
         for batch in paths.chunks(self.limits.read_workers) {
+            if let Some((path, _, _)) = &mut self.failure_context {
+                // A batch-level failure cannot identify an individual producer.
+                *path = "unknown-output-batch".into();
+            }
             let realized = (self.realize_outputs)(batch)?;
             if !realized.is_subset(&batch.iter().cloned().collect()) {
                 return Err(io::Error::new(
@@ -803,6 +907,11 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 .backend
                 .query_valid_paths(&realized.iter().cloned().collect::<Vec<_>>())?;
             for output in batch {
+                let (content_address, producer_path) =
+                    selected.get(output).ok_or_else(unsupported_request)?;
+                if let Some((path, _, _)) = &mut self.failure_context {
+                    *path = producer_path.clone();
+                }
                 if realized.contains(output)
                     && valid.contains(output)
                     && !(self.provisional_output)(output)?
@@ -811,10 +920,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                         std::path::Path::new(
                             std::str::from_utf8(output).map_err(io::Error::other)?,
                         ),
-                        selected
-                            .get(output)
-                            .ok_or_else(unsupported_request)?
-                            .as_deref(),
+                        content_address.as_deref(),
                         self.backend,
                     )?;
                     self.valid_outputs.insert(output.clone());
