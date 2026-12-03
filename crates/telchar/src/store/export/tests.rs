@@ -6,6 +6,43 @@ use std::net::Shutdown;
 use std::path::Path;
 
 #[test]
+fn parallel_derivation_readers_reuse_and_discard_their_own_streams() {
+    let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").expect("isolated canonical daemon socket");
+    let endpoint = super::GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();
+    let output = std::process::Command::new("nix-instantiate").args(["--expr", r#"derivation { name = "reader-stream"; system = builtins.currentSystem; builder = "/bin/sh"; }"#]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let paths = vec![path; 3];
+    let mut backend = super::GatewayStoreExportBackend::new(endpoint);
+    let first = backend.read_derivations(&paths).unwrap();
+    assert!(first.iter().all(Result::is_ok));
+    assert_eq!(backend.readers.len(), 3);
+    let handle = backend.readers[1]
+        .connection
+        .as_ref()
+        .unwrap()
+        .shutdown_handle()
+        .unwrap();
+    handle.shutdown(Shutdown::Both).unwrap();
+    let second = backend.read_derivations(&paths).unwrap();
+    assert!(second[0].is_ok());
+    assert!(second[1].is_err());
+    assert!(second[2].is_ok());
+    assert!(backend.readers[1].connection.is_none());
+    assert!(backend.readers[0].connection.is_some());
+    assert!(backend.readers[2].connection.is_some());
+    let recovered = backend.read_derivations(&paths).unwrap();
+    assert!(recovered.iter().all(Result::is_ok));
+    for (expected, actual) in first.into_iter().zip(recovered) {
+        assert_eq!(expected.unwrap(), actual.unwrap());
+    }
+}
+
+#[test]
 fn absent_path_preserves_consumed_daemon_connection() {
     let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").expect("isolated canonical daemon socket");
     let endpoint = super::GatewayStoreEndpoint::parse(&format!("unix://{socket}")).unwrap();

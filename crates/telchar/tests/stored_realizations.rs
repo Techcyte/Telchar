@@ -110,6 +110,49 @@ fn measures_real_store_graph_loading() {
             expected = Some((builds, realizations));
         }
     }
+    let barrier = std::sync::Barrier::new(3);
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            handles.push(scope.spawn(|| {
+                let mut export = GatewayStoreExportBackend::new(
+                    telchar::store::daemon::GatewayStoreEndpoint::parse(&format!(
+                        "unix://{socket}"
+                    ))
+                    .unwrap(),
+                );
+                let mut roots = export.temporary_roots().unwrap();
+                barrier.wait();
+                let started = std::time::Instant::now();
+                let builds = BuildRequest::load_stored_builds_many(
+                    std::slice::from_ref(&root),
+                    &mut export,
+                    roots.as_mut(),
+                    &targets,
+                    StoredBuildLimits::default(),
+                )
+                .unwrap();
+                eprintln!(
+                    "real-store concurrent=2 nodes={} workers=8 load_ms={}",
+                    builds.len(),
+                    started.elapsed().as_millis()
+                );
+                assert_eq!(builds.len(), 1002);
+                builds
+            }));
+        }
+        barrier.wait();
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results[0], results[1]);
+    });
+    eprintln!(
+        "real-store concurrent=2 total_ms={} realizations=false",
+        started.elapsed().as_millis()
+    );
 }
 
 #[test]
