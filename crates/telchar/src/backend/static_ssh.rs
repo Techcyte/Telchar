@@ -928,8 +928,8 @@ fn order_by_references<T, P: Ord + Clone>(
             }
         }
     }
-    // The smallest original index is exactly the old first eligible pending entry,
-    // including when an earlier referrer becomes ready before an independent path.
+    // Original-index priority selects the first eligible pending entry, including
+    // when an earlier referrer becomes ready before an independent path.
     let mut ready = unresolved
         .iter()
         .enumerate()
