@@ -885,35 +885,41 @@ impl BuildRequest {
             .into_iter()
             .filter(|path| !derivations.contains_key(path) && seen.insert(path.clone()))
             .collect::<Vec<_>>();
-        for batch in paths.chunks(read_workers) {
-            let started = std::time::Instant::now();
-            let results = backend.read_derivations(batch)?;
-            if results.len() != batch.len() {
-                return Err(stored_load_error(StoredLoadFailurePhase::DependencyExport));
-            }
-            for (path, contents) in batch.iter().zip(results) {
-                let contents = contents
+        let mut batches = paths.chunks(read_workers);
+        let mut pending = std::collections::BTreeMap::new();
+        for (input_derivation, output_names) in &stored.input_derivations {
+            let input_path = std::path::Path::new(
+                std::str::from_utf8(input_derivation)
+                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
+            );
+            if !derivations.contains_key(input_path) {
+                if !pending.contains_key(input_path) {
+                    let batch = batches.next().ok_or_else(unsupported_request)?;
+                    let started = std::time::Instant::now();
+                    let results = backend.read_derivations(batch)?;
+                    if results.len() != batch.len() {
+                        return Err(stored_load_error(StoredLoadFailurePhase::DependencyExport));
+                    }
+                    pending.extend(batch.iter().cloned().zip(results));
+                    tracing::debug!(
+                        event = "gateway.stored_graph.read_batch",
+                        paths = batch.len(),
+                        workers = read_workers,
+                        elapsed_us = started.elapsed().as_micros() as u64,
+                        remaining_bytes = *remaining_bytes
+                    );
+                }
+                let contents = pending
+                    .remove(input_path)
+                    .ok_or_else(unsupported_request)?
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyExport))?;
                 *remaining_bytes = remaining_bytes
                     .checked_sub(contents.len() as u64)
                     .ok_or_else(|| {
                         stored_load_error(StoredLoadFailurePhase::DerivationByteLimit)
                     })?;
-                derivations.insert(path.clone(), contents);
+                derivations.insert(input_path.to_owned(), contents);
             }
-            tracing::debug!(
-                event = "gateway.stored_graph.read_batch",
-                paths = batch.len(),
-                workers = read_workers,
-                elapsed_us = started.elapsed().as_micros() as u64,
-                remaining_bytes = *remaining_bytes
-            );
-        }
-        for (input_derivation, output_names) in &stored.input_derivations {
-            let input_path = std::path::Path::new(
-                std::str::from_utf8(input_derivation)
-                    .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
-            );
             let input_contents =
                 load_cached_derivation(input_path, backend, remaining_bytes, derivations).map_err(
                     |error| match stored_load_failure_phase(&error) {

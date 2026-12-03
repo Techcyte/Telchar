@@ -271,6 +271,33 @@ fn wide_valid_frontier_is_batched_without_loading_descendants() {
 }
 
 #[test]
+fn dependency_failures_follow_input_order_before_later_read_errors() {
+    for workers in [1, 8] {
+        let mut store = graph(3, false);
+        store
+            .0
+            .insert(PathBuf::from(path(1)), regular_nar(b"malformed"));
+        store.0.remove(&PathBuf::from(path(2)));
+        let error = BuildRequest::load_stored_builds(
+            Path::new(&path(0)),
+            &mut store,
+            &mut Roots,
+            &backends("x86_64-linux", &[]),
+            telchar::build::StoredBuildLimits::default()
+                .with_read_workers(workers)
+                .unwrap(),
+        )
+        .map(|builds| builds.len())
+        .expect_err("malformed first dependency rejected");
+        assert_eq!(
+            telchar::build::stored_load_failure_phase(&error),
+            Some(telchar::build::StoredLoadFailurePhase::DependencyParse),
+            "workers={workers}"
+        );
+    }
+}
+
+#[test]
 fn shared_pending_output_is_checked_once_per_load() {
     let mut store = graph(3, false);
     let output = "/nix/store/11111111111111111111111111111111-node-1";
