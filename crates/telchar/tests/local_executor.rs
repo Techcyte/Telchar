@@ -858,3 +858,118 @@ fn saturated_daemon_backlog_child() {
     );
     assert!(started.elapsed() < Duration::from_millis(700));
 }
+
+#[test]
+fn local_preparation_roots_then_freshly_checks_and_ensures_missing_inputs_in_order() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn word(stream: &mut UnixStream) -> u64 {
+        let mut bytes = [0; 8];
+        stream.read_exact(&mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    }
+    fn send(stream: &mut UnixStream, value: u64) {
+        stream.write_all(&value.to_le_bytes()).unwrap();
+    }
+    fn text(stream: &mut UnixStream, bytes: &[u8]) {
+        send(stream, bytes.len() as u64);
+        stream.write_all(bytes).unwrap();
+        stream
+            .write_all(&[0; 7][..(8 - bytes.len() % 8) % 8])
+            .unwrap();
+    }
+    fn read_text(stream: &mut UnixStream) -> Vec<u8> {
+        let length = word(stream) as usize;
+        let mut bytes = vec![0; length + (8 - length % 8) % 8];
+        stream.read_exact(&mut bytes).unwrap();
+        bytes.truncate(length);
+        bytes
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let inputs = (0..4)
+        .map(|i| format!("/nix/store/{i:032}-input").into_bytes())
+        .collect::<Vec<_>>();
+    let mut value = serde_json::to_value(admitted_request()).unwrap();
+    value["input_sources"] = serde_json::json!(inputs);
+    let build: BuildRequest = serde_json::from_value(value).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(word(&mut stream), nix_worker_protocol::CLIENT_WORKER_MAGIC);
+        word(&mut stream);
+        send(&mut stream, nix_worker_protocol::SERVER_WORKER_MAGIC);
+        send(
+            &mut stream,
+            nix_worker_protocol::LATEST_WORKER_VERSION.to_wire(),
+        );
+        assert_eq!(word(&mut stream), 0);
+        send(&mut stream, 0);
+        assert_eq!(word(&mut stream), 0);
+        assert_eq!(word(&mut stream), 0);
+        text(&mut stream, b"2.34.8");
+        send(&mut stream, 1);
+        send(&mut stream, nix_worker_protocol::STDERR_LAST);
+        for input in &inputs {
+            assert_eq!(word(&mut stream), 11, "root every input before querying");
+            assert_eq!(read_text(&mut stream), *input);
+            send(&mut stream, nix_worker_protocol::STDERR_LAST);
+            send(&mut stream, 1);
+        }
+        assert_eq!(word(&mut stream), 31, "perform a fresh validity query");
+        assert_eq!(word(&mut stream), inputs.len() as u64);
+        for input in &inputs {
+            assert_eq!(read_text(&mut stream), *input);
+        }
+        assert_eq!(word(&mut stream), 0, "do not substitute in validity query");
+        send(&mut stream, nix_worker_protocol::STDERR_LAST);
+        send(&mut stream, 2);
+        // A reply need not follow request order.
+        text(&mut stream, &inputs[2]);
+        text(&mut stream, &inputs[0]);
+        for input in [&inputs[1], &inputs[3]] {
+            assert_eq!(
+                word(&mut stream),
+                10,
+                "ensure only missing paths, in request order"
+            );
+            assert_eq!(read_text(&mut stream), *input);
+            send(&mut stream, nix_worker_protocol::STDERR_LAST);
+            send(&mut stream, 1);
+        }
+        for input in &inputs {
+            assert_eq!(word(&mut stream), 11, "build connection refreshes roots");
+            assert_eq!(read_text(&mut stream), *input);
+            send(&mut stream, nix_worker_protocol::STDERR_LAST);
+            send(&mut stream, 1);
+        }
+        assert_eq!(word(&mut stream), 31, "recheck after ensure_path");
+        assert_eq!(word(&mut stream), inputs.len() as u64);
+        for input in &inputs {
+            assert_eq!(read_text(&mut stream), *input);
+        }
+        assert_eq!(word(&mut stream), 0);
+        send(&mut stream, nix_worker_protocol::STDERR_LAST);
+        // An input disappeared after preparation. Reject before SetOptions/build.
+        send(&mut stream, 3);
+        for input in &inputs[..3] {
+            text(&mut stream, input);
+        }
+        let mut byte = [0];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+    });
+    let execution =
+        BuildExecution::new("input-preparation", &build, Duration::from_secs(5)).unwrap();
+    let mut executor = GatewayStoreExecutor::new(
+        GatewayStoreEndpoint::parse(&format!("unix://{}", socket.display())).unwrap(),
+    );
+    let error = executor.execute(&execution).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), "prepared build input is unavailable");
+    server.join().unwrap();
+}

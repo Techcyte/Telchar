@@ -135,16 +135,31 @@ impl GatewayStoreExecutor {
                         },
                         &mut || shutdown.lock().unwrap_or_else(|p| p.into_inner()).stopped,
                     )?;
+                    let inputs_started = Instant::now();
                     for path in request.build().input_sources() {
                         connection.add_temporary_root(path)?;
                     }
                     let valid =
                         connection.query_valid_paths(request.build().input_sources(), false)?;
+                    let valid = valid
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let mut ensured_count = 0_usize;
                     for path in request.build().input_sources() {
-                        if !valid.contains(path) {
+                        if !valid.contains(path.as_slice()) {
                             connection.ensure_path(path)?;
+                            ensured_count += 1;
                         }
                     }
+                    tracing::debug!(
+                        event = "backend.local.inputs.prepared",
+                        path_count = request.build().input_sources().len(),
+                        valid_count = valid.len(),
+                        ensured_count,
+                        duration_us = inputs_started.elapsed().as_micros(),
+                        "local build inputs prepared"
+                    );
                     connection.build_derivation_with_policy(
                         &daemon_request,
                         request.output_substitution(),

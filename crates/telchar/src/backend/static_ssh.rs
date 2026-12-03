@@ -594,7 +594,14 @@ fn execute_remote_build(
         remote.add_temporary_root(path)?;
     }
     let valid = remote.query_valid_paths(&closure_paths, false)?;
-    if closure_paths.iter().any(|path| !valid.contains(path)) {
+    let valid = valid
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<std::collections::BTreeSet<_>>();
+    if closure_paths
+        .iter()
+        .any(|path| !valid.contains(path.as_slice()))
+    {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "prepared SSH input is unavailable",
@@ -680,6 +687,7 @@ fn select_remote_inputs(
     active: &std::sync::Mutex<pool::ActiveConnection>,
     closure: &[crate::store::closure::ClosurePath],
 ) -> io::Result<Vec<crate::store::closure::ClosurePath>> {
+    let started = Instant::now();
     let closure_paths = closure
         .iter()
         .map(|path| path.store_path.as_bytes().to_vec())
@@ -693,6 +701,7 @@ fn select_remote_inputs(
         .expect("connected worker");
     let missing = remote.query_missing(&closure_paths)?;
     let mut inputs = select_missing_inputs(closure, &missing)?;
+    let missing_count = inputs.len();
     if config.input_source() == crate::service::config::InputSource::Substituters
         && !inputs.is_empty()
     {
@@ -723,11 +732,12 @@ fn select_remote_inputs(
             .expect("connected worker");
         let valid = remote.query_valid_paths(&paths, false)?;
         crate::store::input_source::validate_valid_paths(&paths, &valid)?;
+        let valid = valid
+            .iter()
+            .map(Vec::as_slice)
+            .collect::<std::collections::BTreeSet<_>>();
         inputs.retain(|path| {
-            if valid
-                .iter()
-                .any(|valid| valid == path.store_path.as_bytes())
-            {
+            if valid.contains(path.store_path.as_bytes()) {
                 crate::service::metrics::input_supplied(
                     "static_ssh",
                     config.target().name(),
@@ -740,6 +750,14 @@ fn select_remote_inputs(
             }
         });
     }
+    tracing::debug!(
+        event = "backend.static_ssh.inputs.selected",
+        path_count = closure.len(),
+        missing_count,
+        gateway_count = inputs.len(),
+        duration_us = started.elapsed().as_micros(),
+        "static SSH input selection completed"
+    );
     Ok(inputs)
 }
 
@@ -1343,6 +1361,46 @@ mod tests {
             ordered.iter().map(|entry| entry.0).collect::<Vec<_>>(),
             [1, 0, 2, 1]
         );
+    }
+
+    #[test]
+    fn reference_order_matches_first_eligible_scan_for_all_three_path_graphs() {
+        for edges in 0..(1 << 9) {
+            let paths = (0..3)
+                .map(|index| {
+                    (
+                        index,
+                        (0..3)
+                            .filter(|reference| edges & (1 << (3 * index + reference)) != 0)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut pending = paths.clone();
+            let mut imported = Vec::new();
+            while let Some(index) = pending.iter().position(|(path, references)| {
+                references
+                    .iter()
+                    .all(|reference| reference == path || imported.contains(reference))
+            }) {
+                imported.push(pending.remove(index).0);
+            }
+            let actual = order_by_references(paths, |entry| &entry.0, |entry| &entry.1, "cycle");
+            if pending.is_empty() {
+                assert_eq!(
+                    actual
+                        .unwrap()
+                        .iter()
+                        .map(|entry| entry.0)
+                        .collect::<Vec<_>>(),
+                    imported
+                );
+            } else {
+                let error = actual.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(error.to_string(), "cycle");
+            }
+        }
     }
 
     #[test]

@@ -251,10 +251,14 @@ impl GatewayStoreConnection {
             self.add_temporary_root(path)?;
         }
         let valid = self.query_valid_paths(request.input_sources, false)?;
+        let valid = valid
+            .iter()
+            .map(Vec::as_slice)
+            .collect::<std::collections::BTreeSet<_>>();
         if request
             .input_sources
             .iter()
-            .any(|path| !valid.contains(path))
+            .any(|path| !valid.contains(path.as_slice()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
