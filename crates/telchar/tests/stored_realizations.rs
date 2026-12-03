@@ -35,6 +35,84 @@ fn fields(input: &mut impl Read) {
 }
 
 #[test]
+#[ignore = "local real-store loading benchmark; run inside disposable canonical store"]
+fn measures_real_store_graph_loading() {
+    use telchar::store::export::{GatewayStoreExportBackend, StoreExportBackend};
+    let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
+    let expression = r#"let
+        leaf = derivation { name = "load-shared"; system = builtins.currentSystem; builder = "/bin/sh"; };
+        nodes = builtins.genList (i: derivation { name = "load-node-${toString i}"; system = builtins.currentSystem; builder = "/bin/sh"; inherit leaf; }) 1000;
+        in derivation { name = "load-root"; system = builtins.currentSystem; builder = "/bin/sh"; inherit nodes; }"#;
+    let output = Command::new("nix-instantiate")
+        .args(["--expr", expression])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let system = Command::new("nix-instantiate")
+        .args(["--eval", "--expr", "builtins.currentSystem"])
+        .output()
+        .unwrap();
+    assert!(system.status.success());
+    let system = String::from_utf8(system.stdout).unwrap();
+    let targets = [BackendTarget::new(
+        "local",
+        BackendKind::Local,
+        system.trim().trim_matches('"'),
+        [] as [&str; 0],
+    )
+    .unwrap()];
+    let mut expected = None;
+    for workers in [1, 8] {
+        let mut export = GatewayStoreExportBackend::new(
+            telchar::store::daemon::GatewayStoreEndpoint::parse(&format!("unix://{socket}"))
+                .unwrap(),
+        );
+        let mut roots = export.temporary_roots().unwrap();
+        let started = std::time::Instant::now();
+        let (builds, realizations) = BuildRequest::load_stored_builds_with_realizations(
+            std::slice::from_ref(&root),
+            &mut export,
+            roots.as_mut(),
+            &targets,
+            StoredBuildLimits::default()
+                .with_read_workers(workers)
+                .unwrap(),
+            &mut |_| Ok(false),
+        )
+        .unwrap();
+        eprintln!(
+            "real-store nodes={} edges=2001 workers={workers} load_ms={}",
+            builds.len(),
+            started.elapsed().as_millis()
+        );
+        assert_eq!(builds.len(), 1002);
+        let realizations = realizations
+            .into_iter()
+            .map(|(path, outputs)| {
+                (
+                    path,
+                    outputs
+                        .into_iter()
+                        .map(|output| (output.id().to_owned(), output.path().to_owned()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if let Some((expected_builds, expected_realizations)) = &expected {
+            assert_eq!(&builds, expected_builds);
+            assert_eq!(&realizations, expected_realizations);
+        } else {
+            expected = Some((builds, realizations));
+        }
+    }
+}
+
+#[test]
 fn stored_graph_realizations_match_pinned_daemon() {
     let socket = std::env::var("NIX_DAEMON_SOCKET_PATH").unwrap();
     for fixed in [false, true] {

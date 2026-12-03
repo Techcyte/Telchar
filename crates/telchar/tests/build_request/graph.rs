@@ -5,7 +5,7 @@ use super::*;
 use telchar::store::export::{StoreExportBackend, StoreExportRequest, TemporaryRoots};
 use telchar::store::promotion::RegisteredPathInfo;
 
-struct Store(BTreeMap<PathBuf, Vec<u8>>, usize, usize, usize);
+struct Store(BTreeMap<PathBuf, Vec<u8>>, usize, usize, usize, Vec<usize>);
 
 impl StoreExportBackend for Store {
     fn store_uri(&self) -> &str {
@@ -41,6 +41,16 @@ impl StoreExportBackend for Store {
                     .contains_key(Path::new(std::str::from_utf8(path).unwrap()))
             })
             .cloned()
+            .collect())
+    }
+
+    fn read_derivations(&mut self, paths: &[PathBuf]) -> io::Result<Vec<io::Result<Vec<u8>>>> {
+        self.4.push(paths.len());
+        Ok(paths
+            .iter()
+            .map(|path| {
+                telchar::store::export::load_stored_derivation(path, 16 * 1024 * 1024, self)
+            })
             .collect())
     }
 
@@ -91,7 +101,7 @@ fn graph(count: usize, chain: bool) -> Store {
         );
         paths.insert(PathBuf::from(path(index)), regular_nar(contents.as_bytes()));
     }
-    Store(paths, 0, 0, 0)
+    Store(paths, 0, 0, 0, Vec::new())
 }
 
 fn load(store: &mut Store) -> io::Result<Vec<BuildRequest>> {
@@ -228,6 +238,23 @@ fn rejects_dependency_cycle_before_returning_graph() {
         telchar::build::stored_load_failure_phase(&error),
         Some(telchar::build::StoredLoadFailurePhase::DependencyCycle)
     );
+}
+
+#[test]
+fn dependency_read_batches_obey_configured_worker_count() {
+    let mut store = graph(20, false);
+    let builds = BuildRequest::load_stored_builds(
+        Path::new(&path(0)),
+        &mut store,
+        &mut Roots,
+        &backends("x86_64-linux", &[]),
+        telchar::build::StoredBuildLimits::default()
+            .with_read_workers(3)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(builds.len(), 20);
+    assert_eq!(store.4, vec![3, 3, 3, 3, 3, 3, 1]);
 }
 
 #[test]

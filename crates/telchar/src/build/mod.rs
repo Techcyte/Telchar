@@ -865,6 +865,9 @@ impl BuildRequest {
         for batch in paths.chunks(read_workers) {
             let started = std::time::Instant::now();
             let results = backend.read_derivations(batch)?;
+            if results.len() != batch.len() {
+                return Err(stored_load_error(StoredLoadFailurePhase::DependencyExport));
+            }
             for (path, contents) in batch.iter().zip(results) {
                 let contents = contents
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyExport))?;
