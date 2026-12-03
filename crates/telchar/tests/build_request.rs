@@ -12,6 +12,9 @@ use nix_worker_protocol::{
 use telchar::backend::{BackendKind, BackendTarget};
 use telchar::build::BuildRequest;
 
+#[path = "build_request/cache_boundary.rs"]
+mod cache_boundary;
+
 #[path = "build_request/graph.rs"]
 mod graph;
 #[path = "build_request/substitution.rs"]
