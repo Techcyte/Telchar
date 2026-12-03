@@ -221,6 +221,69 @@ pub type StoredRealizations =
 
 type RealizeSelectedOutputs<'a> = dyn FnMut(&[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> + 'a;
 
+// Only resolved missing edges belong here: valid selected outputs cut the graph.
+#[derive(Default)]
+struct MissingDependencies {
+    paths: std::collections::BTreeMap<std::path::PathBuf, usize>,
+    edges: Vec<BTreeSet<usize>>,
+    components: Vec<usize>,
+    sizes: Vec<usize>,
+}
+
+impl MissingDependencies {
+    fn node(&mut self, path: &std::path::Path) -> usize {
+        if let Some(index) = self.paths.get(path) {
+            return *index;
+        }
+        let index = self.edges.len();
+        self.paths.insert(path.to_path_buf(), index);
+        self.edges.push(BTreeSet::new());
+        self.components.push(index);
+        self.sizes.push(1);
+        index
+    }
+
+    fn component(&mut self, mut node: usize) -> usize {
+        while self.components[node] != node {
+            self.components[node] = self.components[self.components[node]];
+            node = self.components[node];
+        }
+        node
+    }
+
+    fn insert(&mut self, parent: &std::path::Path, child: &std::path::Path) -> io::Result<()> {
+        let parent = self.node(parent);
+        let child = self.node(child);
+        if self.edges[parent].contains(&child) {
+            return Ok(());
+        }
+        let mut parent_component = self.component(parent);
+        let mut child_component = self.component(child);
+        // Joining distinct weak components cannot close a directed cycle. This keeps
+        // chains and trees linear without rescanning every prior frontier.
+        if parent_component == child_component {
+            let mut stack = vec![child];
+            let mut seen = BTreeSet::new();
+            while let Some(node) = stack.pop() {
+                if node == parent {
+                    return Err(stored_load_error(StoredLoadFailurePhase::DependencyCycle));
+                }
+                if seen.insert(node) {
+                    stack.extend(self.edges[node].iter().copied());
+                }
+            }
+        } else {
+            if self.sizes[parent_component] < self.sizes[child_component] {
+                std::mem::swap(&mut parent_component, &mut child_component);
+            }
+            self.components[child_component] = parent_component;
+            self.sizes[parent_component] += self.sizes[child_component];
+        }
+        self.edges[parent].insert(child);
+        Ok(())
+    }
+}
+
 struct StoredBuilds<'a, B: ?Sized> {
     backend: &'a mut B,
     roots: &'a mut dyn crate::store::export::TemporaryRoots,
@@ -237,6 +300,7 @@ struct StoredBuilds<'a, B: ?Sized> {
     visiting: BTreeSet<Vec<u8>>,
     completed: BTreeSet<Vec<u8>>,
     builds: Vec<BuildRequest>,
+    failure_context: Option<(std::path::PathBuf, usize, usize)>,
     prepared: std::collections::BTreeMap<std::path::PathBuf, (BuildRequest, StoredInputs)>,
     provisional_output: &'a mut dyn FnMut(&[u8]) -> io::Result<bool>,
     output_substitution: crate::service::config::OutputSubstitution,
@@ -248,11 +312,11 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         let started = std::time::Instant::now();
         let span = tracing::debug_span!("gateway.stored_graph.load", target_count = paths.len());
         let _entered = span.enter();
-        self.prepare_frontiers(paths)?;
+        self.prepare_frontiers(paths)
+            .inspect_err(|error| self.report_failure(error))?;
         for path in paths {
-            self.visit(path).inspect_err(|error| {
-            tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes = self.completed.len() + self.visiting.len(), depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
-        })?;
+            self.visit(path)
+                .inspect_err(|error| self.report_failure(error))?;
             let peak_memory_estimate_bytes = self.memory_estimate();
             tracing::info!(event = "gateway.stored_graph.admitted", derivation_path = %path.display(), nodes = self.completed.len(), derivations_visited = self.completed.len(), derivations_pruned = self.pruned.len(), load_time_ms = started.elapsed().as_millis() as u64, peak_memory_estimate_bytes, depth = self.peak_depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admitted");
         }
@@ -273,6 +337,14 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             .build()
             .record(started.elapsed().as_secs_f64(), &[]);
         Ok(std::mem::take(&mut self.builds))
+    }
+
+    fn report_failure(&self, error: &io::Error) {
+        let (path, nodes, depth) = self
+            .failure_context
+            .as_ref()
+            .expect("graph operation context");
+        tracing::warn!(event = "gateway.stored_graph.failed", phase = stored_load_failure_phase(error).map(StoredLoadFailurePhase::as_str).unwrap_or("unknown"), derivation_path = %path.display(), nodes, depth, derivation_bytes = self.limits.maximum_bytes - self.remaining_bytes, node_limit = self.limits.maximum_nodes, depth_limit = self.limits.maximum_depth, byte_limit = self.limits.maximum_bytes, "stored dependency graph admission failed");
     }
 
     fn memory_estimate(&self) -> u64 {
@@ -420,9 +492,12 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         if self.output_substitution == crate::service::config::OutputSubstitution::ForceOff {
             return Ok(());
         }
+        let mut missing = MissingDependencies::default();
         let mut frontier = paths.to_vec();
         let mut depth = 0;
         while !frontier.is_empty() {
+            self.failure_context =
+                Some((frontier[0].clone(), self.prepared.len(), self.peak_depth));
             if depth >= self.limits.maximum_depth {
                 return Err(stored_load_error(
                     StoredLoadFailurePhase::DependencyDepthLimit,
@@ -430,15 +505,19 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
             }
             depth += 1;
             let mut inputs = Vec::new();
+            let mut parents = Vec::new();
             for path in frontier {
                 if self.prepared.contains_key(&path) {
                     continue;
                 }
+                self.failure_context = Some((path.clone(), self.prepared.len(), self.peak_depth));
                 if self.prepared.len() >= self.limits.maximum_nodes {
                     return Err(stored_load_error(
                         StoredLoadFailurePhase::DependencyNodeLimit,
                     ));
                 }
+                self.peak_depth = self.peak_depth.max(depth);
+                self.failure_context = Some((path.clone(), self.prepared.len(), self.peak_depth));
                 self.roots.retain(path.as_os_str().as_encoded_bytes())?;
                 let (request, dependencies) = BuildRequest::load_stored_with_inputs(
                     &path,
@@ -447,23 +526,31 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     &mut self.remaining_bytes,
                     &mut self.derivations,
                     self.limits.read_workers,
+                    &mut self
+                        .failure_context
+                        .as_mut()
+                        .expect("graph operation context")
+                        .0,
                 )?;
+                parents.extend(std::iter::repeat_n(path.clone(), dependencies.len()));
                 inputs.extend(dependencies.iter().cloned());
                 self.prepared.insert(path, (request, dependencies));
             }
             self.check_frontier(&inputs)?;
             frontier = Vec::new();
             let mut seen = BTreeSet::new();
-            for (path, names) in inputs {
+            for (parent, (path, names)) in parents.into_iter().zip(inputs) {
                 let input_path = std::path::PathBuf::from(
                     std::str::from_utf8(&path)
                         .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
                 );
-                if self.dependency_missing(&input_path, names)?
-                    && !self.prepared.contains_key(&input_path)
-                    && seen.insert(input_path.clone())
-                {
-                    frontier.push(input_path);
+                self.failure_context =
+                    Some((input_path.clone(), self.prepared.len(), self.peak_depth));
+                if self.dependency_missing(&input_path, names)? {
+                    missing.insert(&parent, &input_path)?;
+                    if !self.prepared.contains_key(&input_path) && seen.insert(input_path.clone()) {
+                        frontier.push(input_path);
+                    }
                 }
             }
         }
@@ -490,6 +577,11 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                         std::path::Path::new(std::str::from_utf8(&input_path).map_err(|_| {
                             stored_load_error(StoredLoadFailurePhase::DependencyPath)
                         })?);
+                    self.failure_context = Some((
+                        input_path.to_path_buf(),
+                        self.completed.len() + self.visiting.len(),
+                        self.peak_depth,
+                    ));
                     if self.dependency_missing(input_path, output_names)? {
                         stack.push(Step::Enter(input_path.to_path_buf()));
                     }
@@ -522,6 +614,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         let started = std::time::Instant::now();
         let nodes = self.completed.len() + self.visiting.len();
         let depth = self.visiting.len();
+        self.failure_context = Some((path.to_path_buf(), nodes, self.peak_depth));
         let failure = if self.visiting.contains(&key) {
             Some(StoredLoadFailurePhase::DependencyCycle)
         } else if depth >= self.limits.maximum_depth {
@@ -537,6 +630,7 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
         }
         self.visiting.insert(key.clone());
         self.peak_depth = self.peak_depth.max(self.visiting.len());
+        self.failure_context = Some((path.to_path_buf(), nodes + 1, self.peak_depth));
         self.roots.retain(&key)?;
         let (request, inputs) = match self.prepared.remove(path) {
             Some(prepared) => prepared,
@@ -548,6 +642,11 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                     &mut self.remaining_bytes,
                     &mut self.derivations,
                     self.limits.read_workers,
+                    &mut self
+                        .failure_context
+                        .as_mut()
+                        .expect("graph operation context")
+                        .0,
                 )?;
                 self.check_frontier(&loaded.1)?;
                 loaded
@@ -564,6 +663,9 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 std::str::from_utf8(path)
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
             );
+            if let Some((context_path, _, _)) = &mut self.failure_context {
+                *context_path = path.to_path_buf();
+            }
             let contents = self.derivations.get(path).ok_or_else(unsupported_request)?;
             let stored = derivation::parse(contents)?;
             for name in names {
@@ -614,6 +716,9 @@ impl<B: crate::store::export::StoreExportBackend + ?Sized> StoredBuilds<'_, B> {
                 std::str::from_utf8(path)
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
             );
+            if let Some((context_path, _, _)) = &mut self.failure_context {
+                *context_path = input_path.to_path_buf();
+            }
             let contents = self
                 .derivations
                 .get(input_path)
@@ -832,6 +937,7 @@ impl BuildRequest {
             &mut (64 * 1024 * 1024),
             &mut Default::default(),
             StoredBuildLimits::default().read_workers,
+            &mut derivation_path.to_path_buf(),
         )
         .map(|(request, _)| request)
     }
@@ -871,6 +977,7 @@ impl BuildRequest {
             completed: BTreeSet::new(),
             builds: Vec::new(),
             prepared: Default::default(),
+            failure_context: None,
             dependency_decisions: [0; 2],
             pending_outputs: BTreeSet::new(),
             valid_outputs: BTreeSet::new(),
@@ -952,6 +1059,7 @@ impl BuildRequest {
             completed: BTreeSet::new(),
             builds: Vec::new(),
             prepared: Default::default(),
+            failure_context: None,
             dependency_decisions: [0; 2],
             pending_outputs: BTreeSet::new(),
             valid_outputs: BTreeSet::new(),
@@ -1026,7 +1134,9 @@ impl BuildRequest {
         remaining_bytes: &mut u64,
         derivations: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
         read_workers: usize,
+        failure_path: &mut std::path::PathBuf,
     ) -> io::Result<(Self, StoredInputs)> {
+        *failure_path = derivation_path.to_path_buf();
         let contents =
             load_cached_derivation(derivation_path, backend, remaining_bytes, derivations)
                 .map_err(|error| match stored_load_failure_phase(&error) {
@@ -1073,6 +1183,7 @@ impl BuildRequest {
                 std::str::from_utf8(input_derivation)
                     .map_err(|_| stored_load_error(StoredLoadFailurePhase::DependencyPath))?,
             );
+            *failure_path = input_path.to_path_buf();
             if !derivations.contains_key(input_path) {
                 if !pending.contains_key(input_path) {
                     let batch = batches.next().ok_or_else(unsupported_request)?;
@@ -1122,6 +1233,7 @@ impl BuildRequest {
                 request.input_sources.push(output_path);
             }
         }
+        *failure_path = derivation_path.to_path_buf();
         request.input_sources.sort();
         request.input_sources.dedup();
         request

@@ -209,13 +209,16 @@ fn admits_large_shared_graph_with_default_limits() {
 #[test]
 fn admits_deep_graph_with_configured_limits() {
     let count = 5_000;
-    let (builds, realizations) = BuildRequest::load_stored_builds_with_realizations(
+    let (builds, realizations, _) = BuildRequest::load_stored_builds_with_output_realization(
         &[PathBuf::from(path(0))],
         &mut graph(count, true),
         &mut Roots,
         &backends("x86_64-linux", &[]),
         telchar::build::StoredBuildLimits::new(50_000, 10_000, 512 * 1024 * 1024).unwrap(),
         &mut |_| Ok(false),
+        false,
+        telchar::service::config::OutputSubstitution::ForceOn,
+        &mut |_| Ok(Default::default()),
     )
     .unwrap();
     assert_eq!(realizations.len(), count);
@@ -782,33 +785,126 @@ fn reports_depth_budget_separately_from_parse_failure() {
 
 #[test]
 fn preparation_failures_emit_one_detailed_graph_summary() {
+    const CHILD: &str = "TELCHAR_PREPARATION_SUMMARY_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "graph::preparation_failures_emit_one_detailed_graph_summary",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "summary subprocess failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     use telchar::build::{StoredBuildLimits, StoredLoadFailurePhase, stored_load_failure_phase};
     use telchar::service::config::OutputSubstitution;
+    let fixture = graph(3, true);
+    let root_bytes = telchar::store::nar::read_regular_nar(
+        fixture.0.get(&PathBuf::from(path(0))).unwrap().as_slice(),
+        1048576,
+    )
+    .unwrap()
+    .len() as u64;
     for (limits, phase, failed_path, nodes, depth) in [
-        (StoredBuildLimits::new(2, 128, 67108864).unwrap(), StoredLoadFailurePhase::DependencyNodeLimit, path(2), 2, 2),
-        (StoredBuildLimits::new(10, 2, 67108864).unwrap(), StoredLoadFailurePhase::DependencyDepthLimit, path(2), 2, 2),
-        (StoredBuildLimits::new(10, 128, 10).unwrap(), StoredLoadFailurePhase::DerivationByteLimit, path(0), 0, 1),
+        (
+            StoredBuildLimits::new(2, 128, 67108864).unwrap(),
+            StoredLoadFailurePhase::DependencyNodeLimit,
+            path(2),
+            2,
+            2,
+        ),
+        (
+            StoredBuildLimits::new(10, 2, 67108864).unwrap(),
+            StoredLoadFailurePhase::DependencyDepthLimit,
+            path(2),
+            2,
+            2,
+        ),
+        (
+            StoredBuildLimits::new(10, 128, root_bytes + 1).unwrap(),
+            StoredLoadFailurePhase::DerivationByteLimit,
+            path(1),
+            0,
+            1,
+        ),
+        (
+            StoredBuildLimits::new(10, 128, 10).unwrap(),
+            StoredLoadFailurePhase::DerivationByteLimit,
+            path(0),
+            0,
+            1,
+        ),
     ] {
+        let mut store = graph(3, true);
+        let expected_bytes = if phase == StoredLoadFailurePhase::DerivationByteLimit {
+            if limits.maximum_bytes() > root_bytes {
+                root_bytes
+            } else {
+                0
+            }
+        } else {
+            store
+                .0
+                .values()
+                .map(|nar| {
+                    telchar::store::nar::read_regular_nar(nar.as_slice(), 1048576)
+                        .unwrap()
+                        .len() as u64
+                })
+                .sum::<u64>()
+        };
         let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = Capture(bytes.clone());
-        let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO)
-            .without_time().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
         tracing::subscriber::with_default(subscriber, || {
             let error = BuildRequest::load_stored_builds_with_output_realization(
-                &[PathBuf::from(path(0))], &mut graph(3, true), &mut Roots,
-                &backends("x86_64-linux", &[]), limits, &mut |_| Ok(false), false,
-                OutputSubstitution::ForceOn, &mut |_| Ok(Default::default()),
-            ).unwrap_err();
+                &[PathBuf::from(path(0))],
+                &mut store,
+                &mut Roots,
+                &backends("x86_64-linux", &[]),
+                limits,
+                &mut |_| Ok(false),
+                false,
+                OutputSubstitution::ForceOn,
+                &mut |_| Ok(Default::default()),
+            )
+            .unwrap_err();
             assert_eq!(stored_load_failure_phase(&error), Some(phase));
         });
         let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-        let summaries = logs.lines().filter(|line| line.contains("event=\"gateway.stored_graph.failed\"")).collect::<Vec<_>>();
+        let summaries = logs
+            .lines()
+            .filter(|line| line.contains("event=\"gateway.stored_graph.failed\""))
+            .collect::<Vec<_>>();
         assert_eq!(summaries.len(), 1, "{logs}");
-        for field in [format!("phase=\"{}\"", phase.as_str()), format!("derivation_path={failed_path}"),
-            format!("nodes={nodes}"), format!("depth={depth}"), format!("node_limit={}", limits.maximum_nodes()),
-            format!("depth_limit={}", limits.maximum_depth()), format!("byte_limit={}", limits.maximum_bytes()),
-            "derivation_bytes=".to_owned()] {
-            assert!(summaries[0].contains(&field), "missing {field}: {}", summaries[0]);
+        for field in [
+            format!("phase=\"{}\"", phase.as_str()),
+            format!("derivation_path={failed_path}"),
+            format!("nodes={nodes}"),
+            format!("depth={depth}"),
+            format!("node_limit={}", limits.maximum_nodes()),
+            format!("depth_limit={}", limits.maximum_depth()),
+            format!("byte_limit={}", limits.maximum_bytes()),
+            format!("derivation_bytes={expected_bytes}"),
+        ] {
+            assert!(
+                summaries[0].contains(&field),
+                "missing {field}: {}",
+                summaries[0]
+            );
         }
     }
 }

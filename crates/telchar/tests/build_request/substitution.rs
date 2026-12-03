@@ -613,6 +613,33 @@ fn breadth_cache_preparation_preserves_dfs_order_and_rejects_cycles_and_limits()
 #[test]
 fn known_cycle_stops_unrelated_frontier_expansion_but_cached_edges_prune_cycles() {
     use telchar::build::{StoredLoadFailurePhase, stored_load_failure_phase};
+    struct ReadLog {
+        store: SharedStore,
+        reads: Vec<PathBuf>,
+    }
+    impl StoreExportBackend for ReadLog {
+        fn store_uri(&self) -> &str {
+            self.store.store_uri()
+        }
+        fn query_path_info(&mut self, path: &Path) -> io::Result<RegisteredPathInfo> {
+            self.store.query_path_info(path)
+        }
+        fn query_valid_paths(&mut self, paths: &[Vec<u8>]) -> io::Result<BTreeSet<Vec<u8>>> {
+            self.store.query_valid_paths(paths)
+        }
+        fn read_derivations(&mut self, paths: &[PathBuf]) -> io::Result<Vec<io::Result<Vec<u8>>>> {
+            self.reads.extend_from_slice(paths);
+            self.store.read_derivations(paths)
+        }
+        fn export_nar(
+            &mut self,
+            request: &StoreExportRequest,
+            size: u64,
+            sink: &mut dyn io::Write,
+        ) -> io::Result<()> {
+            self.store.export_nar(request, size, sink)
+        }
+    }
     // R -> [A, B], A -> R; B's descendants must not be expanded after A -> R misses.
     for cached in [false, true] {
         let mut fixture = graph(63, false);
@@ -623,32 +650,82 @@ fn known_cycle_stops_unrelated_frontier_expansion_but_cached_edges_prune_cycles(
                 n if n * 2 + 2 < 63 => vec![n * 2 + 1, n * 2 + 2],
                 _ => vec![],
             };
-            let inputs = children.iter().map(|child| format!("(\"{}\",[\"out\"])", path(*child))).collect::<Vec<_>>().join(",");
+            let inputs = children
+                .iter()
+                .map(|child| format!("(\"{}\",[\"out\"])", path(*child)))
+                .collect::<Vec<_>>()
+                .join(",");
             let output = output(index);
-            fixture.0.insert(PathBuf::from(path(index)), regular_nar(format!("Derive([(\"out\",\"{output}\",\"\",\"\")],[{inputs}],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])").as_bytes()));
+            let (algorithm, hash) = if cached && index == 1 {
+                (
+                    "sha256",
+                    sha2::Sha256::digest(b"cached A")
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                )
+            } else {
+                ("", String::new())
+            };
+            fixture.0.insert(PathBuf::from(path(index)), regular_nar(format!("Derive([(\"out\",\"{output}\",\"{algorithm}\",\"{hash}\")],[{inputs}],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"{output}\")])").as_bytes()));
         }
         let shared = Arc::new(Mutex::new(fixture));
         let mut fetched = BTreeSet::new();
         let mut roots = Roots::default();
+        let mut store = ReadLog {
+            store: SharedStore(shared.clone()),
+            reads: Vec::new(),
+        };
         let result = BuildRequest::load_stored_builds_with_output_realization(
-            &[PathBuf::from(path(0))], &mut SharedStore(shared.clone()), &mut roots,
-            &backends("x86_64-linux", &[]), Default::default(), &mut |_| Ok(false), false,
-            OutputSubstitution::ForceOn, &mut |paths| {
+            &[PathBuf::from(path(0))],
+            &mut store,
+            &mut roots,
+            &backends("x86_64-linux", &[]),
+            Default::default(),
+            &mut |_| Ok(false),
+            false,
+            OutputSubstitution::ForceOn,
+            &mut |paths| {
                 fetched.extend(paths.iter().cloned());
                 if cached && paths.contains(&output(1).into_bytes()) {
-                    shared.lock().unwrap().0.insert(PathBuf::from(output(1)), regular_nar(b"cached A"));
+                    shared
+                        .lock()
+                        .unwrap()
+                        .0
+                        .insert(PathBuf::from(output(1)), regular_nar(b"cached A"));
                     Ok(BTreeSet::from([output(1).into_bytes()]))
-                } else { Ok(BTreeSet::new()) }
+                } else {
+                    Ok(BTreeSet::new())
+                }
             },
         );
         if cached {
-            assert!(result.is_ok(), "valid A must prune the cyclic edge: {result:?}");
+            assert!(
+                result.is_ok(),
+                "valid A must prune the cyclic edge: {result:?}"
+            );
             assert!(!fetched.contains(output(0).as_bytes()));
         } else {
-            assert_eq!(stored_load_failure_phase(&result.unwrap_err()), Some(StoredLoadFailurePhase::DependencyCycle));
-            assert!(fetched.contains(output(0).as_bytes()), "cycle edge was checked");
-            assert!(!fetched.contains(output(11).as_bytes()), "cache probes expanded B after the cycle was known");
-            assert!(!roots.0.contains(path(5).as_bytes()), "B's child was visited after the cycle was known");
+            assert_eq!(
+                stored_load_failure_phase(&result.unwrap_err()),
+                Some(StoredLoadFailurePhase::DependencyCycle)
+            );
+            assert!(
+                fetched.contains(output(0).as_bytes()),
+                "cycle edge was checked"
+            );
+            assert!(
+                !store.reads.contains(&PathBuf::from(path(11))),
+                "deep B derivation was read after the cycle was known"
+            );
+            assert!(
+                !fetched.contains(output(11).as_bytes()),
+                "cache probes expanded B after the cycle was known"
+            );
+            assert!(
+                !roots.0.contains(path(5).as_bytes()),
+                "B's child was visited after the cycle was known"
+            );
         }
     }
 }
