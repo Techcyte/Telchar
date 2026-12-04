@@ -1,5 +1,145 @@
 use std::error::Error;
+use std::io::Read;
 use std::{fmt, io};
+
+const MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES: usize = 2048;
+
+pub(super) fn submission_response(
+    response: reqwest::blocking::Response,
+    job_id: &str,
+    namespace: &str,
+    secrets: &[String],
+    job: &serde_json::Value,
+) -> io::Result<reqwest::blocking::Response> {
+    let Err(source) = response.error_for_status_ref() else {
+        return Ok(response);
+    };
+    let status = response.status().as_u16();
+    let mut secrets = secrets.to_vec();
+    secrets.push(response.url().username().to_owned());
+    if let Some(password) = response.url().password() {
+        secrets.push(password.to_owned());
+    }
+    secrets.extend(
+        response
+            .url()
+            .query_pairs()
+            .map(|(_, value)| value.into_owned()),
+    );
+    let source = source.without_url();
+    let mut bytes = Vec::new();
+    // The request's transport timeout still bounds this read, including stalled bodies.
+    let read = response
+        .take((MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES + 1) as u64)
+        .read_to_end(&mut bytes);
+    let truncated = bytes.len() > MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES;
+    bytes.truncate(MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES);
+    let diagnostic = if read.is_err() {
+        "[response body unavailable]".to_owned()
+    } else if bytes.is_empty() {
+        "[empty response body]".to_owned()
+    } else if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Some(groups) = job["Job"]["TaskGroups"].as_array() {
+            for group in groups {
+                if let Some(tasks) = group["Tasks"].as_array() {
+                    for task in tasks {
+                        for field in ["Env", "Config", "Templates"] {
+                            collect_request_strings(&task[field], &mut secrets);
+                        }
+                    }
+                }
+            }
+        }
+        redact_diagnostic(text, &secrets, truncated)
+    } else {
+        "[non-UTF-8 response body omitted]".to_owned()
+    };
+    // Body text is operator-only: never retain it in an error that callers may persist.
+    let error = OperationFailure {
+        operation: "Nomad job submission failed",
+        source: Box::new(source),
+    };
+    tracing::warn!(
+        event = "nomad.operation.failed",
+        operation = error.operation,
+        job_id,
+        namespace,
+        http_status = status,
+        response_diagnostic = diagnostic,
+        response_truncated = truncated,
+        error = %error,
+        error_chain = ?error,
+        "Nomad operation failed"
+    );
+    Err(io::Error::other(error))
+}
+
+fn collect_request_strings(value: &serde_json::Value, strings: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(value) => strings.push(value.clone()),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_request_strings(value, strings);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values() {
+                collect_request_strings(value, strings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_diagnostic(text: &str, secrets: &[String], truncated: bool) -> String {
+    let mut patterns = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        patterns.push(secret.clone());
+        let json = serde_json::to_string(secret).expect("string serializes");
+        patterns.push(json[1..json.len() - 1].to_owned());
+        patterns.push(url::form_urlencoded::byte_serialize(secret.as_bytes()).collect());
+    }
+    let mut output = String::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let remaining = &text[offset..];
+        let matched = patterns
+            .iter()
+            .filter_map(|secret| {
+                if remaining.starts_with(secret) {
+                    Some(secret.len())
+                } else if truncated && secret.starts_with(remaining) {
+                    // A bounded read may end inside a secret. Omit its entire visible prefix.
+                    Some(remaining.len())
+                } else {
+                    None
+                }
+            })
+            .max();
+        if let Some(length) = matched {
+            output.push_str("[redacted]");
+            offset += length;
+        } else {
+            let character = remaining.chars().next().expect("remaining text");
+            if character.is_control()
+                || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                output.extend(character.escape_unicode());
+            } else {
+                output.push(character);
+            }
+            offset += character.len_utf8();
+        }
+    }
+    if output.len() > MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES {
+        let mut boundary = MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES;
+        while !output.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        output.truncate(boundary);
+    }
+    output
+}
 
 #[derive(Debug)]
 struct OperationFailure {

@@ -43,11 +43,7 @@ fn preserves_nomad_request_failure_causes() {
 struct SubmissionEvents(Arc<std::sync::Mutex<Vec<String>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SubmissionEvents {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         #[derive(Default)]
         struct Fields(String);
         impl tracing::field::Visit for Fields {
@@ -63,7 +59,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SubmissionEvents {
 }
 
 #[test]
-fn submission_http_failure_identifies_operation_status_and_job() {
+fn submission_http_failure_retains_operator_diagnostic_and_context() {
     use tracing_subscriber::prelude::*;
 
     let root = fixture_root();
@@ -80,18 +76,173 @@ fn submission_http_failure_identifies_operation_status_and_job() {
     let captured = SubmissionEvents::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(captured.clone()));
     let error = tracing::dispatcher::with_default(&dispatch, || {
-        NomadClient::new(config).unwrap().submit(b"shared-build-key").unwrap_err()
+        NomadClient::new(config)
+            .unwrap()
+            .submit(b"shared-build-key")
+            .unwrap_err()
     });
     server.join().unwrap();
     assert!(error.to_string().contains("500"), "{error}");
-    assert!(!format!("{error:?}").contains("leadership lost"), "body is operator-only");
+    assert!(
+        !format!("{error:?}").contains("leadership lost"),
+        "body is operator-only"
+    );
     let events = captured.0.lock().unwrap();
-    let warning = events.iter().find(|fields| fields.contains("nomad.operation.failed"))
+    let warning = events
+        .iter()
+        .find(|fields| fields.contains("nomad.operation.failed"))
         .expect("submission emits an operator warning");
-    for expected in ["Nomad job submission failed", "500", &job_id, "namespace=\"telchar\""] {
+    for expected in [
+        "leadership lost while committing log",
+        "Nomad job submission failed",
+        "500",
+        &job_id,
+        "namespace=\"telchar\"",
+    ] {
         assert!(warning.contains(expected), "missing {expected}: {warning}");
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+fn capture_submission_failure(
+    body: &[u8],
+    declared_length: usize,
+    hold_open: bool,
+) -> (std::io::Error, String, Duration) {
+    use tracing_subscriber::prelude::*;
+
+    let root = fixture_root();
+    let token_path = root.join("nomad.token");
+    fs::write(&token_path, "fixture-private-token").unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://fixture-user:fixture-password@{}/?private=fixture-url-secret",
+        listener.local_addr().unwrap()
+    );
+    load_service_config(&root, &endpoint, Some(&token_path));
+    let config_path = root.join("client.toml");
+    let config = fs::read_to_string(&config_path).unwrap()
+        .replace("runtime_limit_seconds = 60", "runtime_limit_seconds = 1")
+        .replace("[backends.nomad.nomad-test.resources]", "[backends.nomad.nomad-test.environment]\nPRIVATE_VALUE = \"fixture-private-environment\"\n\n[backends.nomad.nomad-test.resources]");
+    fs::write(&config_path, config).unwrap();
+    let config = ServiceConfig::load_with_environment(&config_path, |_| None)
+        .unwrap()
+        .nomad_backends()[0]
+        .clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let body = body.to_vec();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request_with_body(&mut stream);
+        assert!(request.contains("fixture-private-environment"));
+        write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(&body).unwrap();
+        if hold_open {
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("client finishes without reading the whole body");
+        }
+    });
+    let captured = SubmissionEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(captured.clone()));
+    let started = Instant::now();
+    let error = tracing::dispatcher::with_default(&dispatch, || {
+        NomadClient::new(config)
+            .unwrap()
+            .submit(b"shared-build-key")
+            .unwrap_err()
+    });
+    let elapsed = started.elapsed();
+    let _ = release.send(());
+    server.join().unwrap();
+    let events = captured.0.lock().unwrap().join("\n");
+    assert!(error.to_string().contains("500"), "{error}");
+    assert!(events.contains("http_status=500"), "{events}");
+    assert!(events.contains("Nomad job submission failed"), "{events}");
+    for secret in [
+        "fixture-user",
+        "fixture-password",
+        "fixture-url-secret",
+        "http://",
+    ] {
+        assert!(!events.contains(secret), "{events}");
+        assert!(!format!("{error:?}").contains(secret), "{error:?}");
+    }
+    fs::remove_dir_all(root).unwrap();
+    (error, events, elapsed)
+}
+
+#[test]
+fn submission_http_failure_retains_plain_nomad_messages() {
+    for body in [
+        "node is not the leader",
+        "job validation failed: constraint operand is invalid",
+    ] {
+        let (error, events, _) = capture_submission_failure(body.as_bytes(), body.len(), false);
+        assert!(events.contains(body), "{events}");
+        assert!(
+            !format!("{error:?}").contains(body),
+            "body remains operator-only"
+        );
+    }
+}
+
+#[test]
+fn submission_http_failure_bounds_read_and_redacts_secret_at_boundary() {
+    let mut body = "x".repeat(2048 - "fixture-private-".len());
+    body.push_str("fixture-private-token");
+    let (error, events, elapsed) = capture_submission_failure(body.as_bytes(), 1_000_000, true);
+    assert!(events.contains("response_truncated=true"), "{events}");
+    assert!(events.contains("[redacted]"), "{events}");
+    assert!(!events.contains("fixture-private-"), "{events}");
+    assert!(!format!("{error:?}").contains("xxxx"));
+    assert!(
+        !events.contains("response body unavailable"),
+        "must stop at byte bound, not timeout: {events}"
+    );
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+}
+
+#[test]
+fn submission_http_failure_redacts_request_values_and_escapes_controls() {
+    let body = b"node is not the leader\n\x1b[31m\0 fixture-private-token fixture-private-environment /bin/true %2Fbin%2Ftrue fixture-user fixture-password fixture-url-secret";
+    let (error, events, _) = capture_submission_failure(body, body.len(), false);
+    assert!(events.contains("node is not the leader"), "{events}");
+    assert!(events.contains("[redacted]"), "{events}");
+    assert!(!events.contains("fixture-private"), "{events}");
+    assert!(!events.contains("/bin/true"), "{events}");
+    assert!(!events.contains("%2Fbin%2Ftrue"), "{events}");
+    assert!(
+        !events.contains('\x1b') && !events.contains('\0'),
+        "{events}"
+    );
+    assert!(!format!("{error:?}").contains("node is not the leader"));
+}
+
+#[test]
+fn submission_http_failure_preserves_status_for_binary_and_unreadable_bodies() {
+    for (body, declared_length, hold_open, expected) in [
+        (
+            b"\xff\0".as_slice(),
+            2,
+            false,
+            "non-UTF-8 response body omitted",
+        ),
+        (b"".as_slice(), 0, false, "empty response body"),
+        (
+            b"partial private response".as_slice(),
+            100,
+            false,
+            "response body unavailable",
+        ),
+        (b"".as_slice(), 100, true, "response body unavailable"),
+    ] {
+        let (error, events, elapsed) = capture_submission_failure(body, declared_length, hold_open);
+        assert!(events.contains(expected), "{events}");
+        assert!(!events.contains("partial private response"), "{events}");
+        assert!(!format!("{error:?}").contains(expected));
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    }
 }
 
 #[test]

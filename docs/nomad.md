@@ -29,6 +29,22 @@ The allocation initiates; Telchar never discovers client addresses or dials allo
 
 Output transfer preserves every Nix-daemon signature through gateway import; gateway path queries also return signatures added by the gateway daemon. Path metadata requires the bounded `signatures` array described in [transfer messages](ipc-and-transfer-messages.md). Run matching gateway/worker schema versions together; mismatched strict metadata fails closed. Signature retention does not enable upload-signature enforcement.
 
+## Submission failure diagnostics
+
+Failed job submissions emit `nomad.operation.failed` warnings with the HTTP status,
+operation, job ID, and namespace. The operator-only `response_diagnostic` field
+retains up to 2 KiB of response text; `response_truncated` identifies bodies beyond
+that read limit. Empty, non-UTF-8, or unreadable bodies have explicit fallback
+messages. The existing request timeout also bounds diagnostic reads.
+
+Control characters are escaped. Known API tokens, URL credential/query values,
+and generated task environment, driver configuration, and template strings are
+redacted, including known secrets cut by the read limit. This is best-effort
+redaction, not a guarantee against unknown secrets or transformed values echoed
+by Nomad or a proxy. Restrict access to these operator logs accordingly. Response
+bodies are not included in propagated execution errors or client protocol replies;
+Telchar does not log submission payloads or authentication headers.
+
 ## Per-NAR transfer compression
 
 `transfer_compression = "zstd"` (default) or `"none"` can be configured on each

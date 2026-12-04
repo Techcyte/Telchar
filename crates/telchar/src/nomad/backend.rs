@@ -115,6 +115,7 @@ impl StatusPoll {
 pub struct NomadClient {
     config: NomadBackendConfig,
     client: Client,
+    diagnostic_secrets: std::sync::Arc<[String]>,
     request_deadline: Option<Instant>,
 }
 
@@ -219,6 +220,14 @@ struct AllocationTaskState {
 impl NomadClient {
     pub fn new(config: NomadBackendConfig) -> io::Result<Self> {
         let mut headers = HeaderMap::new();
+        let mut diagnostic_secrets = Vec::new();
+        if let Ok(endpoint) = reqwest::Url::parse(config.endpoint()) {
+            diagnostic_secrets.push(endpoint.username().to_owned());
+            if let Some(password) = endpoint.password() {
+                diagnostic_secrets.push(password.to_owned());
+            }
+            diagnostic_secrets.extend(endpoint.query_pairs().map(|(_, value)| value.into_owned()));
+        }
         if let Some(path) = config.token_file() {
             let token = fs::read_to_string(path).map_err(|error| {
                 super::diagnostics::failure("Nomad client configuration failed", error)
@@ -227,6 +236,7 @@ impl NomadClient {
             if token.is_empty() {
                 return Err(io::Error::other("Nomad client configuration failed"));
             }
+            diagnostic_secrets.push(token.to_owned());
             headers.insert(
                 "X-Nomad-Token",
                 HeaderValue::from_str(token).map_err(|error| {
@@ -270,6 +280,7 @@ impl NomadClient {
         Ok(Self {
             config,
             client,
+            diagnostic_secrets: diagnostic_secrets.into(),
             request_deadline: None,
         })
     }
@@ -374,6 +385,7 @@ impl NomadClient {
         let cleanup = Self {
             config: self.config.clone(),
             client: self.client.clone(),
+            diagnostic_secrets: self.diagnostic_secrets.clone(),
             request_deadline: Some(deadline.min(Instant::now() + self.config.cleanup_timeout())),
         };
         let status = cleanup.execution_status(job_id)?;
@@ -403,6 +415,7 @@ impl NomadClient {
         Self {
             config: self.config.clone(),
             client: self.client.clone(),
+            diagnostic_secrets: self.diagnostic_secrets.clone(),
             request_deadline: Some(Instant::now() + self.config.cleanup_timeout()),
         }
         .execution_status(job_id)
@@ -587,6 +600,7 @@ impl NomadClient {
         let bounded = Self {
             config: self.config.clone(),
             client: self.client.clone(),
+            diagnostic_secrets: self.diagnostic_secrets.clone(),
             request_deadline: Some(deadline),
         };
         let shared_build_key_text = std::str::from_utf8(shared_build_key)
@@ -1110,6 +1124,7 @@ impl NomadClient {
         Self {
             config: self.config.clone(),
             client: self.client.clone(),
+            diagnostic_secrets: self.diagnostic_secrets.clone(),
             request_deadline: Some(Instant::now() + self.config.cleanup_timeout()),
         }
         .stop_with_deadline(job_id)
@@ -1237,8 +1252,16 @@ impl NomadClient {
             .query(&[("namespace", self.config.namespace())])
             .json(&job)
             .send()
-            .and_then(reqwest::blocking::Response::error_for_status)
-            .map_err(|error| super::diagnostics::failure("Nomad job submission failed", error))?;
+            .map_err(|error| {
+                super::diagnostics::failure("Nomad job submission failed", error.without_url())
+            })?;
+        let response = super::diagnostics::submission_response(
+            response,
+            &job_id,
+            self.config.namespace(),
+            &self.diagnostic_secrets,
+            &job,
+        )?;
         let parsed: SubmissionResponse = bounded_json(response, "Nomad job submission failed")?;
         if parsed.eval_id.is_empty() || parsed.eval_id.len() > 256 {
             return Err(io::Error::other(format!(
