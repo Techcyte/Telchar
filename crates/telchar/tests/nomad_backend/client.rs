@@ -173,6 +173,46 @@ fn capture_submission_failure(
 }
 
 #[test]
+fn submission_http_failure_redacts_encoded_endpoint_authentication() {
+    use base64::engine::general_purpose::STANDARD;
+    use tracing_subscriber::prelude::*;
+
+    for (userinfo, username, password) in [
+        ("fixture%2Buser:s3cr%40t-value", "fixture+user", "s3cr@t-value"),
+        ("fixture%2Buser:invalid%FF-password", "fixture+user", ""),
+    ] {
+        let root = fixture_root();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{userinfo}@{}", listener.local_addr().unwrap());
+        let config = load_nomad_config(&root, &endpoint, None);
+        let authentication = STANDARD.encode(format!("{username}:{password}"));
+        let body = format!("node is not the leader; {username} {password} {userinfo} Basic {authentication}");
+        let secrets = [username.to_owned(), password.to_owned(), userinfo.to_owned(), authentication.clone()];
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request_with_body(&mut stream);
+            let expected = format!("authorization: Basic {authentication}");
+            assert!(request.lines().any(|line| line == expected), "actual Basic authentication must use reqwest's decoded authority");
+            write_json_response(&mut stream, 500, &body);
+        });
+        let captured = SubmissionEvents::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(captured.clone()));
+        let error = tracing::dispatcher::with_default(&dispatch, || {
+            NomadClient::new(config).unwrap().submit(b"shared-build-key").unwrap_err()
+        });
+        server.join().unwrap();
+        let events = captured.0.lock().unwrap().join("\n");
+        assert!(events.contains("node is not the leader"), "upstream cause must survive redaction");
+        assert!(events.contains("http_status=500"));
+        for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+            assert!(!events.contains(secret), "known endpoint authentication must not enter operator diagnostics");
+            assert!(!format!("{error:?}").contains(secret), "known endpoint authentication must not enter propagated errors");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn submission_http_failure_retains_plain_nomad_messages() {
     for body in [
         "node is not the leader",
