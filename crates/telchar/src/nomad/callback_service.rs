@@ -702,7 +702,27 @@ pub fn serve_connection(
         outputs.discard_outputs(database, &build)?;
         return Ok(());
     }
-    outputs.protect_hook_delivery(database, &build)?;
+    if let Err(error) = outputs.protect_hook_delivery(database, &build) {
+        if let Err(completion_error) = crate::persistence::complete_shared_build_execution(
+            database,
+            derivation_path,
+            attempt_id,
+            Some("output-retention-failure"),
+            &serde_json::json!({"stage": "hook-delivery"}),
+            output_retention,
+        ) {
+            tracing::warn!(
+                event = "nomad.callback.failure_completion_failed",
+                derivation_path,
+                attempt_id,
+                error = %completion_error,
+                "Nomad output protection failure could not be durably completed"
+            );
+        }
+        // Failed attempts make partial hook roots eligible for maintenance. Do not
+        // wait on the same retention lock again before the backend sees failure.
+        return Err(error);
+    }
     crate::persistence::complete_shared_build_execution(
         database,
         derivation_path,

@@ -1,15 +1,19 @@
-//! Connected completion regression: only the Nomad allocation HTTP API is simulated.
+//! Connected completion regression: only the Nomad scheduling HTTP API is simulated.
 //! The worker, authenticated callback, Nix output transfer, retention and completion are real.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use telchar::backend::{BackendKind, BackendTarget};
+use telchar::backend::{BackendKind, BackendTarget, BuildExecution};
+use telchar::nomad::backend::NomadClient;
 use telchar::nomad::backend::render_job_for_features_with_trace_context_at_attempt;
 use telchar::persistence as db;
 use telchar::service::config::ServiceConfig;
+use telchar::shared_build::{SharedBuildAccess, SharedBuildTerminalFailure};
 use telchar::store::daemon::{GatewayStoreConnection, GatewayStoreEndpoint};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/worker-store.sh");
@@ -27,19 +31,33 @@ impl Drop for Process {
 
 #[test]
 fn output_completion_without_retention_lock_contention_succeeds() {
-    connected_completion(false);
+    connected_completion(false, true, false);
 }
 
 #[test]
 fn output_completion_retention_lock_timeout_delivers_terminal_result() {
-    connected_completion(true);
+    connected_completion(true, true, false);
 }
 
-fn connected_completion(contended: bool) {
-    let test = if contended {
+#[test]
+fn output_completion_without_hook_delivery_succeeds() {
+    connected_completion(false, false, false);
+}
+
+#[test]
+fn output_completion_partial_hook_retention_failure_is_reconciled() {
+    connected_completion(false, true, true);
+}
+
+fn connected_completion(contended: bool, hook_delivery: bool, partial_retention: bool) {
+    let test = if partial_retention {
+        "output_completion_partial_hook_retention_failure_is_reconciled"
+    } else if contended {
         "output_completion_retention_lock_timeout_delivers_terminal_result"
-    } else {
+    } else if hook_delivery {
         "output_completion_without_retention_lock_contention_succeeds"
+    } else {
+        "output_completion_without_hook_delivery_succeeds"
     };
     if std::env::var_os("TELCHAR_WORKER_TEST_STORE_URI").is_none() {
         // PostgreSQL stays outside the user namespace so initdb runs as a nonroot user.
@@ -66,7 +84,7 @@ fn connected_completion(contended: bool) {
     db::migrate(&url).unwrap();
     let database = db::Database::connect(&url)
         .unwrap()
-        .with_post_build_hooks(true);
+        .with_post_build_hooks(hook_delivery);
     let callback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let callback_address = callback.local_addr().unwrap();
     let scheduler = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -156,42 +174,90 @@ uri = "unix://{}"
     )
     .unwrap();
     db::record_shared_build_attempt_trace_context(&database, DRV, &job_id, &context).unwrap();
+    if partial_retention {
+        // Fault injection at the database acknowledgement boundary, after the real
+        // Nix hook root exists. Neither retention nor completion is replaced.
+        postgres::Client::connect(&url, postgres::NoTls).unwrap().batch_execute(
+            "CREATE FUNCTION reject_hook_root_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF NEW.retained THEN RAISE EXCEPTION 'injected root acknowledgement failure'; END IF;
+             RETURN NEW; END $$;
+             CREATE TRIGGER reject_hook_root_ack BEFORE UPDATE ON post_build_hook_roots
+             FOR EACH ROW EXECUTE FUNCTION reject_hook_root_ack()"
+        ).unwrap();
+    }
 
-    // Boundary double: allocation identity lookup only; no scheduler or remote execution.
+    // Boundary double: job submission/status/stop and allocation identity only.
+    // Production NomadClient still monitors durable completion and notifies followers.
+    let scheduler_done = Arc::new(AtomicBool::new(false));
+    let server_done = Arc::clone(&scheduler_done);
+    let scheduler_job = job["Job"].clone();
+    let (submitted_tx, submitted_rx) = std::sync::mpsc::channel();
     let scheduler_thread = std::thread::spawn(move || {
         scheduler.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut stream = loop {
-            match scheduler.accept() {
-                Ok((stream, _)) => break stream,
+        let deadline = Instant::now() + Duration::from_secs(85);
+        let mut stopped = false;
+        while !server_done.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "scheduler fixture deadline");
+            let mut stream = match scheduler.accept() {
+                Ok((stream, _)) => stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "allocation lookup did not arrive"
-                    );
                     std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
-                Err(error) => panic!("allocation listener: {error}"),
+                Err(error) => panic!("scheduler listener: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let first_line = line.clone();
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
             }
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut headers = Vec::new();
-        while !headers.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            headers.push(byte[0]);
-            assert!(headers.len() < 16384);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let parts = first_line.split_whitespace().collect::<Vec<_>>();
+            let method = parts[0];
+            let path = parts[1].split('?').next().unwrap();
+            let response = if path == "/v1/jobs" {
+                assert_eq!(method, "POST");
+                let submitted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(submitted["Job"]["ID"], scheduler_job["ID"]);
+                submitted_tx.send(()).unwrap();
+                serde_json::json!({"EvalID":"local-evaluation"})
+            } else if path == "/v1/allocation/completion-allocation" {
+                serde_json::json!({"ID":"completion-allocation", "Namespace":"telchar", "JobID":job_id,
+                    "TaskGroup":"build", "ClientStatus":"running", "TaskStates":{"build":{"State":"running"}}})
+            } else {
+                let job_path = format!("/v1/job/{job_id}");
+                if path == format!("{job_path}/allocations") {
+                    serde_json::json!([{"ID":"completion-allocation", "JobVersion":0,
+                        "ClientStatus":if stopped {"complete"} else {"running"}}])
+                } else {
+                    assert_eq!(path, job_path);
+                    if method == "DELETE" {
+                        stopped = true;
+                        serde_json::json!({"EvalID":"local-stop"})
+                    } else {
+                        let mut job = scheduler_job.clone();
+                        job["Stop"] = serde_json::json!(stopped);
+                        job["Version"] = serde_json::json!(0);
+                        job
+                    }
+                }
+            }.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         }
-        assert!(
-            String::from_utf8(headers)
-                .unwrap()
-                .starts_with("GET /v1/allocation/completion-allocation?namespace=telchar ")
-        );
-        let body = serde_json::json!({"ID":"completion-allocation", "Namespace":"telchar", "JobID":job_id,
-            "TaskGroup":"build", "ClientStatus":"running", "TaskStates":{"build":{"State":"running"}}}).to_string();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
 
     let roots = root.join("retention-roots");
@@ -227,9 +293,59 @@ uri = "unix://{}"
         child
     });
 
+    let registry = Arc::new(telchar::shared_build::SharedBuildRegistry::new());
+    let monitor_registry = Arc::clone(&registry);
+    let monitor_database = database.clone();
+    let monitor_backend = config.nomad_backends()[0].clone();
+    let monitor_request = request.clone();
+    let policy = config.output_substitution();
+    let (monitor_ready_tx, monitor_ready_rx) = std::sync::mpsc::channel();
+    let (monitor_tx, monitor_rx) = std::sync::mpsc::channel();
+    let monitor_thread = std::thread::spawn(move || {
+        let build_key = monitor_request.shared_build_key();
+        let SharedBuildAccess::Leader(leader) = monitor_registry.acquire(&build_key) else {
+            panic!("monitor must own execution");
+        };
+        monitor_ready_tx.send(()).unwrap();
+        let mut execution = BuildExecution::new(
+            "completion-request",
+            &monitor_request,
+            Duration::from_secs(75),
+        )
+        .unwrap();
+        execution.set_trace_context(context);
+        execution.set_output_substitution(policy);
+        let result = NomadClient::new(monitor_backend).unwrap().execute(
+            &monitor_database,
+            &execution,
+            build_key.as_bytes(),
+            &mut |_| Ok(()),
+            &monitor_registry,
+            1024,
+            &mut || Ok(false),
+        );
+        eprintln!("production Nomad monitor returned: {result:?}");
+        let result = leader.complete(result.map_err(|_| SharedBuildTerminalFailure::Backend));
+        monitor_tx.send(result).unwrap();
+    });
+    monitor_ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let SharedBuildAccess::Follower(follower) = registry.acquire(&request.shared_build_key())
+    else {
+        panic!("follower must attach to monitor");
+    };
+    let (follower_tx, follower_rx) = std::sync::mpsc::channel();
+    let follower_thread = std::thread::spawn(move || {
+        follower_tx
+            .send(follower.wait_timeout(Duration::from_secs(75)))
+            .unwrap();
+    });
+    let cleanup_runtime = runtime.clone();
     let (completed_tx, completed_rx) = std::sync::mpsc::channel();
     let callback_database = database.clone();
     let callback_endpoint = endpoint.clone();
+    let callback_registry = Arc::clone(&registry);
     let callback_thread = std::thread::spawn(move || {
         callback.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -243,9 +359,6 @@ uri = "unix://{}"
                 Err(error) => panic!("callback listener: {error}"),
             }
         };
-        let registry = telchar::shared_build::SharedBuildRegistry::new();
-        let build_key = request.shared_build_key();
-        let _leader = registry.acquire(&build_key);
         let started = Instant::now();
         let result = telchar::nomad::callback_service::serve_connection(
             &mut connection,
@@ -254,13 +367,15 @@ uri = "unix://{}"
             config.nomad_backends(),
             &callback_endpoint,
             Duration::from_secs(120),
-            &registry,
+            &callback_registry,
             Some(&runtime),
             &telchar::service::transfer_limits::ObjectAdmissionState::new(&Default::default()),
             None,
         );
         completed_tx.send((result, started.elapsed())).unwrap();
     });
+    // Submission follows durable policy/obligation binding in the real monitor.
+    submitted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let env = job["Job"]["TaskGroups"][0]["Tasks"][0]["Env"]
         .as_object()
         .unwrap();
@@ -297,6 +412,21 @@ uri = "unix://{}"
     let (result, elapsed) = completed_rx
         .recv_timeout(Duration::from_secs(75))
         .expect("bounded callback completion");
+    // Both the production monitor and a coalesced follower must finish while the
+    // contending process still owns the retention lock, not after its release.
+    let monitor_result = monitor_rx.recv_timeout(Duration::from_secs(3));
+    let follower_result = follower_rx.recv_timeout(Duration::from_secs(3));
+    let lock_still_held = lock_owner
+        .as_mut()
+        .is_some_and(|owner| owner.0.try_wait().unwrap().is_none());
+    let callback_build = db::read_shared_build(&database, DRV).unwrap().unwrap();
+    let callback_attempt = db::read_shared_build_attempt(&database, DRV)
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "before lock release: build={:?}, attempt={:?}, monitor={monitor_result:?}, follower={follower_result:?}, lock_owner_running={lock_still_held}",
+        callback_build.state, callback_attempt.state
+    );
     if let Some(owner) = lock_owner.as_mut() {
         owner
             .0
@@ -308,7 +438,10 @@ uri = "unix://{}"
         assert!(owner.0.wait().unwrap().success());
     }
     callback_thread.join().unwrap();
+    scheduler_done.store(true, Ordering::Release);
     scheduler_thread.join().unwrap();
+    monitor_thread.join().unwrap();
+    follower_thread.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while worker.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "worker did not exit");
@@ -341,26 +474,74 @@ uri = "unix://{}"
         "callback elapsed={elapsed:?}, result={result:?}, durable build={:?}, attempt={:?}, ordinary output lease={:?}, result_metadata={:?}",
         build.state, attempt.state, lease.state, build.result_metadata
     );
-    if contended {
-        let error = result.expect_err("held retention-directory lock must time out");
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(error.raw_os_error(), Some(11));
-        assert!(
-            elapsed >= Duration::from_secs(30),
-            "production lock timeout was bypassed"
+    if contended || partial_retention {
+        let error = result.expect_err("output protection must fail");
+        if contended {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            assert_eq!(error.raw_os_error(), Some(11));
+            assert!(
+                elapsed >= Duration::from_secs(30),
+                "production lock timeout was bypassed"
+            );
+            assert!(elapsed < Duration::from_secs(70));
+            assert!(lock_still_held);
+        } else {
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        }
+        assert_eq!(callback_build.state, db::SharedBuildState::Failed);
+        assert_eq!(callback_attempt.state, db::SharedBuildAttemptState::Failed);
+        assert_eq!(build.state, db::SharedBuildState::Failed);
+        assert_eq!(attempt.state, db::SharedBuildAttemptState::Failed);
+        assert_eq!(
+            build.failure_classification.as_deref(),
+            Some("output-retention-failure")
         );
-        assert!(elapsed < Duration::from_secs(70));
-        assert!(
-            matches!(
-                build.state,
-                db::SharedBuildState::Succeeded | db::SharedBuildState::Failed
-            ),
-            "retention lock error stranded successful output collection: build={:?}, attempt={:?}, error={error:?}",
-            build.state,
-            attempt.state
+        let outcome = db::read_shared_build_attempt_outcome(&database, &attempt.attempt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.classification, "output-retention-failure");
+        assert_eq!(outcome.result_metadata["stage"], "hook-delivery");
+        assert_eq!(
+            monitor_result.unwrap(),
+            Err(SharedBuildTerminalFailure::Backend)
         );
+        assert_eq!(
+            follower_result.unwrap(),
+            Some(Err(SharedBuildTerminalFailure::Backend))
+        );
+        assert_eq!(db::post_build_hooks_backlog(&database).unwrap().0, 0);
+        let cleanup = db::read_post_build_hook_root_cleanup(&database, 256).unwrap();
+        assert_eq!(cleanup.len(), usize::from(partial_retention));
+        if partial_retention {
+            let hook_root = roots.join(cleanup[0].lease_id());
+            assert_eq!(
+                std::fs::read_link(&hook_root).unwrap(),
+                std::path::Path::new(OUTPUT)
+            );
+            telchar::service::hook_delivery::reconcile_released_roots(
+                &database,
+                cleanup_runtime.retention().unwrap().as_mut(),
+            )
+            .unwrap();
+            assert!(!hook_root.exists());
+            assert!(
+                db::read_post_build_hook_root_cleanup(&database, 256)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                roots.join(&lease_id).exists(),
+                "ordinary retention must remain intact"
+            );
+        }
     } else {
         result.unwrap();
         assert_eq!(build.state, db::SharedBuildState::Succeeded);
+        assert!(monitor_result.unwrap().is_ok());
+        assert!(follower_result.unwrap().unwrap().is_ok());
+        assert_eq!(
+            db::post_build_hooks_backlog(&database).unwrap().0,
+            u64::from(hook_delivery)
+        );
     }
 }
