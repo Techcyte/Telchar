@@ -177,6 +177,24 @@ impl Error for OperationFailure {
     }
 }
 
+pub(super) fn transient_submission_failure(error: &io::Error) -> bool {
+    let mut source: Option<&(dyn Error + 'static)> = error.get_ref().map(|error| error as _);
+    while let Some(error) = source {
+        if let Some(request) = error.downcast_ref::<reqwest::Error>() {
+            return request.is_timeout()
+                || request.is_connect()
+                || request.is_body()
+                // A connection can close after accepting the registration, before headers.
+                || (request.is_request() && !request.is_builder())
+                || request.status().is_some_and(|status| {
+                    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+                });
+        }
+        source = error.source();
+    }
+    false
+}
+
 pub(crate) fn transient_cleanup_failure(error: &io::Error) -> bool {
     if error.kind() == io::ErrorKind::TimedOut {
         return true;

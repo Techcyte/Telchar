@@ -93,6 +93,14 @@ impl Database {
         self
     }
 
+    /// Check dispatch authority without waiting beyond a caller's bounded operation.
+    pub(crate) fn check_ownership(&self) -> std::io::Result<()> {
+        match &self.ownership {
+            Some(owner) => owner.check_authority(),
+            None => Ok(()),
+        }
+    }
+
     pub fn wait_for_ownership(&self) -> std::io::Result<()> {
         match &self.ownership {
             Some(owner) => owner.wait_for_authority(),

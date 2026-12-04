@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod submission_tests;
 
 use std::fs;
 use std::io::{self, Read};
@@ -23,6 +25,8 @@ use crate::service::config::{
 };
 
 const MAXIMUM_NOMAD_RESPONSE_BYTES: u64 = 1024 * 1024;
+const NOMAD_SUBMISSION_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
+const NOMAD_SUBMISSION_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const NOMAD_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 const NOMAD_RETRY_MAXIMUM_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -833,12 +837,25 @@ impl NomadClient {
             .as_u64()
             .unwrap_or(u64::from(profile.priority().default()))
             as u8;
+        let authority = database.database().map_err(|error| {
+            NomadAttemptFailure::Terminal(io::Error::other(error))
+        })?;
         let submission = self
-            .submit_rendered_job(
+            .submit_rendered_job_with_recovery(
                 shared_build_key,
                 attempt_ordinal,
                 execution.trace_context(),
                 rendered_job,
+                deadline,
+                &mut || {
+                    if cancelled()? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Nomad job execution cancelled",
+                        ));
+                    }
+                    authority.check_ownership()
+                },
             )
             .map_err(NomadAttemptFailure::Terminal);
         crate::service::metrics::nomad_submission_finished(
@@ -1205,7 +1222,7 @@ impl NomadClient {
             shared_build_key,
             attempt_ordinal,
             trace_context,
-            render_job_for_features_with_trace_context_at_attempt(
+            &render_job_for_features_with_trace_context_at_attempt(
                 &self.config,
                 shared_build_key,
                 required_features,
@@ -1215,12 +1232,132 @@ impl NomadClient {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn submit_rendered_job_with_recovery(
+        &self,
+        shared_build_key: &[u8],
+        attempt_ordinal: usize,
+        trace_context: &telchar_telemetry::TraceContext,
+        mut job: Value,
+        deadline: Instant,
+        check: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<NomadSubmission> {
+        let deadline = deadline
+            .min(Instant::now() + NOMAD_SUBMISSION_RECOVERY_WINDOW)
+            .min(Instant::now() + self.config.transfer_limits().authentication_lifetime());
+        let job_id = deterministic_job_name_for_attempt(&self.config, shared_build_key, attempt_ordinal)?;
+        // Freeze capability, timestamps, and all execution constraints across HTTP replays.
+        // The digest identifies this submission, not a new execution generation.
+        let digest = Sha256::digest(serde_json::to_vec(&job).map_err(io::Error::other)?)
+            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        job["Job"]["Meta"]["telchar_submission_sha256"] = Value::String(digest.clone());
+        let mut reconcile = false;
+        let mut retries = 0;
+        let mut last_error = None;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(submission_recovery_exhausted(last_error));
+            }
+            let authority = check();
+            let result: io::Result<()> = match authority {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
+                Err(error) => return Err(error),
+                Ok(()) => {
+                    let bounded = Self {
+                        config: self.config.clone(),
+                        client: self.client.clone(),
+                        diagnostic_secrets: self.diagnostic_secrets.clone(),
+                        request_deadline: Some(deadline.min(Instant::now() + NOMAD_SUBMISSION_CALL_TIMEOUT)),
+                    };
+                    if reconcile {
+                        match bounded.reconcile_submission(&job_id, &digest) {
+                            Ok(Some(submission)) => return Ok(submission),
+                            Ok(None) => {
+                                reconcile = false;
+                                continue;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        match bounded.submit_rendered_job(shared_build_key, attempt_ordinal, trace_context, &job) {
+                            Ok(submission) => return Ok(submission),
+                            Err(error) => {
+                                // Never repeat a write until a leader-consistent read confirms absence.
+                                reconcile = true;
+                                Err(error)
+                            }
+                        }
+                    }
+                }
+            };
+            let error = result.expect_err("submission errors reach retry classification");
+            if error.kind() != io::ErrorKind::WouldBlock
+                && !super::diagnostics::transient_submission_failure(&error)
+            {
+                return Err(error);
+            }
+            retries += 1;
+            let delay = retry_delay(retries);
+            tracing::warn!(
+                event = "nomad.submission.recovering",
+                job_id,
+                backend = self.config.target().name(),
+                namespace = self.config.namespace(),
+                stage = if reconcile { "reconcile" } else { "submit" },
+                retry = retries,
+                delay_ms = delay.as_millis(),
+                error = %error,
+                "Recovering Nomad submission under the same execution identity"
+            );
+            last_error = Some(error);
+            if let Err(error) = wait_for_retry(delay, deadline, &mut || match check() {
+                Ok(()) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+                Err(error) => Err(error),
+            }) {
+                return if error.kind() == io::ErrorKind::TimedOut {
+                    Err(submission_recovery_exhausted(last_error))
+                } else {
+                    Err(error)
+                };
+            }
+        }
+    }
+
+    fn reconcile_submission(&self, job_id: &str, digest: &str) -> io::Result<Option<NomadSubmission>> {
+        let response = self.client
+            .get(format!("{}/v1/job/{job_id}", self.config.endpoint()))
+            .query(&[("namespace", self.config.namespace()), ("consistent", "true")])
+            .timeout(self.request_timeout()?)
+            .send()
+            .map_err(|error| super::diagnostics::failure("Nomad submission reconciliation failed", error.without_url()))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = response.error_for_status().map_err(|error| {
+            super::diagnostics::failure("Nomad submission reconciliation failed", error.without_url())
+        })?;
+        let job: JobResponse = bounded_json(response, "Nomad submission reconciliation failed")?;
+        if job.id != job_id || job.namespace != self.config.namespace() || job.job_type != "batch"
+            || job.stopped
+            || job.meta.get("telchar_backend").map(String::as_str) != Some(self.config.target().name())
+            || job.meta.get("telchar_system").map(String::as_str) != Some(self.config.target().system())
+            || job.meta.get("telchar_submission_sha256").map(String::as_str) != Some(digest)
+        {
+            return Err(io::Error::other("Nomad submission reconciliation identity mismatch"));
+        }
+        tracing::info!(event = "nomad.submission.reconciled", job_id,
+            backend = self.config.target().name(), namespace = self.config.namespace(),
+            "Adopted exact Nomad job after uncertain submission response");
+        Ok(Some(NomadSubmission { job_id: job_id.to_owned(), evaluation_id: String::new() }))
+    }
+
     fn submit_rendered_job(
         &self,
         shared_build_key: &[u8],
         attempt_ordinal: usize,
         trace_context: &telchar_telemetry::TraceContext,
-        job: Value,
+        job: &Value,
     ) -> io::Result<NomadSubmission> {
         let started = Instant::now();
         let job_id =
@@ -1246,7 +1383,7 @@ impl NomadClient {
             .post(format!("{}/v1/jobs", self.config.endpoint()))
             .timeout(self.request_timeout()?)
             .query(&[("namespace", self.config.namespace())])
-            .json(&job)
+            .json(job)
             .send()
             .map_err(|error| {
                 super::diagnostics::failure("Nomad job submission failed", error.without_url())
@@ -1256,7 +1393,7 @@ impl NomadClient {
             &job_id,
             self.config.namespace(),
             &self.diagnostic_secrets,
-            &job,
+            job,
         )?;
         let parsed: SubmissionResponse = bounded_json(response, "Nomad job submission failed")?;
         if parsed.eval_id.is_empty() || parsed.eval_id.len() > 256 {
@@ -1281,6 +1418,12 @@ impl NomadClient {
             evaluation_id: parsed.eval_id,
         })
     }
+}
+
+fn submission_recovery_exhausted(last_error: Option<io::Error>) -> io::Error {
+    let source = last_error.unwrap_or_else(|| io::Error::other("submission deadline expired"));
+    io::Error::new(io::ErrorKind::TimedOut,
+        super::diagnostics::failure("Nomad submission recovery exhausted; execution identity retained for cleanup", source))
 }
 
 fn is_placement_withdrawn(error: &io::Error) -> bool {

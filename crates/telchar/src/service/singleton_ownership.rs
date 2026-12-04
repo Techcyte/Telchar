@@ -74,6 +74,18 @@ pub(crate) struct OwnershipObserver {
 }
 
 impl OwnershipObserver {
+    pub(crate) fn check_authority(&self) -> std::io::Result<()> {
+        let mut health = self.health.lock().expect("ownership health mutex");
+        health.check().map_err(std::io::Error::other)?;
+        if health.recovering {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "singleton ownership is uncertain",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn wait_for_authority(&self) -> std::io::Result<()> {
         let mut started = None;
         loop {
@@ -624,6 +636,33 @@ fn query_failure(error: &crate::persistence::DatabaseError) -> SingletonOwnershi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonblocking_authority_check_requires_confirmed_recovery_and_live_lease() {
+        let started = Instant::now();
+        let health = Arc::new(Mutex::new(OwnershipHealth {
+            deadline: started + Duration::from_secs(10),
+            recovering: false,
+            uncertainty_sequence: 0,
+            failure: None,
+        }));
+        let observer = OwnershipObserver { health: health.clone(), owner_kind: DAEMON_OWNER_KIND };
+        observer.check_authority().unwrap();
+        observer.observe_connection_failure();
+        assert_eq!(observer.check_authority().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let mut state = health.lock().unwrap();
+        state.confirm_renewal(started, Duration::from_secs(10), DAEMON_OWNER_KIND, 0);
+        drop(state);
+        assert_eq!(observer.check_authority().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let mut state = health.lock().unwrap();
+        let sequence = state.uncertainty_sequence;
+        state.confirm_renewal(started, Duration::from_secs(10), DAEMON_OWNER_KIND, sequence);
+        drop(state);
+        observer.check_authority().unwrap();
+        health.lock().unwrap().deadline = Instant::now();
+        assert_ne!(observer.check_authority().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(health.lock().unwrap().failure, Some(SingletonOwnershipFailure::Fenced));
+    }
 
     #[test]
     fn renewal_confirmation_preserves_newer_uncertainty() {
