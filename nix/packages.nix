@@ -7,7 +7,7 @@
   gid ? uid,
 }:
 let
-  version = "2026.11.9-rc.2";
+  version = "2026.11.9";
   uidString = toString uid;
   gidString = toString gid;
   buildArgs = {

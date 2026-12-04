@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "nix-worker-protocol"
-version = "2026.11.9-rc.2"
+version = "2026.11.9"
 dependencies = [
  "proptest",
  "serde_json",
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "telchar"
-version = "2026.11.9-rc.2"
+version = "2026.11.9"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "telchar-nomad-worker"
-version = "2026.11.9-rc.2"
+version = "2026.11.9"
 dependencies = [
  "base64 0.23.1",
  "hmac",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "telchar-telemetry"
-version = "2026.11.9-rc.2"
+version = "2026.11.9"
 dependencies = [
  "futures-executor",
  "libc",
