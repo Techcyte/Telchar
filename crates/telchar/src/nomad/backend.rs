@@ -222,11 +222,7 @@ impl NomadClient {
         let mut headers = HeaderMap::new();
         let mut diagnostic_secrets = Vec::new();
         if let Ok(endpoint) = reqwest::Url::parse(config.endpoint()) {
-            diagnostic_secrets.push(endpoint.username().to_owned());
-            if let Some(password) = endpoint.password() {
-                diagnostic_secrets.push(password.to_owned());
-            }
-            diagnostic_secrets.extend(endpoint.query_pairs().map(|(_, value)| value.into_owned()));
+            super::diagnostics::collect_endpoint_secrets(&endpoint, &mut diagnostic_secrets);
         }
         if let Some(path) = config.token_file() {
             let token = fs::read_to_string(path).map_err(|error| {

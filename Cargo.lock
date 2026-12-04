@@ -2584,6 +2584,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "percent-encoding",
  "postgres",
  "r2d2",
  "reqwest",

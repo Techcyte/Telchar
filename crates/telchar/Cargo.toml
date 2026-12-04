@@ -34,6 +34,7 @@ scheduled-thread-pool = "0.2.8"
 tokio-postgres-rustls = "0.14"
 rustls-native-certs = "0.8"
 url = "2"
+percent-encoding = "2"
 toml = "1.2"
 reqwest.workspace = true
 rustls.workspace = true

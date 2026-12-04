@@ -16,16 +16,7 @@ pub(super) fn submission_response(
     };
     let status = response.status().as_u16();
     let mut secrets = secrets.to_vec();
-    secrets.push(response.url().username().to_owned());
-    if let Some(password) = response.url().password() {
-        secrets.push(password.to_owned());
-    }
-    secrets.extend(
-        response
-            .url()
-            .query_pairs()
-            .map(|(_, value)| value.into_owned()),
-    );
+    collect_endpoint_secrets(response.url(), &mut secrets);
     let source = source.without_url();
     let mut bytes = Vec::new();
     // The request's transport timeout still bounds this read, including stalled bodies.
@@ -72,6 +63,33 @@ pub(super) fn submission_response(
         "Nomad operation failed"
     );
     Err(io::Error::other(error))
+}
+
+pub(super) fn collect_endpoint_secrets(endpoint: &reqwest::Url, secrets: &mut Vec<String>) {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use percent_encoding::percent_decode_str;
+
+    secrets.push(endpoint.username().to_owned());
+    if let Some(password) = endpoint.password() {
+        secrets.push(password.to_owned());
+    }
+    secrets.extend(endpoint.query_pairs().map(|(_, value)| value.into_owned()));
+    // Match reqwest authority extraction: invalid UTF-8 usernames disable Basic auth;
+    // invalid UTF-8 passwords are omitted, not replaced with lossy text.
+    if let Ok(username) = percent_decode_str(endpoint.username()).decode_utf8() {
+        let password = endpoint
+            .password()
+            .and_then(|password| percent_decode_str(password).decode_utf8().ok());
+        secrets.push(username.to_string());
+        if let Some(password) = &password {
+            secrets.push(password.to_string());
+        }
+        if !username.is_empty() || password.is_some() {
+            secrets
+                .push(STANDARD.encode(format!("{username}:{}", password.as_deref().unwrap_or(""))));
+        }
+    }
 }
 
 fn collect_request_strings(value: &serde_json::Value, strings: &mut Vec<String>) {
