@@ -39,6 +39,61 @@ fn preserves_nomad_request_failure_causes() {
     }
 }
 
+#[derive(Clone, Default)]
+struct SubmissionEvents(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SubmissionEvents {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        #[derive(Default)]
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                write!(&mut self.0, " {}={value:?}", field.name()).unwrap();
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
+#[test]
+fn submission_http_failure_identifies_operation_status_and_job() {
+    use tracing_subscriber::prelude::*;
+
+    let root = fixture_root();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let config = load_nomad_config(&root, &endpoint, None);
+    let job_id = deterministic_job_name(&config, b"shared-build-key");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request_with_body(&mut stream);
+        assert!(request.starts_with("POST /v1/jobs?namespace=telchar HTTP/1.1\r\n"));
+        write_json_response(&mut stream, 500, "leadership lost while committing log");
+    });
+    let captured = SubmissionEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(captured.clone()));
+    let error = tracing::dispatcher::with_default(&dispatch, || {
+        NomadClient::new(config).unwrap().submit(b"shared-build-key").unwrap_err()
+    });
+    server.join().unwrap();
+    assert!(error.to_string().contains("500"), "{error}");
+    assert!(!format!("{error:?}").contains("leadership lost"), "body is operator-only");
+    let events = captured.0.lock().unwrap();
+    let warning = events.iter().find(|fields| fields.contains("nomad.operation.failed"))
+        .expect("submission emits an operator warning");
+    for expected in ["Nomad job submission failed", "500", &job_id, "namespace=\"telchar\""] {
+        assert!(warning.contains(expected), "missing {expected}: {warning}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn submits_one_deterministic_job_with_operator_authentication() {
     let token_root = fixture_root();
