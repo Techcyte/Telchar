@@ -646,22 +646,42 @@ mod tests {
             uncertainty_sequence: 0,
             failure: None,
         }));
-        let observer = OwnershipObserver { health: health.clone(), owner_kind: DAEMON_OWNER_KIND };
+        let observer = OwnershipObserver {
+            health: health.clone(),
+            owner_kind: DAEMON_OWNER_KIND,
+        };
         observer.check_authority().unwrap();
         observer.observe_connection_failure();
-        assert_eq!(observer.check_authority().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            observer.check_authority().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         let mut state = health.lock().unwrap();
         state.confirm_renewal(started, Duration::from_secs(10), DAEMON_OWNER_KIND, 0);
         drop(state);
-        assert_eq!(observer.check_authority().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            observer.check_authority().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         let mut state = health.lock().unwrap();
         let sequence = state.uncertainty_sequence;
-        state.confirm_renewal(started, Duration::from_secs(10), DAEMON_OWNER_KIND, sequence);
+        state.confirm_renewal(
+            started,
+            Duration::from_secs(10),
+            DAEMON_OWNER_KIND,
+            sequence,
+        );
         drop(state);
         observer.check_authority().unwrap();
         health.lock().unwrap().deadline = Instant::now();
-        assert_ne!(observer.check_authority().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(health.lock().unwrap().failure, Some(SingletonOwnershipFailure::Fenced));
+        assert_ne!(
+            observer.check_authority().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            health.lock().unwrap().failure,
+            Some(SingletonOwnershipFailure::Fenced)
+        );
     }
 
     #[test]

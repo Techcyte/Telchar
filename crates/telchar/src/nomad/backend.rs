@@ -1,9 +1,9 @@
 //! Renders, submits, monitors, adopts, and cancels exact deterministic Nomad batch jobs.
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod submission_tests;
+#[cfg(test)]
+mod tests;
 
 use std::fs;
 use std::io::{self, Read};
@@ -837,16 +837,18 @@ impl NomadClient {
             .as_u64()
             .unwrap_or(u64::from(profile.priority().default()))
             as u8;
-        let authority = database.database().map_err(|error| {
-            NomadAttemptFailure::Terminal(io::Error::other(error))
-        })?;
+        let authority = database
+            .database()
+            .map_err(|error| NomadAttemptFailure::Terminal(io::Error::other(error)))?;
         let submission = self
             .submit_rendered_job_with_recovery(
                 shared_build_key,
                 attempt_ordinal,
                 execution.trace_context(),
                 rendered_job,
-                deadline,
+                deadline.min(
+                    submission_started + self.config.transfer_limits().authentication_lifetime(),
+                ),
                 &mut || {
                     if cancelled()? {
                         return Err(io::Error::new(
@@ -1245,12 +1247,18 @@ impl NomadClient {
         let deadline = deadline
             .min(Instant::now() + NOMAD_SUBMISSION_RECOVERY_WINDOW)
             .min(Instant::now() + self.config.transfer_limits().authentication_lifetime());
-        let job_id = deterministic_job_name_for_attempt(&self.config, shared_build_key, attempt_ordinal)?;
+        let job_id =
+            deterministic_job_name_for_attempt(&self.config, shared_build_key, attempt_ordinal)?;
         // Freeze capability, timestamps, and all execution constraints across HTTP replays.
         // The digest identifies this submission, not a new execution generation.
         let digest = Sha256::digest(serde_json::to_vec(&job).map_err(io::Error::other)?)
-            .iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         job["Job"]["Meta"]["telchar_submission_sha256"] = Value::String(digest.clone());
+        // Registration is create-only: a delayed prior commit must not become an update.
+        job["EnforceIndex"] = json!(true);
+        job["JobModifyIndex"] = json!(0);
         let mut reconcile = false;
         let mut retries = 0;
         let mut last_error = None;
@@ -1259,15 +1267,17 @@ impl NomadClient {
                 return Err(submission_recovery_exhausted(last_error));
             }
             let authority = check();
-            let result: io::Result<()> = match authority {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
+            let error = match authority {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => error,
                 Err(error) => return Err(error),
                 Ok(()) => {
                     let bounded = Self {
                         config: self.config.clone(),
                         client: self.client.clone(),
                         diagnostic_secrets: self.diagnostic_secrets.clone(),
-                        request_deadline: Some(deadline.min(Instant::now() + NOMAD_SUBMISSION_CALL_TIMEOUT)),
+                        request_deadline: Some(
+                            deadline.min(Instant::now() + NOMAD_SUBMISSION_CALL_TIMEOUT),
+                        ),
                     };
                     if reconcile {
                         match bounded.reconcile_submission(&job_id, &digest) {
@@ -1276,23 +1286,29 @@ impl NomadClient {
                                 reconcile = false;
                                 continue;
                             }
-                            Err(error) => Err(error),
+                            Err(error) => error,
                         }
                     } else {
-                        match bounded.submit_rendered_job(shared_build_key, attempt_ordinal, trace_context, &job) {
+                        match bounded.submit_rendered_job(
+                            shared_build_key,
+                            attempt_ordinal,
+                            trace_context,
+                            &job,
+                        ) {
                             Ok(submission) => return Ok(submission),
                             Err(error) => {
                                 // Never repeat a write until a leader-consistent read confirms absence.
                                 reconcile = true;
-                                Err(error)
+                                error
                             }
                         }
                     }
                 }
             };
-            let error = result.expect_err("submission errors reach retry classification");
-            if error.kind() != io::ErrorKind::WouldBlock
-                && !super::diagnostics::transient_submission_failure(&error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::AlreadyExists
+            ) && !super::diagnostics::transient_submission_failure(&error)
             {
                 return Err(error);
             }
@@ -1324,32 +1340,62 @@ impl NomadClient {
         }
     }
 
-    fn reconcile_submission(&self, job_id: &str, digest: &str) -> io::Result<Option<NomadSubmission>> {
-        let response = self.client
+    fn reconcile_submission(
+        &self,
+        job_id: &str,
+        digest: &str,
+    ) -> io::Result<Option<NomadSubmission>> {
+        let response = self
+            .client
             .get(format!("{}/v1/job/{job_id}", self.config.endpoint()))
-            .query(&[("namespace", self.config.namespace()), ("consistent", "true")])
+            .query(&[("namespace", self.config.namespace()), ("stale", "false")])
             .timeout(self.request_timeout()?)
             .send()
-            .map_err(|error| super::diagnostics::failure("Nomad submission reconciliation failed", error.without_url()))?;
+            .map_err(|error| {
+                super::diagnostics::failure(
+                    "Nomad submission reconciliation failed",
+                    error.without_url(),
+                )
+            })?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         let response = response.error_for_status().map_err(|error| {
-            super::diagnostics::failure("Nomad submission reconciliation failed", error.without_url())
+            super::diagnostics::failure(
+                "Nomad submission reconciliation failed",
+                error.without_url(),
+            )
         })?;
         let job: JobResponse = bounded_json(response, "Nomad submission reconciliation failed")?;
-        if job.id != job_id || job.namespace != self.config.namespace() || job.job_type != "batch"
+        if job.id != job_id
+            || job.namespace != self.config.namespace()
+            || job.job_type != "batch"
             || job.stopped
-            || job.meta.get("telchar_backend").map(String::as_str) != Some(self.config.target().name())
-            || job.meta.get("telchar_system").map(String::as_str) != Some(self.config.target().system())
-            || job.meta.get("telchar_submission_sha256").map(String::as_str) != Some(digest)
+            || job.meta.get("telchar_backend").map(String::as_str)
+                != Some(self.config.target().name())
+            || job.meta.get("telchar_system").map(String::as_str)
+                != Some(self.config.target().system())
+            || job
+                .meta
+                .get("telchar_submission_sha256")
+                .map(String::as_str)
+                != Some(digest)
         {
-            return Err(io::Error::other("Nomad submission reconciliation identity mismatch"));
+            return Err(io::Error::other(
+                "Nomad submission reconciliation identity mismatch",
+            ));
         }
-        tracing::info!(event = "nomad.submission.reconciled", job_id,
-            backend = self.config.target().name(), namespace = self.config.namespace(),
-            "Adopted exact Nomad job after uncertain submission response");
-        Ok(Some(NomadSubmission { job_id: job_id.to_owned(), evaluation_id: String::new() }))
+        tracing::info!(
+            event = "nomad.submission.reconciled",
+            job_id,
+            backend = self.config.target().name(),
+            namespace = self.config.namespace(),
+            "Adopted exact Nomad job after uncertain submission response"
+        );
+        Ok(Some(NomadSubmission {
+            job_id: job_id.to_owned(),
+            evaluation_id: String::new(),
+        }))
     }
 
     fn submit_rendered_job(
@@ -1422,8 +1468,13 @@ impl NomadClient {
 
 fn submission_recovery_exhausted(last_error: Option<io::Error>) -> io::Error {
     let source = last_error.unwrap_or_else(|| io::Error::other("submission deadline expired"));
-    io::Error::new(io::ErrorKind::TimedOut,
-        super::diagnostics::failure("Nomad submission recovery exhausted; execution identity retained for cleanup", source))
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        super::diagnostics::failure(
+            "Nomad submission recovery exhausted; execution identity retained for cleanup",
+            source,
+        ),
+    )
 }
 
 fn is_placement_withdrawn(error: &io::Error) -> bool {

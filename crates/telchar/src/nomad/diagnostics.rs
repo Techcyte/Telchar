@@ -24,6 +24,13 @@ pub(super) fn submission_response(
         .take((MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES + 1) as u64)
         .read_to_end(&mut bytes);
     let truncated = bytes.len() > MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES;
+    // Nomad returns this create-only conflict as HTTP 500 (some proxies use 400).
+    // Preserve only a safe category, never the body in a propagated error.
+    let index_conflict = matches!(status, 400 | 500)
+        && job["EnforceIndex"] == true
+        && job["JobModifyIndex"] == 0
+        && read.is_ok()
+        && bytes.starts_with(b"Enforcing job modify index 0: job already exists");
     bytes.truncate(MAXIMUM_SUBMISSION_DIAGNOSTIC_BYTES);
     let diagnostic = if read.is_err() {
         "[response body unavailable]".to_owned()
@@ -62,7 +69,14 @@ pub(super) fn submission_response(
         error_chain = ?error,
         "Nomad operation failed"
     );
-    Err(io::Error::other(error))
+    Err(io::Error::new(
+        if index_conflict {
+            io::ErrorKind::AlreadyExists
+        } else {
+            io::ErrorKind::Other
+        },
+        error,
+    ))
 }
 
 pub(super) fn collect_endpoint_secrets(endpoint: &reqwest::Url, secrets: &mut Vec<String>) {

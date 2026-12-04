@@ -278,6 +278,7 @@ fn cancelled_execution(stalled: bool) {
         telchar::shared_build::SharedBuildAccess::Follower(_) => panic!("build leads"),
     };
     let started = std::time::Instant::now();
+    let mut cancellation_checks = 0;
     let error = client
         .execute(
             database.url(),
@@ -286,7 +287,10 @@ fn cancelled_execution(stalled: bool) {
             &mut |_| Ok(()),
             &shared_builds,
             1024,
-            &mut || Ok(true),
+            &mut || {
+                cancellation_checks += 1;
+                Ok(cancellation_checks > 1)
+            },
         )
         .expect_err("cancelled execution rejects");
     if stalled {
@@ -497,6 +501,7 @@ fn timeout_stops_only_the_exact_submitted_nomad_job() {
         telchar::shared_build::SharedBuildAccess::Leader(leader) => leader,
         telchar::shared_build::SharedBuildAccess::Follower(_) => panic!("build leads"),
     };
+    let mut cancellation_checks = 0;
     let error = client
         .execute(
             database.url(),
@@ -506,7 +511,10 @@ fn timeout_stops_only_the_exact_submitted_nomad_job() {
             &shared_builds,
             1024,
             &mut || {
-                thread::sleep(Duration::from_millis(1100));
+                cancellation_checks += 1;
+                if cancellation_checks > 1 {
+                    thread::sleep(Duration::from_millis(1100));
+                }
                 Ok(false)
             },
         )
@@ -519,20 +527,25 @@ fn timeout_stops_only_the_exact_submitted_nomad_job() {
 
 #[test]
 fn configured_backend_does_not_retry_callback_recorded_build_failure() {
-    callback_recorded_failure(true, true);
+    callback_recorded_failure(true, true, false);
 }
 
 #[test]
 fn configured_backend_keeps_callback_infrastructure_failure_distinct() {
-    callback_recorded_failure(false, true);
+    callback_recorded_failure(false, true, false);
 }
 
 #[test]
 fn callback_failure_retains_obligation_when_cleanup_is_uncertain() {
-    callback_recorded_failure(true, false);
+    callback_recorded_failure(true, false, false);
 }
 
-fn callback_recorded_failure(ordinary: bool, cleanup_confirmed: bool) {
+#[test]
+fn configured_backend_recovers_submission_without_changing_callback_attempt() {
+    callback_recorded_failure(true, true, true);
+}
+
+fn callback_recorded_failure(ordinary: bool, cleanup_confirmed: bool, recover_submission: bool) {
     let root = fixture_root();
     let listener = TcpListener::bind("127.0.0.1:0").expect("HTTP fixture binds");
     let endpoint = format!(
@@ -548,8 +561,26 @@ fn callback_recorded_failure(ordinary: bool, cleanup_confirmed: bool) {
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (mut submit, _) = listener.accept().expect("submit accepts");
-        assert!(read_http_request_with_body(&mut submit).contains(&served_job));
-        write_json_response(&mut submit, 200, r#"{"EvalID":"evaluation-1"}"#);
+        let first_request = read_http_request_with_body(&mut submit);
+        assert!(first_request.contains(&served_job));
+        if recover_submission {
+            write_json_response(&mut submit, 500, "node is not the leader");
+            let (mut reconcile, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut reconcile);
+            assert!(request.starts_with(&format!("GET /v1/job/{served_job}?")));
+            assert!(request.contains("stale=false"));
+            write_json_response(&mut reconcile, 404, "job not found");
+            let (mut retry, _) = listener.accept().unwrap();
+            let retry_request = read_http_request_with_body(&mut retry);
+            assert_eq!(
+                first_request.split_once("\r\n\r\n").unwrap().1,
+                retry_request.split_once("\r\n\r\n").unwrap().1,
+                "same callback identity and attempt payload"
+            );
+            write_json_response(&mut retry, 200, r#"{"EvalID":"evaluation-1"}"#);
+        } else {
+            write_json_response(&mut submit, 200, r#"{"EvalID":"evaluation-1"}"#);
+        }
         let (mut status, _) = listener.accept().expect("status accepts");
         let _ = read_http_request(&mut status);
         write_json_response(

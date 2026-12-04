@@ -29,6 +29,41 @@ The allocation initiates; Telchar never discovers client addresses or dials allo
 
 Output transfer preserves every Nix-daemon signature through gateway import; gateway path queries also return signatures added by the gateway daemon. Path metadata requires the bounded `signatures` array described in [transfer messages](ipc-and-transfer-messages.md). Run matching gateway/worker schema versions together; mismatched strict metadata fails closed. Signature retention does not enable upload-signature enforcement.
 
+## Brief submission outages
+
+An admitted execution tolerates transient Nomad submission failures for at most
+15 seconds, capped by its remaining execution deadline and callback authentication
+lifetime. Each HTTP call (including response-body reads) is capped at 2 seconds and
+the remaining window. Exponential backoff starts at 100–199 ms and caps at 5 seconds.
+Cancellation and singleton ownership are checked before requests and during backoff;
+uncertain ownership permits no submission writes.
+
+This applies to transport failures and HTTP 429, 500, 502, 503 and 504, not ordinary
+validation or authentication failures. It does not consume `max_retries`, create a
+new execution attempt, or retry a failed build. Standalone client submission helpers
+remain one-shot. Exhaustion reports `Nomad submission recovery exhausted`; retained
+execution obligations keep inputs and capacity accounted until exact cleanup.
+
+After an uncertain response, Telchar queries the exact job with `stale=false`, which
+routes Nomad reads to its ready leader. A matching job is adopted without another
+registration, even if no allocation has appeared yet; its original evaluation ID is
+unavailable in dispatch diagnostics. Matching requires the backend, namespace,
+system, batch type, non-stopped state and fingerprint of the frozen submission.
+Failed reads never count as absence. Only an explicit 404 permits replay, using the
+same rendered payload, deterministic job ID, callback capability and attempt.
+Create-only registration (`EnforceIndex=true`, `JobModifyIndex=0`) prevents an
+observed existing job from being overwritten; its already-exists response triggers
+reconciliation, not a new attempt.
+
+This is not a distributed exactly-once guarantee. Nomad checks the modify index
+before committing through Raft, and an earlier timed-out RPC can still be in flight.
+Repeated registration can create another evaluation even when the job specification
+is unchanged; delayed overlapping requests can therefore have scheduling side
+effects. Telchar avoids known committed-job replays and independent job identities,
+but does not promise zero extra execution during a control-plane transition. Job
+GC or operator mutation during the recovery window also limits reconciliation.
+Restart recovery remains exact-job adoption, not automatic resubmission.
+
 ## Submission failure diagnostics
 
 Failed job submissions emit `nomad.operation.failed` warnings with the HTTP status,
