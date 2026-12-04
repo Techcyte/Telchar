@@ -490,3 +490,21 @@ fn submission_transient_http_classes_reconcile_before_replay() {
         assert_eq!(requests[0].1, requests[2].1);
     }
 }
+
+#[test]
+fn submission_adopts_committed_job_after_truncated_success_body() {
+    let job = Arc::new(Mutex::new(Value::Null));
+    let stored = job.clone();
+    let server = SubmissionServer::new(move |index, _, body, stream| match index {
+        0 => {
+            *stored.lock().unwrap() = body["Job"].clone();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"EvalID\":").unwrap();
+        }
+        1 => respond(stream, 200, &stored.lock().unwrap().to_string()),
+        _ => panic!("lost response body must not cause another registration"),
+    });
+    let (_root, client) = submission_client(&server.endpoint);
+    let submission = submit_recovering(&client, Duration::from_secs(2), &mut || Ok(())).unwrap();
+    assert_eq!(submission.job_id(), job.lock().unwrap()["ID"]);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
