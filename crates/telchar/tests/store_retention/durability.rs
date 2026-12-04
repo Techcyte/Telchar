@@ -248,3 +248,131 @@ fn real_permanent_root_preserves_leased_path_while_gc_collects_unrooted_control(
     daemon.stop().expect("fixture daemon stops");
     fixture.cleanup().expect("fixture cleans up");
 }
+
+#[test]
+fn hook_root_preparation_does_not_wait_for_history_pruning() {
+    use telchar::{backend::BackendKind, persistence};
+    let fixture = NixFixture::create().unwrap();
+    let mut daemon = fixture.start_daemon(TrustMode::Trusted).unwrap();
+    let output = build_fixture_path(&fixture, &daemon, "hook-prune-contention", "retained");
+    let roots = fixture.root().join("hook-roots");
+    fs::create_dir(&roots).unwrap();
+    fs::set_permissions(&roots, fs::Permissions::from_mode(0o700)).unwrap();
+    let postgres = PostgresFixture::start();
+    persistence::migrate(postgres.url()).unwrap();
+    let database = persistence::Database::connect(postgres.url())
+        .unwrap()
+        .with_post_build_hooks(true);
+    let old = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hook-prune-old.drv";
+    let new = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hook-prune-new.drv";
+    let backend = || {
+        NixStoreRetentionBackend::new_with_store_directory(
+            daemon.store_url(),
+            daemon.store_dir(),
+            &roots,
+        )
+        .unwrap()
+    };
+    for drv in [old, new] {
+        persistence::claim_shared_build(
+            &database,
+            drv,
+            &[1; 32],
+            "local",
+            BackendKind::Local,
+            BackendKind::Local.capabilities(),
+            None,
+            &[output.to_str().unwrap()],
+        )
+        .unwrap();
+        persistence::start_shared_build(&database, drv).unwrap();
+        persistence::collect_shared_build(&database, drv).unwrap();
+    }
+    telchar::service::hook_delivery::prepare_outputs(
+        &database,
+        old,
+        &mut backend(),
+        &[output.to_str().unwrap().to_owned()],
+    )
+    .unwrap();
+    persistence::complete_shared_build_success(
+        &database,
+        old,
+        &serde_json::json!({}),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let delivery =
+        persistence::claim_post_build_hooks(&database, "published", Duration::from_secs(60))
+            .unwrap()
+            .unwrap();
+    persistence::acknowledge_post_build_hooks(&database, &delivery).unwrap();
+    let mut blocking = postgres.connect();
+    let blocking_pid: i32 = blocking
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut transaction = blocking.transaction().unwrap();
+    transaction
+        .query_one(
+            "SELECT attempt_id FROM post_build_hooks_outbox WHERE attempt_id=$1 FOR UPDATE",
+            &[&delivery.attempt_id],
+        )
+        .unwrap();
+    let cleanup_database = database.clone();
+    let mut cleanup_backend = backend();
+    let cleanup = std::thread::spawn(move || {
+        telchar::service::hook_delivery::reconcile_released_roots(
+            &cleanup_database,
+            &mut cleanup_backend,
+        )
+    });
+    let mut observer = postgres.connect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: bool = observer.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'DELETE FROM post_build_hooks_outbox%')", &[&blocking_pid]).unwrap().get(0);
+        if waiting {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup never reached history pruning"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let preparing_database = database.clone();
+    let mut preparing_backend = backend();
+    let path = output.to_str().unwrap().to_owned();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let preparation = std::thread::spawn(move || {
+        done_tx
+            .send(telchar::service::hook_delivery::prepare_outputs(
+                &preparing_database,
+                new,
+                &mut preparing_backend,
+                &[path],
+            ))
+            .unwrap();
+    });
+    let result = done_rx.recv_timeout(Duration::from_secs(2));
+    // Always unblock the red path before asserting, without killing fixture work.
+    transaction.rollback().unwrap();
+    cleanup.join().unwrap().unwrap();
+    preparation.join().unwrap();
+    assert!(
+        result.is_ok(),
+        "unrelated history pruning held the retention directory lock: {result:?}"
+    );
+    result.unwrap().unwrap();
+    let attempt = persistence::read_shared_build_attempt(&database, new)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read_link(roots.join(format!("hook_delivery-{}-0", attempt.attempt_id))).unwrap(),
+        output
+    );
+    daemon.collect_garbage().unwrap();
+    assert!(daemon.is_valid_path(&output).unwrap());
+    daemon.stop().unwrap();
+    fixture.cleanup().unwrap();
+}
