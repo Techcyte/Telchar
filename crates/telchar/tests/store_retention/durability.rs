@@ -345,14 +345,23 @@ fn hook_root_preparation_does_not_wait_for_history_pruning() {
     let path = output.to_str().unwrap().to_owned();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let preparation = std::thread::spawn(move || {
-        done_tx
-            .send(telchar::service::hook_delivery::prepare_outputs(
+        let result = telchar::service::hook_delivery::prepare_outputs(
+            &preparing_database,
+            new,
+            &mut preparing_backend,
+            &[path],
+        )
+        .and_then(|()| {
+            persistence::complete_shared_build_success(
                 &preparing_database,
                 new,
-                &mut preparing_backend,
-                &[path],
-            ))
-            .unwrap();
+                &serde_json::json!({}),
+                Duration::from_secs(60),
+            )
+            .map(|build| build.state)
+            .map_err(std::io::Error::other)
+        });
+        done_tx.send(result).unwrap();
     });
     let result = done_rx.recv_timeout(Duration::from_secs(2));
     // Always unblock the red path before asserting, without killing fixture work.
@@ -363,7 +372,10 @@ fn hook_root_preparation_does_not_wait_for_history_pruning() {
         result.is_ok(),
         "unrelated history pruning held the retention directory lock: {result:?}"
     );
-    result.unwrap().unwrap();
+    assert_eq!(
+        result.unwrap().unwrap(),
+        persistence::SharedBuildState::Succeeded
+    );
     let attempt = persistence::read_shared_build_attempt(&database, new)
         .unwrap()
         .unwrap();

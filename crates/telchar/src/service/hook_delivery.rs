@@ -362,12 +362,16 @@ pub fn reconcile_released_roots(
         persistence::prune_post_build_hooks(database).map_err(io::Error::other)?;
         return Ok(());
     }
-    let _lock = retention.hook_delivery_lock()?;
-    let roots =
-        persistence::read_post_build_hook_root_cleanup(database, 256).map_err(io::Error::other)?;
-    for root in roots {
-        release_root(database, retention, &root)?;
+    {
+        let _lock = retention.hook_delivery_lock()?;
+        let roots = persistence::read_post_build_hook_root_cleanup(database, 256)
+            .map_err(io::Error::other)?;
+        for root in roots {
+            release_root(database, retention, &root)?;
+        }
     }
+    // Pruning only removes released durable history, not physical roots. Keep its
+    // potentially expensive database scans out of the output-protection lock.
     persistence::prune_post_build_hooks(database).map_err(io::Error::other)?;
     Ok(())
 }
