@@ -2307,11 +2307,14 @@ maximum_diagnostic_bytes = 1024
                 4096,
                 &mut || Ok(false),
             );
+            let error = result.unwrap_err();
+            let error_message = error
+                .get_ref()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| error.to_string());
             assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Nomad job submission failed")
+                error_message.contains("Nomad job submission failed"),
+                "Expected error message to contain 'Nomad job submission failed', got: {error_message}"
             );
             server.join().unwrap();
         });
