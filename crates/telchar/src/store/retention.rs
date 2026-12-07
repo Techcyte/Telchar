@@ -533,10 +533,15 @@ fn release_paths(root_directory: &Path, released: &[ReleasedRetentionEntry]) -> 
                     return Err(error);
                 }
                 tracing::debug!(name: "store.retention.release_validated", operation = "release");
-                fs::remove_file(&root_path).map_err(|error| {
-                    log_retention_failure("release-remove-root", &error);
-                    cleanup_error(error)
-                })?;
+                match fs::remove_file(&root_path) {
+                    Ok(()) => {}
+                    // A concurrent releaser may have removed this validated root.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        log_retention_failure("release-remove-root", &error);
+                        return Err(cleanup_error(error));
+                    }
+                }
             }
             Ok(_) => {
                 let error = retention_error();
