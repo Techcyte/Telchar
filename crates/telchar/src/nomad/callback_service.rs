@@ -2281,8 +2281,9 @@ maximum_diagnostic_bytes = 1024
                         assert!(registry.input_closure(&request, "nomad", &job, attempt.attempt_id - 1).is_none(), "stale attempt cannot retrieve successor metadata");
                     }
                     // Missing infrastructure triggers the real execute retry transition;
-                    // final submission failure bounds the fixture without faking a callback result.
-                    let (status, body) = if !later_ordinal && ordinal == 1 { (200, r#"{"EvalID":"first"}"#) } else { (500, "{}") };
+                    // A permanent final rejection bounds the fixture without faking a callback
+                    // result; a transient 500 would require serving submission reconciliation.
+                    let (status, body) = if !later_ordinal && ordinal == 1 { (200, r#"{"EvalID":"first"}"#) } else { (400, "{}") };
                     write!(stream, "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                     if !later_ordinal && ordinal == 1 {
                         let (mut status, _) = listener.accept().unwrap();
