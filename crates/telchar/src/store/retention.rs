@@ -532,6 +532,7 @@ fn release_paths(root_directory: &Path, released: &[ReleasedRetentionEntry]) -> 
                     log_retention_failure("release-conflict", &error);
                     return Err(error);
                 }
+                tracing::debug!(name: "store.retention.release_validated", operation = "release");
                 fs::remove_file(&root_path).map_err(|error| {
                     log_retention_failure("release-remove-root", &error);
                     cleanup_error(error)
