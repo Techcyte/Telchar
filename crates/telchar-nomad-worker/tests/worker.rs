@@ -423,6 +423,19 @@ fn completion_missing_optional_credentials_does_not_prevent_worker_startup() {
         ("TELCHAR_RUNTIME_LIMIT_SECONDS".into(), "60".into()),
     ]);
     WorkerConfig::from_lookup(|name| environment.get(name).cloned()).unwrap();
+    let identities = (0..8)
+        .map(|index| {
+            serde_json::json!({
+                "name":format!("artifact_{index}"), "audiences":vec!["a".repeat(256); 8],
+                "ttl_seconds":3600,"env":false,"file":true,
+            })
+        })
+        .collect::<Vec<_>>();
+    environment.insert(
+        "TELCHAR_COMPLETION_IDENTITIES".into(),
+        serde_json::to_string(&identities).unwrap(),
+    );
+    WorkerConfig::from_lookup(|name| environment.get(name).cloned()).unwrap();
     environment.insert(
         "TELCHAR_COMPLETION_ENVIRONMENT".into(),
         "[\"TELCHAR_TRANSFER_CAPABILITY\"]".into(),
