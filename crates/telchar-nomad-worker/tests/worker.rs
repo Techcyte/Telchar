@@ -414,6 +414,23 @@ fn check_manifest_failure(level: &str) {
 }
 
 #[test]
+fn completion_missing_optional_credentials_does_not_prevent_worker_startup() {
+    let mut environment = workload_environment("ws://127.0.0.1:1234/callback");
+    environment.extend([
+        ("TELCHAR_COMPLETION_HOOK".into(), serde_json::json!({"command":["/helper"],"timeout_seconds":5,"failure_policy":"continue"}).to_string()),
+        ("TELCHAR_COMPLETION_ENVIRONMENT".into(), "[]".into()),
+        ("TELCHAR_COMPLETION_IDENTITIES".into(), serde_json::json!([{"name":"artifact_authorization","audiences":["artifact"],"ttl_seconds":3600,"env":true,"file":true}]).to_string()),
+        ("TELCHAR_RUNTIME_LIMIT_SECONDS".into(), "60".into()),
+    ]);
+    WorkerConfig::from_lookup(|name| environment.get(name).cloned()).unwrap();
+    environment.insert(
+        "TELCHAR_COMPLETION_ENVIRONMENT".into(),
+        "[\"TELCHAR_TRANSFER_CAPABILITY\"]".into(),
+    );
+    assert!(WorkerConfig::from_lookup(|name| environment.get(name).cloned()).is_err());
+}
+
+#[test]
 fn parses_exact_workload_identity_environment() {
     let environment = workload_environment("ws://127.0.0.1:1234/callback");
     let config = WorkerConfig::from_lookup(|name| environment.get(name).cloned())

@@ -705,6 +705,18 @@ pub(super) fn validate_nomad_backends(
                     .or_else(|| group.sidecars.clone())
                     .unwrap_or_default(),
             )?;
+            let completion_hook = backend
+                .completion_hook
+                .or_else(|| group.completion_hook.clone());
+            if let Some(hook) = &completion_hook {
+                hook.validate(transfer_limits.transfer_idle_timeout())?;
+            }
+            let workload_identities = validate_nomad_workload_identities(
+                backend
+                    .workload_identities
+                    .or_else(|| group.workload_identities.clone())
+                    .unwrap_or_default(),
+            )?;
             let speculative_placement_timeout =
                 backend.speculative_placement_timeout_seconds.unwrap_or(5);
             if !(1..=120).contains(&speculative_placement_timeout) {
@@ -763,6 +775,8 @@ pub(super) fn validate_nomad_backends(
                 prestart,
                 environment,
                 sidecars,
+                completion_hook,
+                workload_identities,
             });
         }
     }
@@ -1013,6 +1027,36 @@ pub(super) fn validate_nomad_environment(
         return Err(invalid("Nomad task environment is invalid"));
     }
     Ok(environment)
+}
+
+fn validate_nomad_workload_identities(
+    identities: Vec<NomadWorkloadIdentity>,
+) -> io::Result<Vec<NomadWorkloadIdentity>> {
+    let mut names = std::collections::BTreeSet::new();
+    if identities.len() > 8
+        || identities.iter().any(|identity| {
+            identity.name.is_empty()
+                || identity.name.len() > 128
+                || !identity
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                || identity.name == "telchar_transfer"
+                || !names.insert(&identity.name)
+                || !(1..=86400).contains(&identity.ttl_seconds)
+                || (!identity.env && !identity.file)
+                || identity.audiences.is_empty()
+                || identity.audiences.len() > 8
+                || identity.audiences.iter().any(|audience| {
+                    audience.is_empty()
+                        || audience.len() > 256
+                        || audience.chars().any(char::is_control)
+                })
+        })
+    {
+        return Err(invalid("Nomad workload identities are invalid"));
+    }
+    Ok(identities)
 }
 
 fn validate_nomad_sidecars(raw: Vec<RawNomadSidecar>) -> io::Result<Vec<NomadSidecar>> {

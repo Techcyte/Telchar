@@ -33,16 +33,29 @@ fn completion_hook_and_identities_render_without_changing_callback_identity() {
     let task = &job["Job"]["TaskGroups"][0]["Tasks"][0];
     let identities = task["Identities"].as_array().unwrap();
     assert_eq!(identities.len(), 2);
-    assert_eq!(identities[0], plain["Job"]["TaskGroups"][0]["Tasks"][0]["Identities"][0]);
-    assert_eq!(identities[1], serde_json::json!({
-        "Name": "artifact_authorization", "Audience": ["artifact-service"],
-        "TTL": 3_600_000_000_000_u64, "Env": false, "File": true
-    }));
-    let hook: Value = serde_json::from_str(task["Env"]["TELCHAR_COMPLETION_HOOK"].as_str().unwrap()).unwrap();
-    assert_eq!(hook["command"], serde_json::json!(["/opt/helpers/complete", "--observe"]));
+    assert_eq!(
+        identities[0],
+        plain["Job"]["TaskGroups"][0]["Tasks"][0]["Identities"][0]
+    );
+    assert_eq!(
+        identities[1],
+        serde_json::json!({
+            "Name": "artifact_authorization", "Audience": ["artifact-service"],
+            "TTL": 3_600_000_000_000_u64, "Env": false, "File": true
+        })
+    );
+    let hook: Value =
+        serde_json::from_str(task["Env"]["TELCHAR_COMPLETION_HOOK"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        hook["command"],
+        serde_json::json!(["/opt/helpers/complete", "--observe"])
+    );
     assert_eq!(hook["failure_policy"], "continue");
     let inherited = COMPLETION.replace("backends.nomad.nomad-test.", "backends.nomad.");
-    assert_eq!(configured_job(&root, &inherited).unwrap()["Job"]["TaskGroups"][0]["Tasks"], job["Job"]["TaskGroups"][0]["Tasks"]);
+    assert_eq!(
+        configured_job(&root, &inherited).unwrap()["Job"]["TaskGroups"][0]["Tasks"],
+        job["Job"]["TaskGroups"][0]["Tasks"]
+    );
     assert!(plain["Job"]["TaskGroups"][0]["Tasks"][0]["Env"]["TELCHAR_COMPLETION_HOOK"].is_null());
     fs::remove_dir_all(root).unwrap();
 }
@@ -51,18 +64,27 @@ fn completion_hook_and_identities_render_without_changing_callback_identity() {
 fn completion_configuration_rejects_unbounded_hooks_and_identity_collisions() {
     let root = fixture_root();
     for extra in [
-        COMPLETION.replace("failure_policy = \"continue\"", "failure_policy = \"ignore\""),
+        COMPLETION.replace(
+            "failure_policy = \"continue\"",
+            "failure_policy = \"ignore\"",
+        ),
         COMPLETION.replace("failure_policy = \"continue\"", ""),
         COMPLETION.replace("timeout_seconds = 10", "timeout_seconds = 0"),
         COMPLETION.replace("timeout_seconds = 10", "timeout_seconds = 301"),
-        COMPLETION.replace("command = [\"/opt/helpers/complete\", \"--observe\"]", "command = []"),
+        COMPLETION.replace(
+            "command = [\"/opt/helpers/complete\", \"--observe\"]",
+            "command = []",
+        ),
         COMPLETION.replace("artifact_authorization", "telchar_transfer"),
         COMPLETION.replace("artifact_authorization", "bad-name"),
         COMPLETION.replace("ttl_seconds = 3600", "ttl_seconds = 0"),
         COMPLETION.replace("file = true", "file = false"),
         COMPLETION.replace("audiences = [\"artifact-service\"]", "audiences = []"),
     ] {
-        assert_eq!(configured_job(&root, &extra).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            configured_job(&root, &extra).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }

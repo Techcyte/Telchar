@@ -788,6 +788,52 @@ pub struct NomadTaskTemplate {
     pub(crate) data: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompletionFailurePolicy {
+    Continue,
+    Fail,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NomadCompletionHook {
+    pub command: Vec<String>,
+    #[serde(default = "completion_timeout_seconds")]
+    pub timeout_seconds: u64,
+    pub failure_policy: CompletionFailurePolicy,
+}
+
+fn completion_timeout_seconds() -> u64 {
+    10
+}
+
+impl NomadCompletionHook {
+    pub fn validate(&self, idle_timeout: Duration) -> io::Result<()> {
+        if self.command.is_empty()
+            || self.command.len() > 64
+            || self.command[0].is_empty()
+            || self.command.iter().any(|argument| argument.contains('\0'))
+            || self.command.iter().map(String::len).sum::<usize>() > 16 * 1024
+            || !(1..=300).contains(&self.timeout_seconds)
+            || Duration::from_secs(self.timeout_seconds) >= idle_timeout
+        {
+            return Err(invalid("Nomad completion hook is invalid"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NomadWorkloadIdentity {
+    pub name: String,
+    pub audiences: Vec<String>,
+    pub ttl_seconds: u64,
+    pub env: bool,
+    pub file: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NomadBackendConfig {
     pub(super) producer_affinity_priority: bool,
@@ -824,6 +870,8 @@ pub struct NomadBackendConfig {
     pub(super) prestart: Option<NomadPrestartConfig>,
     pub(super) environment: BTreeMap<String, String>,
     pub(super) sidecars: Vec<NomadSidecar>,
+    pub(super) completion_hook: Option<NomadCompletionHook>,
+    pub(super) workload_identities: Vec<NomadWorkloadIdentity>,
 }
 
 impl NomadBackendConfig {
@@ -994,6 +1042,14 @@ impl NomadBackendConfig {
 
     pub fn sidecars(&self) -> &[NomadSidecar] {
         &self.sidecars
+    }
+
+    pub fn completion_hook(&self) -> Option<&NomadCompletionHook> {
+        self.completion_hook.as_ref()
+    }
+
+    pub fn workload_identities(&self) -> &[NomadWorkloadIdentity] {
+        &self.workload_identities
     }
 }
 

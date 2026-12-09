@@ -1,6 +1,7 @@
 //! Runs the allocation-side authenticated transfer session, resolves inputs, invokes Nix, and returns logs and outputs.
 
 mod callback_connection;
+mod completion;
 
 use std::io;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -60,6 +61,8 @@ pub struct WorkerSession {
     input_substitution_timeout: std::time::Duration,
     input_backend: String,
     input_roots: Option<GatewayStoreConnection>,
+    completion_hook: Option<completion::CompletionHook>,
+    build_observed: Option<(u64, u64)>,
 }
 
 impl WorkerSession {
@@ -231,6 +234,16 @@ impl WorkerSession {
         if prepared.iter().any(|path| !valid.contains(path)) {
             return Err(invalid("prepared worker input is unavailable"));
         }
+        let started_at = self
+            .completion_hook
+            .as_ref()
+            .map(|_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|value| value.as_millis() as u64)
+                    .map_err(|_| invalid("worker observation clock is invalid"))
+            })
+            .transpose()?;
         let result = store.build_derivation_with_policy(&request, specification.output_substitution, &mut |message| {
             for chunk in message.chunks(MAXIMUM_AUTHENTICATION_METADATA_BYTES) {
                 tracing::debug!(event = "worker.build.output", sequence, output = %String::from_utf8_lossy(chunk));
@@ -255,6 +268,15 @@ impl WorkerSession {
             }
             Ok(())
         });
+        if let Some(started_at) = started_at {
+            self.build_observed = Some((
+                started_at,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| invalid("worker observation clock is invalid"))?
+                    .as_millis() as u64,
+            ));
+        }
         tracing::info!(event = "worker.build.log_summary", chunk_count = sequence);
         result
     }
@@ -305,6 +327,34 @@ impl WorkerSession {
         expected_outputs.sort();
         if actual_outputs != expected_outputs {
             return Err(invalid("worker build output set is inconsistent"));
+        }
+        if let Some(hook) = &self.completion_hook {
+            let (started_at, completed_at) = self
+                .build_observed
+                .ok_or_else(|| invalid("worker completion requires observed build result"))?;
+            let context = serde_json::json!({
+                "version": 1,
+                "derivation_path": self.manifest.derivation_path,
+                "outputs": expected_outputs.iter().map(|(name, path)| {
+                    Ok(serde_json::json!({
+                        "name": std::str::from_utf8(name).map_err(|_| invalid("worker completion output name is invalid"))?,
+                        "path": std::str::from_utf8(path).map_err(|_| invalid("worker completion output path is invalid"))?,
+                    }))
+                }).collect::<io::Result<Vec<_>>>()?,
+                "outcome": match result.status() {
+                    nix_worker_protocol::WorkerBuildStatus::Built => "built",
+                    nix_worker_protocol::WorkerBuildStatus::AlreadyValid => "already-valid",
+                    nix_worker_protocol::WorkerBuildStatus::Failed(_) => unreachable!(),
+                },
+                "store_uri": store_uri,
+                "execution": hook.execution,
+                "observed": {"build_request_started_at": started_at, "build_result_received_at": completed_at},
+            });
+            let context = encode_metadata(&context, MAXIMUM_MANIFEST_METADATA_BYTES)?;
+            if let Err(error) = hook.run(&context, self.connection_deadline) {
+                self.report_failure(&error, self.maximum_failure_message_bytes)?;
+                return Err(error);
+            }
         }
         let expected_paths = expected_outputs
             .iter()
@@ -677,6 +727,9 @@ pub struct WorkerConfig {
     authentication: Authentication,
     transfer_compression: TransferCompression,
     trace_context: telchar_telemetry::TraceContext,
+    completion_hook: Option<telchar::service::config::NomadCompletionHook>,
+    completion_environment: std::collections::BTreeMap<String, String>,
+    runtime_limit: std::time::Duration,
 }
 
 impl WorkerConfig {
@@ -845,7 +898,80 @@ impl WorkerConfig {
             "none" => TransferCompression::None,
             _ => return Err(invalid("worker transfer compression is invalid")),
         };
+        let completion_hook = lookup("TELCHAR_COMPLETION_HOOK")
+            .map(|value| {
+                let hook: telchar::service::config::NomadCompletionHook =
+                    serde_json::from_str(&value)
+                        .map_err(|_| invalid("worker completion hook is invalid"))?;
+                hook.validate(transfer_idle_timeout)?;
+                Ok::<_, io::Error>(hook)
+            })
+            .transpose()?;
+        let mut completion_environment = std::collections::BTreeMap::new();
+        let mut runtime_limit = maximum_connection_lifetime;
+        if completion_hook.is_some() {
+            runtime_limit = required(&mut lookup, "TELCHAR_RUNTIME_LIMIT_SECONDS")?
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| *seconds > 0)
+                .map(std::time::Duration::from_secs)
+                .ok_or_else(|| invalid("worker completion runtime limit is invalid"))?;
+            let names: Vec<String> =
+                serde_json::from_str(&required(&mut lookup, "TELCHAR_COMPLETION_ENVIRONMENT")?)
+                    .map_err(|_| invalid("worker completion environment is invalid"))?;
+            if names.len() > 64
+                || names.iter().any(|name| {
+                    name.starts_with("TELCHAR_")
+                        || name.starts_with("NOMAD_")
+                        || name.len() > 128
+                        || !name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                })
+            {
+                return Err(invalid("worker completion environment is invalid"));
+            }
+            for name in ["PATH", "TMPDIR", "LANG", "LC_ALL"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(names)
+            {
+                if let Some(value) = lookup(&name) {
+                    completion_environment.insert(name, value);
+                }
+            }
+            let identities: Vec<telchar::service::config::NomadWorkloadIdentity> =
+                serde_json::from_str(&required(&mut lookup, "TELCHAR_COMPLETION_IDENTITIES")?)
+                    .map_err(|_| invalid("worker completion identities are invalid"))?;
+            for identity in identities {
+                if identity.name == "telchar_transfer"
+                    || identity.name.is_empty()
+                    || identity.name.len() > 128
+                    || !identity
+                        .name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return Err(invalid("worker completion identity name is invalid"));
+                }
+                if identity.env {
+                    let name = format!("NOMAD_TOKEN_{}", identity.name);
+                    if let Some(value) = lookup(&name) {
+                        completion_environment.insert(name, value);
+                    }
+                }
+                if identity.file {
+                    let name = "NOMAD_SECRETS_DIR".to_owned();
+                    if let Some(value) = lookup(&name) {
+                        completion_environment.insert(name, value);
+                    }
+                }
+            }
+        }
         Ok(Self {
+            completion_hook,
+            completion_environment,
+            runtime_limit,
             input_source,
             input_substitution_timeout,
             transfer_compression,
@@ -1119,6 +1245,24 @@ pub fn receive_manifest(config: &WorkerConfig) -> io::Result<WorkerSession> {
         config.transfer_chunk_bytes(),
         config.maximum_connection_lifetime(),
     )?;
+    if let Some(configuration) = &config.completion_hook {
+        let authentication = config.authentication();
+        session.completion_hook = Some(completion::CompletionHook {
+            configuration: configuration.clone(),
+            environment: config.completion_environment.clone(),
+            execution: serde_json::json!({
+                "backend": authentication.backend,
+                "namespace": authentication.namespace,
+                "job_id": authentication.job_id,
+                "allocation_id": authentication.allocation_id,
+                "task": authentication.task,
+                "shared_build_digest": authentication.shared_build_digest,
+            }),
+            deadline: Instant::now()
+                .checked_add(config.runtime_limit)
+                .ok_or_else(|| invalid("worker completion runtime limit is invalid"))?,
+        });
+    }
     session.input_source = config.input_source;
     session.input_substitution_timeout = config.input_substitution_timeout;
     session.input_backend = config.authentication.backend.clone();
@@ -1209,6 +1353,8 @@ fn receive_negotiated_manifest(
         input_substitution_timeout: std::time::Duration::from_secs(60),
         input_backend: String::new(),
         input_roots: None,
+        completion_hook: None,
+        build_observed: None,
         socket,
         compression,
         manifest,
@@ -2036,10 +2182,7 @@ fn request_signature(
     Ok(URL_SAFE_NO_PAD.encode(signer.finalize().into_bytes()))
 }
 
-fn required(
-    lookup: &mut impl FnMut(&str) -> Option<String>,
-    name: &'static str,
-) -> io::Result<String> {
+fn required(lookup: &mut impl FnMut(&str) -> Option<String>, name: &str) -> io::Result<String> {
     let value = lookup(name).ok_or_else(|| invalid("worker environment is incomplete"))?;
     if value.is_empty()
         || value.len() > MAXIMUM_ENVIRONMENT_VALUE_BYTES

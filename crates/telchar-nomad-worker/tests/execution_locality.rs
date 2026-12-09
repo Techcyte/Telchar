@@ -216,6 +216,16 @@ fn worker_build_outcome(
     failure: Option<&str>,
     expected: BuildOutcome,
 ) {
+    worker_completion_outcome(build, uri, failure, expected, None);
+}
+
+fn worker_completion_outcome(
+    build: BuildSpecification,
+    uri: &str,
+    failure: Option<&str>,
+    expected: BuildOutcome,
+    completion: Option<&str>,
+) {
     let endpoint = GatewayStoreEndpoint::parse(uri).unwrap();
     let info = telchar::store::daemon::GatewayStoreConnection::connect(&endpoint)
         .unwrap()
@@ -368,8 +378,44 @@ fn worker_build_outcome(
         ("NOMAD_TASK_NAME", "build"),
         ("NOMAD_TOKEN_telchar_transfer", "fixture-token"),
     ]);
-    let config =
-        WorkerConfig::from_lookup(|name| values.get(name).map(|value| value.to_string())).unwrap();
+    let mut hook_values = BTreeMap::<String, String>::new();
+    let capture = completion.map(|identity| {
+        let root = PathBuf::from(std::env::var_os("TELCHAR_EXECUTION_ROOT").unwrap());
+        let capture = root.join(format!("context-{identity}-{expected:?}.json"));
+        let helper = root.join(format!("complete-{identity}-{expected:?}.py"));
+        fs::write(&helper, format!(r#"
+import json, os, sys
+context = json.load(sys.stdin)
+assert os.environ['NOMAD_TOKEN_artifact_authorization'] == '{identity}'
+assert 'NOMAD_TOKEN_telchar_transfer' not in os.environ
+assert context['execution']['allocation_id'] == '{identity}'
+assert context['outcome'] == '{}'
+assert 'environment' not in context
+with open('{}', 'w') as target:
+    json.dump(context, target)
+"#, if expected == BuildOutcome::Built { "built" } else { "already-valid" }, capture.display())).unwrap();
+        if identity.starts_with("hook-failure-") {
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).open(&helper).unwrap().write_all(b"\nsys.exit(7)\n").unwrap();
+        }
+        hook_values.extend([
+            ("TELCHAR_COMPLETION_HOOK".into(), serde_json::json!({"command": ["python3", helper.to_str().unwrap()], "timeout_seconds": 5, "failure_policy": if identity == "hook-failure-continue" { "continue" } else { "fail" }}).to_string()),
+            ("TELCHAR_COMPLETION_ENVIRONMENT".into(), "[]".into()),
+            ("TELCHAR_COMPLETION_IDENTITIES".into(), serde_json::json!([{"name":"artifact_authorization","audiences":["test"],"ttl_seconds":3600,"env":true,"file":false}]).to_string()),
+            ("TELCHAR_RUNTIME_LIMIT_SECONDS".into(), "60".into()),
+            ("NOMAD_TOKEN_artifact_authorization".into(), identity.into()),
+            ("NOMAD_ALLOC_ID".into(), identity.into()),
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+        ]);
+        capture
+    });
+    let config = WorkerConfig::from_lookup(|name| {
+        hook_values
+            .get(name)
+            .cloned()
+            .or_else(|| values.get(name).map(|value| value.to_string()))
+    })
+    .unwrap();
     let mut session = receive_manifest(&config).unwrap();
     if session.manifest().build.output_substitution
         == telchar::service::config::OutputSubstitution::ForceOff
@@ -393,7 +439,11 @@ fn worker_build_outcome(
     let mut expected_signatures = Vec::new();
     match (session.build(uri), failure) {
         (Ok(result), _) if !result.outputs().is_empty() => {
-            let directory = PathBuf::from(std::env::var_os("TELCHAR_EXECUTION_ROOT").unwrap());
+            let mut directory = PathBuf::from(std::env::var_os("TELCHAR_EXECUTION_ROOT").unwrap());
+            if let Some(identity) = completion {
+                directory = directory.join(format!("keys-{identity}-{expected:?}"));
+                fs::create_dir_all(&directory).unwrap();
+            }
             for name in ["builder", "gateway"] {
                 let key = directory.join(format!("{name}.key"));
                 let public = directory.join(format!("{name}.pub"));
@@ -438,7 +488,15 @@ fn worker_build_outcome(
                     .iter()
                     .map(|value| String::from_utf8(value.clone()).unwrap())
                     .collect();
-            session.return_outputs(uri, &result).unwrap();
+            let returned = session.return_outputs(uri, &result);
+            if completion == Some("hook-failure-fail") {
+                assert_eq!(
+                    returned.unwrap_err().to_string(),
+                    "worker completion exited with status 7"
+                );
+            } else {
+                returned.unwrap();
+            }
         }
         (Ok(result), _) => session.return_outputs(uri, &result).unwrap(),
         (Err(error), Some(_)) => session.report_failure(&error, 65536).unwrap(),
@@ -448,6 +506,25 @@ fn worker_build_outcome(
     }
     drop(session);
     let (result, metadata, nar, logs) = server.join().unwrap();
+    if let Some(capture) = capture {
+        let context: serde_json::Value =
+            serde_json::from_slice(&fs::read(capture).unwrap()).unwrap();
+        assert_eq!(context["version"], 1);
+        if let Some(metadata) = &metadata {
+            assert_eq!(context["outputs"][0]["path"], metadata.path);
+        }
+    }
+    if completion == Some("hook-failure-fail") {
+        assert_eq!(result.outcome, BuildOutcome::Failed);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("worker completion exited with status 7")
+        );
+        assert!(result.nix_failure.is_none());
+        assert!(metadata.is_none());
+        assert!(nar.is_empty());
+        return;
+    }
     if let Some(diagnostic) = failure {
         assert_eq!(result.outcome, BuildOutcome::Failed);
         assert!(metadata.is_none());
@@ -490,6 +567,74 @@ fn worker_build_outcome(
             );
             assert!(metadata.content_address.is_some());
         }
+    }
+}
+
+#[test]
+fn concurrent_completion_hooks_isolate_credentials_and_distinguish_existing_outputs() {
+    let Some(root) = std::env::var_os("TELCHAR_EXECUTION_ROOT") else {
+        let output = Command::new("bash")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/test-execution-store.sh"
+            ))
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "concurrent_completion_hooks_isolate_credentials_and_distinguish_existing_outputs",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        return;
+    };
+    let root = PathBuf::from(root);
+    command(&["nix-store", "--store", "local", "--init"]);
+    let log = root.join("daemon.log");
+    let child = Command::new("nix-daemon")
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child, log);
+    let socket = PathBuf::from(std::env::var_os("NIX_DAEMON_SOCKET_PATH").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let uri = format!("unix://{}", socket.display());
+    let first = instantiate("completion-first");
+    let second = instantiate("completion-second");
+    std::thread::scope(|scope| {
+        for (build, identity) in [
+            (first.clone(), "allocation-first"),
+            (second.clone(), "allocation-second"),
+        ] {
+            let uri = &uri;
+            scope.spawn(move || {
+                worker_completion_outcome(build, uri, None, BuildOutcome::Built, Some(identity))
+            });
+        }
+    });
+    worker_completion_outcome(
+        first,
+        &uri,
+        None,
+        BuildOutcome::AlreadyValid,
+        Some("allocation-first"),
+    );
+    for identity in ["hook-failure-continue", "hook-failure-fail"] {
+        worker_completion_outcome(
+            instantiate(identity),
+            &uri,
+            None,
+            BuildOutcome::Built,
+            Some(identity),
+        );
     }
 }
 
