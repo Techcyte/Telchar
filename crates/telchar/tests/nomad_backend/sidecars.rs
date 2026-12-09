@@ -11,6 +11,62 @@ fn configured_job(root: &std::path::Path, extra: &str) -> std::io::Result<Value>
         .and_then(|config| render_job(&config.nomad_backends()[0], b"sidecar-build"))
 }
 
+const COMPLETION: &str = r#"
+[backends.nomad.nomad-test.completion_hook]
+command = ["/opt/helpers/complete", "--observe"]
+timeout_seconds = 10
+failure_policy = "continue"
+
+[[backends.nomad.nomad-test.workload_identities]]
+name = "artifact_authorization"
+audiences = ["artifact-service"]
+ttl_seconds = 3600
+env = false
+file = true
+"#;
+
+#[test]
+fn completion_hook_and_identities_render_without_changing_callback_identity() {
+    let root = fixture_root();
+    let plain = configured_job(&root, "").unwrap();
+    let job = configured_job(&root, COMPLETION).expect("completion config is accepted");
+    let task = &job["Job"]["TaskGroups"][0]["Tasks"][0];
+    let identities = task["Identities"].as_array().unwrap();
+    assert_eq!(identities.len(), 2);
+    assert_eq!(identities[0], plain["Job"]["TaskGroups"][0]["Tasks"][0]["Identities"][0]);
+    assert_eq!(identities[1], serde_json::json!({
+        "Name": "artifact_authorization", "Audience": ["artifact-service"],
+        "TTL": 3_600_000_000_000_u64, "Env": false, "File": true
+    }));
+    let hook: Value = serde_json::from_str(task["Env"]["TELCHAR_COMPLETION_HOOK"].as_str().unwrap()).unwrap();
+    assert_eq!(hook["command"], serde_json::json!(["/opt/helpers/complete", "--observe"]));
+    assert_eq!(hook["failure_policy"], "continue");
+    let inherited = COMPLETION.replace("backends.nomad.nomad-test.", "backends.nomad.");
+    assert_eq!(configured_job(&root, &inherited).unwrap()["Job"]["TaskGroups"][0]["Tasks"], job["Job"]["TaskGroups"][0]["Tasks"]);
+    assert!(plain["Job"]["TaskGroups"][0]["Tasks"][0]["Env"]["TELCHAR_COMPLETION_HOOK"].is_null());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn completion_configuration_rejects_unbounded_hooks_and_identity_collisions() {
+    let root = fixture_root();
+    for extra in [
+        COMPLETION.replace("failure_policy = \"continue\"", "failure_policy = \"ignore\""),
+        COMPLETION.replace("failure_policy = \"continue\"", ""),
+        COMPLETION.replace("timeout_seconds = 10", "timeout_seconds = 0"),
+        COMPLETION.replace("timeout_seconds = 10", "timeout_seconds = 301"),
+        COMPLETION.replace("command = [\"/opt/helpers/complete\", \"--observe\"]", "command = []"),
+        COMPLETION.replace("artifact_authorization", "telchar_transfer"),
+        COMPLETION.replace("artifact_authorization", "bad-name"),
+        COMPLETION.replace("ttl_seconds = 3600", "ttl_seconds = 0"),
+        COMPLETION.replace("file = true", "file = false"),
+        COMPLETION.replace("audiences = [\"artifact-service\"]", "audiences = []"),
+    ] {
+        assert_eq!(configured_job(&root, &extra).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 const SIDECAR: &str = r#"
 [backends.nomad.nomad-test.environment]
 RUST_LOG = "info,telchar_nomad_worker=debug"
