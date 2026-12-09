@@ -330,6 +330,8 @@ pub(super) struct RawNomadConfig {
     pub(super) prestart: Option<RawNomadPrestartConfig>,
     pub(super) environment: Option<BTreeMap<String, String>>,
     pub(super) sidecars: Option<Vec<RawNomadSidecar>>,
+    pub(super) completion_hook: Option<NomadCompletionHook>,
+    pub(super) workload_identities: Option<Vec<NomadWorkloadIdentity>>,
     #[serde(flatten)]
     pub(super) backends: BTreeMap<String, RawNomadBackendConfig>,
 }
@@ -372,6 +374,8 @@ pub(super) struct RawNomadBackendConfig {
     pub(super) prestart: Option<RawNomadPrestartConfig>,
     pub(super) environment: Option<BTreeMap<String, String>>,
     pub(super) sidecars: Option<Vec<RawNomadSidecar>>,
+    pub(super) completion_hook: Option<NomadCompletionHook>,
+    pub(super) workload_identities: Option<Vec<NomadWorkloadIdentity>>,
 }
 
 #[derive(Clone, Deserialize)]

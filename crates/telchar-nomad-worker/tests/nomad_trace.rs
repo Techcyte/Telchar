@@ -262,6 +262,64 @@ uri = "{worker_store_uri}"
         ),
     )
     .unwrap();
+    let completion =
+        !stale && compression == "zstd" && !output_hook_failure && !concurrent_recovery;
+    let completion_context = root.join("completion-context.json");
+    if completion {
+        for name in ["worker", "gateway"] {
+            let generated = Command::new("nix-store")
+                .args(["--generate-binary-cache-key", &format!("{name}.test-1")])
+                .arg(root.join(format!("{name}.key")))
+                .arg(root.join(format!("{name}.pub")))
+                .output()
+                .unwrap();
+            assert!(generated.status.success(), "{generated:?}");
+            assert!(
+                generated.stdout.is_empty() && generated.stderr.is_empty(),
+                "{generated:?}"
+            );
+        }
+        let helper = root.join("complete.py");
+        std::fs::write(&helper, format!(r#"
+import json, os, subprocess, sys
+context = json.load(sys.stdin)
+assert context['version'] == 1
+assert context['outcome'] == 'built'
+assert context['execution']['allocation_id'] == 'trace-allocation'
+assert 'TELCHAR_TRANSFER_CAPABILITY' not in os.environ
+assert 'NOMAD_TOKEN_telchar_transfer' not in os.environ
+assert os.environ['NOMAD_TOKEN_artifact_authorization'] == 'private-completion-token'
+assert context['observed']['build_request_started_at'] <= context['observed']['build_result_received_at']
+for output in context['outputs']:
+    result = subprocess.run(['nix', '--extra-experimental-features', 'nix-command', 'store', 'sign', '--store', context['store_uri'], '--key-file', '{}', output['path']], capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b'' and result.stderr == b'added 1 signatures\n', result
+with open('{}', 'w') as target:
+    json.dump(context, target)
+"#, root.join("worker.key").display(), completion_context.display())).unwrap();
+        let extra = format!(
+            r#"
+[backends.nomad.trace-test.completion_hook]
+command = ["python3", "{}"]
+timeout_seconds = 10
+failure_policy = "fail"
+[[backends.nomad.trace-test.workload_identities]]
+name = "artifact_authorization"
+audiences = ["artifact-service"]
+ttl_seconds = 3600
+env = true
+file = false
+"#,
+            helper.display()
+        );
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&config_path)
+            .unwrap()
+            .write_all(extra.as_bytes())
+            .unwrap();
+    }
     let config = ServiceConfig::load_from_default(&config_path).unwrap();
     let backend = &config.nomad_backends()[0];
     let output = "/nix/store/00000000000000000000000000000000-nomad-trace-output";
@@ -542,6 +600,12 @@ uri = "{worker_store_uri}"
         .env("NOMAD_JOB_ID", &job_id)
         .env("NOMAD_NAMESPACE", "telchar")
         .env("NOMAD_TASK_NAME", "build");
+    if completion {
+        worker.env(
+            "NOMAD_TOKEN_artifact_authorization",
+            "private-completion-token",
+        );
+    }
     worker
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -656,6 +720,71 @@ uri = "{worker_store_uri}"
     let mut store = GatewayStoreConnection::connect(&endpoint).unwrap();
     assert!(store.is_valid_path(output.as_bytes()).unwrap());
     assert_eq!(std::fs::read(output).unwrap(), b"connected-nomad");
+    if completion {
+        let context: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&completion_context).unwrap()).unwrap();
+        assert_eq!(context["outputs"][0]["path"], output);
+        let before = store.query_path_info(output.as_bytes()).unwrap().unwrap();
+        assert!(
+            before
+                .signatures()
+                .iter()
+                .any(|signature| signature.starts_with(b"worker.test-1:"))
+        );
+        let signed = Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "sign",
+                "--store",
+                &store_uri,
+                "--key-file",
+            ])
+            .arg(root.join("gateway.key"))
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(signed.status.success(), "{signed:?}");
+        assert!(signed.stdout.is_empty(), "{signed:?}");
+        assert_eq!(signed.stderr, b"added 1 signatures\n");
+        let keys = format!(
+            "{} {}",
+            std::fs::read_to_string(root.join("worker.pub"))
+                .unwrap()
+                .trim(),
+            std::fs::read_to_string(root.join("gateway.pub"))
+                .unwrap()
+                .trim()
+        );
+        let verified = Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "verify",
+                "--store",
+                &store_uri,
+                "--no-contents",
+                "--sigs-needed",
+                "2",
+                "--option",
+                "trusted-public-keys",
+                &keys,
+                output,
+            ])
+            .output()
+            .unwrap();
+        assert!(verified.status.success(), "{verified:?}");
+        let after = store.query_path_info(output.as_bytes()).unwrap().unwrap();
+        assert_eq!(after.signatures().len(), 2);
+        assert!(
+            before
+                .signatures()
+                .iter()
+                .all(|signature| after.signatures().contains(signature))
+        );
+    }
     assert_eq!(
         serde_json::from_slice::<Vec<String>>(&std::fs::read(&processed).unwrap()).unwrap(),
         [output]

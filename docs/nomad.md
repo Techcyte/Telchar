@@ -193,6 +193,78 @@ At most eight sidecars are accepted. Names must be unique and cannot be `build`,
 as the build task. Collector images, receiver/exporter configuration, and log filters
 belong to deployment configuration, not Telchar.
 
+## Optional worker completion hook
+
+The Nomad group or named backend may configure `completion_hook` and
+`workload_identities`. A named backend replaces the corresponding group value;
+`workload_identities = []` clears inherited identities. Without a hook, worker
+build and output transfer behavior is unchanged.
+
+```toml
+[backends.nomad.primary.completion_hook]
+command = ["/opt/helpers/complete"]
+timeout_seconds = 10
+failure_policy = "continue"
+
+[[backends.nomad.primary.workload_identities]]
+name = "artifact_authorization"
+audiences = ["operator-selected-service"]
+ttl_seconds = 3600
+env = false
+file = true
+```
+
+The worker executes the command directly after a successful Nix result and exact
+output-set validation, before querying output metadata and exporting outputs.
+Both `Built` and `AlreadyValid` invoke it; failed builds do not. The helper runs
+in the allocation, not inside the build sandbox or shared Nix daemon. It may
+query the configured store and attach signatures. The worker queries signatures
+after the command and preserves them through callback import.
+
+Stdin contains a bounded JSON object with `version = 1`, `derivation_path`,
+`outputs` (objects with `name` and `path`), `outcome` (`built` or `already-valid`),
+`store_uri`, `execution`, and `observed`. Execution fields are `backend`,
+`namespace`, `job_id`, `allocation_id`, `task`, and `shared_build_digest`.
+Observation fields `build_request_started_at` and `build_result_received_at`
+are Unix milliseconds measured by the worker, not exact daemon execution times.
+No derivation environment or authentication proof is included. A `built` result
+is an observation of the daemon result, not proof this allocation independently
+constructed an output when the shared daemon coalesces work. `already-valid`
+must not be interpreted as construction by this allocation.
+
+`failure_policy` is required. `continue` permits output transfer after command
+failure or timeout; use it for optional signing integrations. `fail` reports a
+terminal worker failure before exporting outputs, distinct from a Nix build
+failure. Neither policy retries the command. Replacement allocations can observe
+the same outputs again; helpers must tolerate repeated invocation. There is no
+helper response protocol or receipt persistence.
+
+Commands allow at most 64 arguments and 16 KiB total argument bytes. Timeout
+(default 10 seconds) must be 1 through 300 seconds and strictly below transfer
+idle timeout. Remaining worker runtime and connection lifetime further bound
+execution. Timeout includes stdin delivery; the worker terminates the command's
+process group and reaps the command. Stdout and stderr are discarded. Diagnostics
+report only bounded failure classification and exit status, never command output.
+Helpers own detailed secret-safe diagnostics.
+
+The child environment contains `PATH`, `TMPDIR`, `LANG`, `LC_ALL`, configured
+worker environment entries, and delivery variables for additional identities.
+Callback credentials and capabilities are not passed. Missing optional identity
+delivery variables do not prevent worker startup; helpers handle unavailable
+credentials according to hook policy. File identities use `NOMAD_SECRETS_DIR`
+and Nomad's `nomad_<identity-name>.jwt` file. The helper shares the allocation's
+filesystem and UID, so environment filtering is not a security sandbox.
+
+Additional identities apply to the build task only, independently of callback
+authentication. At most eight identities and eight audiences per identity are
+allowed. Names are unique ASCII letters, digits or underscores, at most 128
+bytes; `telchar_transfer` is reserved. Audiences are nonempty, at most 256 bytes,
+without control characters. TTL is 1 through 86400 seconds. At least one of
+`env` or `file` must be true. Prefer file delivery; never embed tokens or private
+keys in configuration, store paths, driver settings or logs. Federation, signing,
+registration and external policy belong to operator-owned helpers. No daemon
+post-build-hook or external signing service is required for ordinary operation.
+
 ## Logs and outputs
 
 After the complete input closure is valid, the worker runs normal-mode `BuildDerivation` through its configured Nix daemon.

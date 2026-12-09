@@ -1837,6 +1837,39 @@ fn render_job_at<S: AsRef<str>>(
             )?);
         }
     }
+    if let Some(hook) = config.completion_hook() {
+        task["Env"]["TELCHAR_COMPLETION_HOOK"] = Value::from(
+            serde_json::to_string(hook)
+                .map_err(|_| io::Error::other("Nomad completion hook encoding failed"))?,
+        );
+        task["Env"]["TELCHAR_COMPLETION_ENVIRONMENT"] = Value::from(
+            serde_json::to_string(&config.environment().keys().collect::<Vec<_>>())
+                .map_err(|_| io::Error::other("Nomad completion environment encoding failed"))?,
+        );
+        task["Env"]["TELCHAR_COMPLETION_IDENTITIES"] = Value::from(
+            serde_json::to_string(config.workload_identities())
+                .map_err(|_| io::Error::other("Nomad completion identities encoding failed"))?,
+        );
+        task["Env"]["TELCHAR_RUNTIME_LIMIT_SECONDS"] =
+            Value::from(config.runtime_limit().as_secs().to_string());
+    }
+    if !config.workload_identities().is_empty() {
+        if task["Identities"].is_null() {
+            task["Identities"] = json!([]);
+        }
+        let identities = task["Identities"]
+            .as_array_mut()
+            .expect("task identities are an array");
+        for identity in config.workload_identities() {
+            identities.push(json!({
+                "Name": identity.name,
+                "Audience": identity.audiences,
+                "TTL": identity.ttl_seconds * 1_000_000_000,
+                "Env": identity.env,
+                "File": identity.file,
+            }));
+        }
+    }
     let mut tasks = Vec::with_capacity(2);
     if let Some(prestart) = config.prestart() {
         tasks.push(json!({
