@@ -900,6 +900,9 @@ impl WorkerConfig {
         };
         let completion_hook = lookup("TELCHAR_COMPLETION_HOOK")
             .map(|value| {
+                if value.len() > 64 * 1024 || value.chars().any(char::is_control) {
+                    return Err(invalid("worker completion configuration exceeds limit"));
+                }
                 let hook: telchar::service::config::NomadCompletionHook =
                     serde_json::from_str(&value)
                         .map_err(|_| invalid("worker completion hook is invalid"))?;
@@ -916,9 +919,11 @@ impl WorkerConfig {
                 .filter(|seconds| *seconds > 0)
                 .map(std::time::Duration::from_secs)
                 .ok_or_else(|| invalid("worker completion runtime limit is invalid"))?;
-            let names: Vec<String> =
-                serde_json::from_str(&required(&mut lookup, "TELCHAR_COMPLETION_ENVIRONMENT")?)
-                    .map_err(|_| invalid("worker completion environment is invalid"))?;
+            let names: Vec<String> = serde_json::from_str(&completion_value(
+                &mut lookup,
+                "TELCHAR_COMPLETION_ENVIRONMENT",
+            )?)
+            .map_err(|_| invalid("worker completion environment is invalid"))?;
             if names.len() > 64
                 || names.iter().any(|name| {
                     name.starts_with("TELCHAR_")
@@ -941,8 +946,11 @@ impl WorkerConfig {
                 }
             }
             let identities: Vec<telchar::service::config::NomadWorkloadIdentity> =
-                serde_json::from_str(&required(&mut lookup, "TELCHAR_COMPLETION_IDENTITIES")?)
-                    .map_err(|_| invalid("worker completion identities are invalid"))?;
+                serde_json::from_str(&completion_value(
+                    &mut lookup,
+                    "TELCHAR_COMPLETION_IDENTITIES",
+                )?)
+                .map_err(|_| invalid("worker completion identities are invalid"))?;
             for identity in identities {
                 if identity.name == "telchar_transfer"
                     || identity.name.is_empty()
@@ -2180,6 +2188,18 @@ fn request_signature(
     signer.update(b"\n");
     signer.update(nonce.as_bytes());
     Ok(URL_SAFE_NO_PAD.encode(signer.finalize().into_bytes()))
+}
+
+fn completion_value(
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+    name: &str,
+) -> io::Result<String> {
+    let value =
+        lookup(name).ok_or_else(|| invalid("worker completion configuration is incomplete"))?;
+    if value.len() > 64 * 1024 || value.chars().any(char::is_control) {
+        return Err(invalid("worker completion configuration exceeds limit"));
+    }
+    Ok(value)
 }
 
 fn required(lookup: &mut impl FnMut(&str) -> Option<String>, name: &str) -> io::Result<String> {
