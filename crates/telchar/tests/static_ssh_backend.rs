@@ -28,7 +28,14 @@ mod signed_input;
 #[test]
 fn static_ssh_preserves_fresh_input_signatures() {
     let name = "static_ssh_preserves_fresh_input_signatures";
-    let Ok(uri) = std::env::var("TELCHAR_WORKER_TEST_STORE_URI") else {
+    let uri = std::env::var("TELCHAR_WORKER_TEST_STORE_URI").or_else(|error| {
+        if std::env::var_os("TELCHAR_STORE_ROOT").is_some() {
+            Ok("unix:///nix/var/nix/daemon-socket/socket".to_owned())
+        } else {
+            Err(error)
+        }
+    });
+    let Ok(uri) = uri else {
         let status = std::process::Command::new("bash")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -56,12 +63,13 @@ fn static_ssh_preserves_fresh_input_signatures() {
     let identity = root.path().join("identity");
     let hosts = root.path().join("hosts");
     let ssh = root.path().join("ssh");
+    let diagnostics = root.path().join("ssh.log");
     fs::write(&identity, "fixture-key").unwrap();
     fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&hosts, "fixture ssh-ed25519 AAAA\n").unwrap();
     fs::write(&ssh, format!(
-        "#!/bin/sh\nexec bash '{}/../../tests/worker-store.sh' /bin/sh -c 'ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$1\"; exec nix-daemon --stdio' fixture '{}'\n",
-        env!("CARGO_MANIFEST_DIR"), worker_socket.display(),
+        "#!/bin/sh\nexec bash '{}/../../tests/worker-store.sh' /bin/sh -c 'ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$1\"; exec nix-daemon --stdio' fixture '{}' 2>'{}'\n",
+        env!("CARGO_MANIFEST_DIR"), worker_socket.display(), diagnostics.display(),
     )).unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
     let config_path = root.path().join("service.toml");
@@ -87,7 +95,12 @@ fn static_ssh_preserves_fresh_input_signatures() {
     let mut execution =
         BuildExecution::new("signed-input", &request, Duration::from_secs(60)).unwrap();
     execution.set_input_closure(retained).unwrap();
-    backend.execute(&execution).unwrap();
+    backend.execute(&execution).unwrap_or_else(|error| {
+        panic!(
+            "{error}: {}",
+            fs::read_to_string(&diagnostics).unwrap_or_default()
+        )
+    });
     let remote_uri = format!("unix://{}", worker_socket.display());
     let remote = GatewayStoreEndpoint::parse(&remote_uri).unwrap();
     let before = telchar::store::daemon::GatewayStoreConnection::connect(&endpoint)
