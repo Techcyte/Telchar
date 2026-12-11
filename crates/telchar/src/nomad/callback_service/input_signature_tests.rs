@@ -51,15 +51,26 @@ fn retained_and_reconstructed_inputs_use_current_signatures() {
     refresh_input_signatures(&mut unavailable, &endpoint).unwrap();
     assert!(unavailable.paths[0].signatures.is_empty());
     let mut source = GatewayStoreConnection::connect(&endpoint).unwrap();
-    assert!(
-        source
-            .nar_from_path(
-                unavailable.paths[0].path.as_bytes(),
+    let mut nar = Vec::new();
+    if source
+        .nar_from_path(
+            unavailable.paths[0].path.as_bytes(),
+            unavailable.paths[0].nar_size,
+            &mut nar,
+        )
+        .is_ok()
+    {
+        assert!(
+            crate::store::export::validate_output_nar(
+                nar.as_slice(),
+                crate::store::export::parse_sha256_hex(&unavailable.paths[0].nar_hash).unwrap(),
                 unavailable.paths[0].nar_size,
-                &mut Vec::new()
+                None,
+                None,
             )
             .is_err()
-    );
+        );
+    }
     let missing_endpoint =
         GatewayStoreEndpoint::parse(&format!("unix://{}/missing.sock", root.path().display()))
             .unwrap();

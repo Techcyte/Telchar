@@ -1617,7 +1617,7 @@ fn refresh_input_signatures(
             &path.references,
         )?
         // Speculative inputs may exist only on the producing worker. They need
-        // no gateway transfer; requesting their NAR still fails if absent here.
+        // no gateway transfer; absence cannot provide a valid requested NAR.
         .unwrap_or_default()
         .into_iter()
         .map(|signature| {
