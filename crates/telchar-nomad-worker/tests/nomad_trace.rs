@@ -22,6 +22,9 @@ use telchar::service::config::ServiceConfig;
 
 const TEST: &str = "rendered_environment_connects_real_worker_and_callback";
 
+#[path = "../../telchar/tests/support/signed_input.rs"]
+mod signed_input;
+
 fn bind_selected_attempt_policy(
     database: &(impl db::DatabaseSource + ?Sized),
     derivation_path: &str,
@@ -324,15 +327,10 @@ file = false
     let backend = &config.nomad_backends()[0];
     let output = "/nix/store/00000000000000000000000000000000-nomad-trace-output";
     let drv = "/nix/store/00000000000000000000000000000000-nomad-trace.drv";
-    let source = root.join("nomad-trace-input");
-    std::fs::write(&source, "connected-nomad").unwrap();
-    let added = Command::new("nix-store")
-        .args(["--store", "local", "--add"])
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(added.status.success());
-    let input = String::from_utf8(added.stdout).unwrap().trim().to_owned();
+    let input_endpoint = GatewayStoreEndpoint::parse(&store_uri).unwrap();
+    let input = signed_input::add_input(&input_endpoint, &root);
+    let input_keys = signed_input::sign_input(&input_endpoint, &root, &input);
+    signed_input::verify_input(&store_uri, &input, &input_keys);
     let started = root.join("build-started");
     let release = root.join("build-release");
     let script = if stale {
@@ -587,7 +585,7 @@ file = false
         .arg("/bin/sh")
         .args([
             "-c",
-            "ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$2\"; exec \"$1\"",
+            "ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$2\"; \"$1\"; status=$?; if [ -n \"$SIGNED_INPUT\" ]; then nix --extra-experimental-features nix-command store verify --store \"$TELCHAR_WORKER_TEST_STORE_URI\" --no-contents --sigs-needed 2 --option trusted-public-keys \"$INPUT_KEYS\" \"$SIGNED_INPUT\" || exit 90; fi; exit \"$status\"", 
             "nomad-worker",
         ])
         .arg(env!("CARGO_BIN_EXE_telchar-nomad-worker"))
@@ -599,7 +597,9 @@ file = false
         .env("NOMAD_ALLOC_ID", "trace-allocation")
         .env("NOMAD_JOB_ID", &job_id)
         .env("NOMAD_NAMESPACE", "telchar")
-        .env("NOMAD_TASK_NAME", "build");
+        .env("NOMAD_TASK_NAME", "build")
+        .env("SIGNED_INPUT", if stale { "" } else { &input })
+        .env("INPUT_KEYS", &input_keys);
     if completion {
         worker.env(
             "NOMAD_TOKEN_artifact_authorization",
