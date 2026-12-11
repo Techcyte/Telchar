@@ -483,10 +483,26 @@ fn execute_remote_build(
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
+        let signatures = inputs
+            .iter()
+            .map(|path| {
+                crate::store::closure::query_input_signatures(
+                    &mut source,
+                    &path.store_path,
+                    &path.nar_hash,
+                    path.nar_size,
+                    &path.references,
+                )?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "gateway input is unavailable")
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let metadata = inputs
             .iter()
             .zip(&references)
-            .map(|(path, references)| AddToStoreNarInfo {
+            .zip(&signatures)
+            .map(|((path, references), signatures)| AddToStoreNarInfo {
                 path: path.store_path.as_bytes(),
                 deriver: path.deriver.as_deref().map(str::as_bytes),
                 nar_hash_hex: &path.nar_hash,
@@ -494,7 +510,7 @@ fn execute_remote_build(
                 registration_time: 0,
                 nar_size: path.nar_size,
                 ultimate: false,
-                signatures: &[],
+                signatures,
                 content_address: path.content_address.as_deref().map(str::as_bytes),
             })
             .collect::<Vec<_>>();

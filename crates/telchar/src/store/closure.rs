@@ -85,6 +85,46 @@ pub struct ClosurePath {
     pub content_address: Option<String>,
 }
 
+/// Signatures are mutable store metadata, not part of the retained closure. Query
+/// them at transfer preparation and require the same signed NAR fingerprint.
+pub(crate) fn query_input_signatures(
+    store: &mut GatewayStoreConnection,
+    path: &str,
+    nar_hash: &str,
+    nar_size: u64,
+    references: &[String],
+) -> io::Result<Option<Vec<Vec<u8>>>> {
+    let Some(info) = store.query_path_info(path.as_bytes())? else {
+        return Ok(None);
+    };
+    validate_signature_fingerprint(&info, nar_hash, nar_size, references)?;
+    Ok(Some(info.signatures().to_vec()))
+}
+
+fn validate_signature_fingerprint(
+    info: &nix_worker_protocol::WorkerPathInfo,
+    nar_hash: &str,
+    nar_size: u64,
+    references: &[String],
+) -> io::Result<()> {
+    let references = references
+        .iter()
+        .map(|path| path.as_bytes())
+        .collect::<BTreeSet<_>>();
+    let current_references = info
+        .references()
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<BTreeSet<_>>();
+    if info.nar_hash_hex() != nar_hash
+        || info.nar_size() != nar_size
+        || references != current_references
+    {
+        return Err(query_error(ClosureFailurePhase::Metadata));
+    }
+    Ok(())
+}
+
 /// Retained metadata must describe the exact normalized admitted set; reconstruction
 /// may expand unnormalized manual/recovery roots, but cannot omit roots or references.
 pub(crate) fn validate_input_closure(
@@ -420,6 +460,29 @@ mod tests {
             ensured: Vec::new(),
             query_failure: false,
             ensure_failure: false,
+        }
+    }
+
+    #[test]
+    fn input_signatures_require_the_retained_nar_fingerprint() {
+        let references = vec![String::from_utf8(LEFT.to_vec()).unwrap()];
+        let info = nix_worker_protocol::WorkerPathInfo::new(
+            None,
+            "0".repeat(64),
+            vec![LEFT.to_vec()],
+            0,
+            42,
+            false,
+            vec![],
+            None,
+        );
+        assert!(validate_signature_fingerprint(&info, &"0".repeat(64), 42, &references).is_ok());
+        for (hash, size, refs) in [
+            ("1".repeat(64), 42, references.clone()),
+            ("0".repeat(64), 43, references),
+            ("0".repeat(64), 42, vec![]),
+        ] {
+            assert!(validate_signature_fingerprint(&info, &hash, size, &refs).is_err());
         }
     }
 

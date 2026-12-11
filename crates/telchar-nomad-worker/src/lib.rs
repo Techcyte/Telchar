@@ -504,6 +504,11 @@ impl WorkerSession {
                 .iter()
                 .map(|reference| reference.as_bytes().to_vec())
                 .collect::<Vec<_>>();
+            let signatures = entry
+                .signatures
+                .iter()
+                .map(|signature| signature.as_bytes().to_vec())
+                .collect::<Vec<_>>();
             let info = nix_worker_protocol::AddToStoreNarInfo {
                 path: entry.path.as_bytes(),
                 deriver: entry.deriver.as_deref().map(str::as_bytes),
@@ -512,7 +517,7 @@ impl WorkerSession {
                 registration_time: 0,
                 nar_size: entry.nar_size,
                 ultimate: false,
-                signatures: &[],
+                signatures: &signatures,
                 content_address: None,
             };
             tracing::debug!(event = "worker.input.importing", index, path = %entry.path, nar_size = entry.nar_size, references = ?entry.references);

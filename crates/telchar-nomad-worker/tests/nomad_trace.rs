@@ -585,7 +585,7 @@ file = false
         .arg("/bin/sh")
         .args([
             "-c",
-            "ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$2\"; \"$1\"; status=$?; if [ -n \"$SIGNED_INPUT\" ]; then nix --extra-experimental-features nix-command store verify --store \"$TELCHAR_WORKER_TEST_STORE_URI\" --no-contents --sigs-needed 2 --option trusted-public-keys \"$INPUT_KEYS\" \"$SIGNED_INPUT\" || exit 90; fi; exit \"$status\"", 
+            "ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$2\"; \"$1\"; status=$?; if [ -n \"$SIGNED_INPUT\" ]; then nix --extra-experimental-features nix-command store verify --store \"$TELCHAR_WORKER_TEST_STORE_URI\" --no-contents --sigs-needed 2 --option trusted-public-keys \"$INPUT_KEYS\" \"$SIGNED_INPUT\" || exit 90; fi; exit \"$status\"",
             "nomad-worker",
         ])
         .arg(env!("CARGO_BIN_EXE_telchar-nomad-worker"))

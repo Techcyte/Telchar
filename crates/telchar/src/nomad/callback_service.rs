@@ -497,6 +497,7 @@ pub fn serve_connection(
         &mut closure,
         retained.as_deref().map(Vec::as_slice),
     )?;
+    refresh_input_signatures(&mut manifest, gateway_store)?;
     manifest.build.output_substitution = execution.output_substitution();
     tracing::debug!(
         event = "nomad.callback.manifest.prepared",
@@ -1599,6 +1600,35 @@ fn input_manifest(
     })
 }
 
+fn refresh_input_signatures(
+    manifest: &mut InputManifest,
+    gateway: &GatewayStoreEndpoint,
+) -> io::Result<()> {
+    if manifest.paths.is_empty() {
+        return Ok(());
+    }
+    let mut store = GatewayStoreConnection::connect(gateway)?;
+    for path in &mut manifest.paths {
+        path.signatures = crate::store::closure::query_input_signatures(
+            &mut store,
+            &path.path,
+            &path.nar_hash,
+            path.nar_size,
+            &path.references,
+        )?
+        // Speculative inputs may exist only on the producing worker. They need
+        // no gateway transfer; requesting their NAR still fails if absent here.
+        .unwrap_or_default()
+        .into_iter()
+        .map(|signature| {
+            String::from_utf8(signature)
+                .map_err(|_| io::Error::other("gateway input signature is invalid"))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    }
+    Ok(())
+}
+
 fn callback_path(public_url: &str) -> io::Result<&str> {
     let scheme = public_url
         .find("://")
@@ -1636,6 +1666,10 @@ impl Drop for ConnectionPermit {
         *count = count.saturating_sub(1);
     }
 }
+
+#[cfg(test)]
+#[path = "callback_service/input_signature_tests.rs"]
+mod input_signature_tests;
 
 #[cfg(test)]
 mod tests {
