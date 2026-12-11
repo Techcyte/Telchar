@@ -22,6 +22,71 @@ mod build_request_support;
 
 use build_request_support::admitted_request;
 
+#[path = "support/signed_input.rs"]
+mod signed_input;
+
+#[test]
+fn static_ssh_preserves_fresh_input_signatures() {
+    let name = "static_ssh_preserves_fresh_input_signatures";
+    let Ok(uri) = std::env::var("TELCHAR_WORKER_TEST_STORE_URI") else {
+        let status = std::process::Command::new("bash")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/worker-store.sh"))
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = GatewayStoreEndpoint::parse(&uri).unwrap();
+    let input = signed_input::add_input(&endpoint, root.path());
+    let mut closure = telchar::store::closure::GatewayStoreClosureBackend::new(endpoint.clone());
+    let retained = telchar::store::closure::StoreClosureBackend::input_closure(
+        &mut closure, &[input.as_bytes().to_vec()],
+    ).unwrap();
+    // Sign after admission: retained closure metadata must not freeze signatures.
+    let keys = signed_input::sign_input(&endpoint, root.path(), &input);
+    let worker_socket = root.path().join("worker.sock");
+    let identity = root.path().join("identity");
+    let hosts = root.path().join("hosts");
+    let ssh = root.path().join("ssh");
+    fs::write(&identity, "fixture-key").unwrap();
+    fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&hosts, "fixture ssh-ed25519 AAAA\n").unwrap();
+    fs::write(&ssh, format!(
+        "#!/bin/sh\nexec bash '{}/../../tests/worker-store.sh' /bin/sh -c 'ln -s \"$NIX_DAEMON_SOCKET_PATH\" \"$1\"; exec nix-daemon --stdio' fixture '{}'\n",
+        env!("CARGO_MANIFEST_DIR"), worker_socket.display(),
+    )).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let config_path = root.path().join("service.toml");
+    fs::write(&config_path, format!(
+        "route_trivial_local = false\n[[backends.ssh]]\nidentity_file = {identity:?}\nknown_hosts_file = {hosts:?}\nssh_program = {ssh:?}\n[backends.ssh.pool]\nsource = \"static\"\n[backends.ssh.pool.host]\naddress = \"fixture\"\n",
+    )).unwrap();
+    let config = load_config(&config_path, std::convert::identity);
+    let mut backend = StaticSshBackend::new(
+        config.static_ssh_backends()[0].clone(), endpoint.clone(),
+        telchar::service::transfer_limits::ObjectAdmissionState::new(&Default::default()),
+    );
+    let output = "/nix/store/22222222222222222222222222222222-signed-transfer-output";
+    let derivation = format!(r#"Derive([("out","{output}","","")],[],["{input}"],"x86_64-linux","/bin/sh",["-c","printf built > $out"],[("out","{output}"),("system","x86_64-linux"),("builder","/bin/sh"),("name","signed-transfer")])"#);
+    let request = telchar::build::BuildRequest::from_stored_derivation(
+        b"/nix/store/33333333333333333333333333333333-signed-transfer.drv",
+        derivation.as_bytes(), &[config.static_ssh_backends()[0].target().clone()],
+    ).unwrap();
+    let mut execution = BuildExecution::new("signed-input", &request, Duration::from_secs(60)).unwrap();
+    execution.set_input_closure(retained).unwrap();
+    backend.execute(&execution).unwrap();
+    let remote_uri = format!("unix://{}", worker_socket.display());
+    let remote = GatewayStoreEndpoint::parse(&remote_uri).unwrap();
+    let before = telchar::store::daemon::GatewayStoreConnection::connect(&endpoint).unwrap()
+        .query_path_info(input.as_bytes()).unwrap().unwrap();
+    let after = telchar::store::daemon::GatewayStoreConnection::connect(&remote).unwrap()
+        .query_path_info(input.as_bytes()).unwrap().unwrap();
+    assert_eq!(after.signatures(), before.signatures());
+    assert_eq!(after.signatures().len(), 2);
+    signed_input::verify_input(&remote_uri, &input, &keys);
+}
+
 #[derive(Clone, Default)]
 struct EventCapture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
 
