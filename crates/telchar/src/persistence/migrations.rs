@@ -245,6 +245,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "active_request_input_lease_index",
         sql: include_str!("../../migrations/0046_active_request_input_lease_index.sql"),
     },
+    Migration {
+        version: 47,
+        name: "shared_build_request_size",
+        sql: include_str!("../../migrations/0047_shared_build_request_size.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -441,7 +446,7 @@ mod tests {
         ).unwrap();
         let outcome = migrate(fixture.url()).unwrap();
         assert_eq!(outcome.previously_applied, 45);
-        assert_eq!(outcome.applied_this_run, 1);
+        assert_eq!(outcome.applied_this_run, 2);
         fixture.restart();
         assert_eq!(migrate(fixture.url()).unwrap().applied_this_run, 0);
         let mut client = fixture.connect();

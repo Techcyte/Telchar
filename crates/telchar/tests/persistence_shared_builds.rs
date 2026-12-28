@@ -218,6 +218,10 @@ fn durable_build_request() -> telchar::build::BuildRequest {
 }
 
 fn durable_build_request_at(derivation: &[u8]) -> telchar::build::BuildRequest {
+    request_with_environment(derivation, b"shared")
+}
+
+fn request_with_environment(derivation: &[u8], value: &[u8]) -> telchar::build::BuildRequest {
     use nix_worker_protocol::{
         ProtocolSessionLimits, WorkerOperation, WorkerReader, write_worker_byte_string,
         write_worker_integer,
@@ -244,8 +248,9 @@ fn durable_build_request_at(derivation: &[u8]) -> telchar::build::BuildRequest {
     write_worker_byte_string(&mut wire, b"/bin/sh");
     write_worker_integer(&mut wire, 1);
     write_worker_byte_string(&mut wire, b"-e");
-    write_worker_integer(&mut wire, 4);
+    write_worker_integer(&mut wire, 5);
     for (key, value) in [
+        (b"payload".as_slice(), value),
         (b"system".as_slice(), b"x86_64-linux".as_slice()),
         (b"builder".as_slice(), b"/bin/sh".as_slice()),
         (b"name".as_slice(), b"shared".as_slice()),
@@ -586,9 +591,12 @@ fn reads_authoritative_operational_shared_build_counts() {
 
 #[test]
 fn shared_build_persists_exact_admitted_build_request() {
-    let fixture = PostgresFixture::start();
+    let mut fixture = PostgresFixture::start();
     telchar::persistence::migrate(fixture.url()).expect("migration succeeds");
-    let request = durable_build_request();
+    let request = request_with_environment(
+        b"/nix/store/11111111111111111111111111111111-shared.drv",
+        &vec![b'x'; 750_000],
+    );
     let digest = request.shared_build_digest();
 
     let claim = telchar::persistence::claim_shared_build_with_request(
@@ -614,6 +622,15 @@ fn shared_build_persists_exact_admitted_build_request() {
         "/nix/store/11111111111111111111111111111111-shared.drv",
     )
     .expect("shared build starts");
+    let error = fixture.connect().execute(
+        "UPDATE shared_builds SET build_request = jsonb_build_object('payload', repeat('x', 8388608))",
+        &[],
+    ).expect_err("oversized request must not replace the admitted request");
+    assert_eq!(
+        error.as_db_error().unwrap().constraint(),
+        Some("shared_builds_build_request_check")
+    );
+    fixture.restart();
     let loaded = telchar::persistence::read_shared_build_by_execution(
         fixture.url(),
         "nomad",
